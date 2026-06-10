@@ -1,10 +1,14 @@
-# Claude Hermes
+# hermes-broker
 
-> **Fork 自 [moazbuilds/claudeclaw](https://github.com/moazbuilds/claudeclaw)。** 围绕 SQLite 状态引擎、基于 envelope 的 router、自动晋升的 skills pipeline 和人触发 + verify 把关的自我进化 loop 重构。对外只保留 Telegram 和 Discord 两个入口 — 没有 Web dashboard。
+> 多会话 Claude broker：长驻、**订阅计费**的 Claude Code 会话 —— 每个 Discord/Telegram 频道一条「lane」，跑在 tmux 里，由一个 AF_UNIX broker 统一调度。
+
+> **从 [sypsyp97/claude-hermes](https://github.com/sypsyp97/claude-hermes) 分叉**（它本身又 fork 自 [moazbuilds/claudeclaw](https://github.com/moazbuilds/claudeclaw)）。MIT。基础 Hermes daemon、Telegram/Discord 桥接、SQLite 状态引擎和 memory 层都继承自上游；本分叉新增 broker + 每条 lane 的 channel-shim，把 Discord 消息路径从按消息计费的 `claude -p` 切换过去。
 
 > 🇬🇧 [English README](README.md)
 
-Claude Hermes 把你的 Claude Code 变成一个不睡觉的个人助理：后台 daemon 常驻，按 schedule 执行任务，在 Telegram 和 Discord 上接话，转写语音命令，还会从你的使用中自己学新 skills。
+hermes-broker 为每个频道维持一个**长驻的交互式 `claude` 会话**，而不是每条消息起一个按量计费的 `claude -p` 子进程。每个频道对应一条「lane」：自己 tmux 会话里的长驻 `claude --channels` REPL，计费走你的 Max/Pro **订阅**而非按 token 的 API 计量。一个受监督的 broker（即原 Hermes daemon）持有唯一的 Discord gateway、路由、白名单和一个**持久化 SQLite inbox**，通过 AF_UNIX socket 把消息分发给 N 个轻量的每-lane channel-shim。计量版 `claude -p` 路径仍在，由 `discord.useBrokerSessions` 开关控制（一键回滚）。架构见 [docs/broker-design.md](docs/broker-design.md)，运维见 [docs/broker-operations.md](docs/broker-operations.md)。
+
+下面其余内容 —— Telegram/Discord 桥接、heartbeat、cron、自动晋升的 skills pipeline、memory 层、verify 把关的自我进化 loop —— 均继承自 claude-hermes，按原文档工作。对外只保留 Telegram 和 Discord 两个入口，没有 Web dashboard。
 
 ## 为什么是 Hermes（相对它 fork 来的 Claw）
 

@@ -1,44 +1,64 @@
-# Claude Hermes
+# hermes-broker
 
-> **Fork of [moazbuilds/claudeclaw](https://github.com/moazbuilds/claudeclaw).** Rebuilt around a SQLite state engine, an envelope-based router, an auto-promoting skills pipeline, and a human-triggered, verify-gated self-evolution loop. The Telegram and Discord bridges are the only interfaces — no web dashboard.
+> A multi-session Claude broker: long-running, **subscription-billed** Claude Code sessions — one "lane" per Discord/Telegram channel, in tmux, behind an AF_UNIX broker.
+
+> **Diverged from [sypsyp97/claude-hermes](https://github.com/sypsyp97/claude-hermes)** (itself a fork of [moazbuilds/claudeclaw](https://github.com/moazbuilds/claudeclaw)). MIT. The base Hermes daemon, Telegram/Discord bridges, SQLite state engine, and memory layer are inherited; this fork adds the broker + per-lane channel-shim and re-points the Discord message path off the metered `claude -p` per-message path.
 
 > 🇨🇳 [中文 README](README.zh.md)
 
-Claude Hermes turns your Claude Code into a personal assistant that never sleeps. It runs as a background daemon, executes tasks on a schedule, responds on Telegram and Discord, transcribes voice commands, and learns new skills from your usage.
+## What this is
 
-## Why Hermes (vs. the Claw fork it grew out of)
+hermes-broker keeps a **persistent interactive `claude` session alive per channel** instead of spawning a metered `claude -p` subprocess per message. Each channel maps to a "lane": a long-running `claude --channels` REPL in its own tmux session, billed against your Max/Pro **subscription** rather than the per-token API meter.
 
-| | Hermes | Claw |
+One supervised **broker** (the existing Hermes daemon) owns the single Discord gateway, routing, allowlist, and a **durable SQLite inbox**. It fans inbound messages over an AF_UNIX socket to **N thin per-lane MCP channel-shims**, each glued to exactly one `claude` REPL. A crash in one lane never deafens the others; every inbound is persisted, ack'd, deduped, and replayable. You can `tmux attach` into any lane to watch it live.
+
+The metered `claude -p` path is still there, behind the `discord.useBrokerSessions` flag (one-flip rollback).
+
+See [docs/broker-design.md](docs/broker-design.md) for the architecture rationale and [docs/broker-operations.md](docs/broker-operations.md) for how the deployed system runs (launchd, logs, inbox recovery, the egress security model, the single-flight + wedge-self-heal protections).
+
+## How it differs from claude-hermes
+
+| | hermes-broker | claude-hermes (upstream) |
 | --- | --- | --- |
-| Storage | `bun:sqlite` + FTS5, single `state.db` | flat JSON files |
-| Sessions | scope-based router (`dm`, `per-channel-user`, `per-thread`, `shared`, `workspace`) | global + per-thread overrides |
-| Skills | candidate → active with a rollback window (`shadow` on regression) | manual install only |
-| Self-evolution | human-triggered, verify-gated: auto-commits on green, reverts on red | none |
-| Model routing | agentic mode picks Opus for planning / Sonnet for implementation per message | single-model |
-| Web dashboard | removed — talk to the daemon via Telegram/Discord/CLI | yes |
-| Verify pipeline | typecheck + lint + unit + smoke + integration, all five must be green | manual |
+| Message path | persistent interactive `claude --channels` session per channel | one `claude -p --resume` subprocess per message |
+| Billing | subscription (Max/Pro) — long-lived interactive session | metered / API-billed per message |
+| Session lifetime | long-running "lanes" in tmux, attachable, restartable per-lane | spawned and torn down per turn |
+| Transport | AF_UNIX broker + per-lane stdio MCP channel-shim | direct `Bun.spawn` of the CLI |
+| Delivery durability | durable SQLite inbox (`pending`→`delivered`→`answered`), de-dup, ordered replay | in-process, no cross-restart replay |
+| Failure isolation | per-lane; broker is the only always-up component | per-subprocess, no shared gateway |
+| Egress | single broker-owned path, gated by `assertBrokerEgressAllowed` (allowlist + lane ownership) | direct `sendMessage` from the runner |
+
+Everything else — the Telegram/Discord bridges, heartbeat, cron, the auto-promoting skills pipeline, the memory layer, the verify-gated self-evolution loop — is inherited from claude-hermes and works as documented below. No web dashboard; the Telegram and Discord bridges are the only interfaces.
 
 ## Install
 
-Easiest path — install from the Claude Code plugin marketplace. Inside any Claude Code session, run:
+This fork (the broker) is run **from source** — the broker + per-lane shim aren't in the upstream plugin. Clone and point Claude Code at the working tree:
+
+```bash
+git clone https://github.com/tkwong/hermes-broker.git
+cd hermes-broker
+bun install
+bun run verify
+```
+
+```
+/plugin marketplace add /absolute/path/to/hermes-broker
+/plugin install claude-hermes@claude-hermes
+/claude-hermes:start
+```
+
+The setup wizard walks you through model, heartbeat, Telegram, Discord, and security; the daemon then runs in the background. Bun is the only runtime dependency — `start` will offer to install it for you if it's missing. Set `discord.useBrokerSessions: true` in `.claude/hermes/settings.json` to route Discord through the broker (default off = the metered `claude -p` path).
+
+If you previously ran the upstream Claw daemon in this workspace, the first `start` migrates `.claude/claudeclaw/` → `.claude/hermes/` once and then leaves the legacy directory untouched as a safety net.
+
+### Vanilla claude-hermes (no broker)
+
+For the upstream agent without the broker, install from the Claude Code plugin marketplace instead:
 
 ```
 /plugin marketplace add sypsyp97/claude-hermes
 /plugin install claude-hermes@claude-hermes
 /claude-hermes:start
-```
-
-The setup wizard walks you through model, heartbeat, Telegram, Discord, and security; the daemon then runs in the background. Bun is the only runtime dependency — `start` will offer to install it for you if it's missing.
-
-If you previously ran the upstream Claw daemon in this workspace, the first `start` migrates `.claude/claudeclaw/` → `.claude/hermes/` once and then leaves the legacy directory untouched as a safety net.
-
-### Develop from source
-
-```bash
-git clone https://github.com/sypsyp97/claude-hermes.git
-cd claude-hermes
-bun install
-bun run verify
 ```
 
 Then point Claude Code at the working tree:
@@ -70,14 +90,15 @@ The daemon auto-routes channels by name:
 - **DMs** — default: per-user memory, reply to every message.
 - **Manual override:** per-channel `channel_policies` rows in SQLite win over the name-based default.
 
-### Multi-session threads (Discord)
-- **Independent thread sessions:** each Discord thread gets its own Claude CLI session.
-- **Parallel processing:** messages in different threads don't block each other.
-- **Auto-create:** the first message in a new thread bootstraps a fresh session.
-- **Cleanup:** thread sessions are dropped when the thread is deleted or archived.
-- **Backwards-compatible:** DMs and main-channel messages keep using the global session.
+### Multi-session lanes (Discord)
+With `useBrokerSessions` on, each channel/thread gets its own long-running **tmux lane** (a persistent `claude --channels` session) via the broker:
+- **Independent lanes:** a channel/thread maps to one lane; a crash in one never deafens the others.
+- **Parallel processing:** different lanes don't block each other.
+- **Auto-create + cold-start:** the first inbound to a new channel/thread spawns its lane; an idle-reaped or recycled lane cold-starts on the next message (the durable inbox replays the unanswered prompt).
+- **Self-healing:** a lane whose shim loses the broker socket is detected (stale pong while its tmux is alive) and recycled automatically; a second daemon can't steal a live broker's socket (single-flight).
+- **Attachable:** `tmux attach -t hermes-workspace-<hash>-<rand>` to watch a lane live.
 
-See [docs/MULTI_SESSION.md](docs/MULTI_SESSION.md) for the routing details.
+With the broker off, the metered path keeps the per-message session model. See [docs/broker-design.md](docs/broker-design.md) and [docs/broker-operations.md](docs/broker-operations.md) for the lane model; [docs/MULTI_SESSION.md](docs/MULTI_SESSION.md) covers the upstream per-thread routing.
 
 ### Reliability and control
 - **Agentic model routing:** classify each turn as `planning` (→ Opus) or `implementation` (→ Sonnet) by keyword/phrase. Modes are fully configurable in `settings.json`; disable to pin a single model.
@@ -133,7 +154,7 @@ MIT — see [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-Started as a fork of [moazbuilds/claudeclaw](https://github.com/moazbuilds/claudeclaw); the shared-name files that remain (Telegram + Discord bridges, voice transcription, cron/heartbeat scaffolding) have since been rewritten from scratch against the test suite.
+Diverged from [sypsyp97/claude-hermes](https://github.com/sypsyp97/claude-hermes) — the direct base for everything except the broker + per-lane channel-shim. claude-hermes in turn started as a fork of [moazbuilds/claudeclaw](https://github.com/moazbuilds/claudeclaw); the shared-name files that remain (Telegram + Discord bridges, voice transcription, cron/heartbeat scaffolding) were rewritten from scratch against the test suite.
 
 The self-evolve cadence (small step, verify-gated, journal-everything) is lifted from [yologdev/yoyo-evolve](https://github.com/yologdev/yoyo-evolve).
 
