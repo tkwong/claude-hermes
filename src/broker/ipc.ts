@@ -26,7 +26,7 @@
  * NOT import discord.ts (egress is injected via the onReply callback).
  */
 
-import { createServer, type Server, type Socket } from "node:net";
+import { createServer, type Server, Socket } from "node:net";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { unlink } from "node:fs/promises";
@@ -123,6 +123,48 @@ export function brokerSockPath(): string {
   }
   const tag = createHash("sha256").update(process.cwd()).digest("hex").slice(0, 12);
   return join(tmpdir(), `hermes-${tag}`, "broker.sock");
+}
+
+/**
+ * Is `sockPath` owned by a LIVE broker? A successful `connect` means a process is
+ * accepting on it (live owner) → true. `ECONNREFUSED` (stale socket file, no
+ * acceptor), `ENOENT` (no file), `ENOTSOCK` (a leftover regular file), or a probe
+ * timeout → false (safe to unlink + bind over). The timeout is conservative for
+ * AVAILABILITY: a connect to a local unix socket with a live acceptor returns
+ * essentially instantly, so a timeout almost always means "no live owner" — we
+ * must not block a legitimate boot on a slow probe.
+ */
+function probeSocketAlive(sockPath: string, timeoutMs = 300): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let sock: Socket | undefined;
+    const finish = (alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock?.destroy();
+      } catch {
+        // best-effort
+      }
+      resolve(alive);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    // Construct the socket and attach BOTH listeners BEFORE calling connect():
+    // Bun emits 'error' (e.g. ENOENT for a missing path) synchronously inside
+    // connect(), so a listener attached afterwards is too late and the error
+    // surfaces as an unhandled "error between tests". `.connect()` after the
+    // handlers are wired makes the probe robust to sync or async failures.
+    sock = new Socket();
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false)); // ENOENT / ECONNREFUSED / ENOTSOCK
+    try {
+      sock.connect(sockPath);
+    } catch {
+      finish(false); // any synchronous throw ⇒ no live owner ⇒ safe to bind
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -272,9 +314,18 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   // then never costs a 30s lane stall).
   const seqToMsgId = new Map<number, string>();
 
-  // Ensure the parent dir exists (mode 0700) and unlink any stale socket so the
-  // bind doesn't EADDRINUSE on a crashed-daemon leftover.
+  // Ensure the parent dir exists (mode 0700), then PROBE the socket before
+  // touching it. A second daemon that slips past the PID-file gate (stale/lost
+  // pidfile) used to unconditionally unlink + rebind here, STEALING a live
+  // incumbent's socket and orphaning its shims. Now: if a live broker answers a
+  // connect, refuse (single-flight — don't steal); only a stale/dead socket file
+  // (ECONNREFUSED / ENOENT / not-a-socket) is safe to unlink + bind over.
   mkdirSync(dirname(sockPath), { recursive: true, mode: 0o700 });
+  if (await probeSocketAlive(sockPath)) {
+    throw new Error(
+      `broker socket ${sockPath} is already owned by a live broker — refusing to start a second broker (single-flight). Stop the running daemon first.`,
+    );
+  }
   await unlink(sockPath).catch(() => {});
 
   function waitersFor(sessionKey: string): Map<string, DeliveryWaiter[]> {

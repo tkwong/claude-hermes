@@ -419,3 +419,65 @@ describe("daemon-registry — migrateGlobalRegistry", () => {
     expect(existsSync(globalPath)).toBe(false);
   });
 });
+
+// Layer A1 (single-flight): on boot, dead daemon rows linger because a kill -9
+// skips the SIGTERM cleanup that would unregister them (confirmed live: a dead
+// pid 85452 stayed in daemons.json). pruneDeadDaemons drops rows whose process
+// is gone so the registry reflects reality and a stale ghost can't mislead the
+// boot conflict check.
+describe("daemon-registry — pruneDeadDaemons", () => {
+  const esrch = (): never => {
+    const err = new Error("no such process") as NodeJS.ErrnoException;
+    err.code = "ESRCH";
+    throw err;
+  };
+  const eperm = (): never => {
+    const err = new Error("operation not permitted") as NodeJS.ErrnoException;
+    err.code = "EPERM";
+    throw err;
+  };
+
+  test("drops dead pids, keeps live ones, returns the survivors", async () => {
+    await registerDaemon({ pid: 111, cwd: "/a" }, { path: registryPath });
+    await registerDaemon({ pid: 222, cwd: "/b" }, { path: registryPath });
+    await registerDaemon({ pid: 333, cwd: "/c" }, { path: registryPath });
+    // 222 is dead (kill probe throws ESRCH); 111 and 333 are alive.
+    const kill = (pid: number) => {
+      if (pid === 222) esrch();
+    };
+
+    const survivors = await registry.pruneDeadDaemons({ path: registryPath, kill });
+
+    expect(survivors.map((d) => d.pid).sort((x, y) => x - y)).toEqual([111, 333]);
+    const onDisk = await listDaemons({ path: registryPath });
+    expect(onDisk.map((d) => d.pid).sort((x, y) => x - y)).toEqual([111, 333]);
+  });
+
+  test("a process we lack permission to signal (EPERM) counts as alive", async () => {
+    await registerDaemon({ pid: 444, cwd: "/a" }, { path: registryPath });
+    // EPERM means the process exists but isn't ours → keep it (not dead).
+    const kill = (pid: number) => {
+      if (pid === 444) eperm();
+    };
+    const survivors = await registry.pruneDeadDaemons({ path: registryPath, kill });
+    expect(survivors.map((d) => d.pid)).toEqual([444]);
+  });
+
+  test("unlinks the file when every row is dead", async () => {
+    await registerDaemon({ pid: 555, cwd: "/a" }, { path: registryPath });
+    const survivors = await registry.pruneDeadDaemons({ path: registryPath, kill: esrch });
+    expect(survivors).toEqual([]);
+    expect(existsSync(registryPath)).toBe(false);
+  });
+
+  test("no-op (no rewrite) when all rows are alive", async () => {
+    await registerDaemon({ pid: 666, cwd: "/a" }, { path: registryPath });
+    const before = await readFile(registryPath, "utf8");
+    const survivors = await registry.pruneDeadDaemons({
+      path: registryPath,
+      kill: () => undefined,
+    });
+    expect(survivors.map((d) => d.pid)).toEqual([666]);
+    expect(await readFile(registryPath, "utf8")).toBe(before);
+  });
+});

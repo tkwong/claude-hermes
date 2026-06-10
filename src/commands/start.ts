@@ -16,7 +16,7 @@ import { executeScheduledJob } from "../scheduler";
 import { migrateIfNeeded } from "../migrate/legacy";
 import { migrateLegacyMemory } from "../memory/files";
 import { checkExistingDaemon, cleanupPidFile, writePidFile } from "../pid";
-import { migrateGlobalRegistry, registerDaemon, unregisterDaemon } from "../runtime/daemon-registry";
+import { migrateGlobalRegistry, pruneDeadDaemons, registerDaemon, unregisterDaemon } from "../runtime/daemon-registry";
 import {
   bootstrap,
   ensureProjectClaudeMd,
@@ -121,6 +121,18 @@ export async function checkStartupPreconditions(_cwd?: string): Promise<StartupP
   } catch (err) {
     console.error(
       `[${new Date().toLocaleTimeString()}] Registry migration failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  // Prune dead daemon rows AFTER migration (so freshly-migrated dead rows are
+  // pruned too). A kill -9 leaves a ghost pid in daemons.json; clearing it keeps
+  // `status`/`stop-all` honest and stops a stale row from misleading diagnostics.
+  // Best-effort — a prune failure never blocks boot.
+  try {
+    await pruneDeadDaemons();
+  } catch (err) {
+    console.error(
+      `[${new Date().toLocaleTimeString()}] Daemon registry prune failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 

@@ -10,7 +10,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { connect, type Socket } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openInbox, type InboxMeta } from "./inbox";
@@ -294,5 +294,38 @@ describe("broker ipc (fake shim)", () => {
     await new Promise((r) => setTimeout(r, 1100));
     expect(recycled).toContain("s7");
     shim.close();
+  });
+
+  // Layer A2 (single-flight): startBrokerIpc unconditionally unlink()ed the socket
+  // before bind, so a second daemon could steal a live incumbent's socket and
+  // orphan its shims. The bind must probe first: refuse if a live owner answers,
+  // unlink only a stale/dead socket.
+  test("refuses to bind when a live broker already owns the socket", async () => {
+    // beforeEach already started a live broker on sockPath.
+    await expect(
+      startBrokerIpc({
+        sockPath,
+        inboxDb: db,
+        onReply: async () => {},
+        ensureSession: async () => {},
+        recycleSession: async () => {},
+        verifyToken: () => true,
+      })
+    ).rejects.toThrow(/already owned by a live (daemon|broker)|single-flight/i);
+  });
+
+  test("binds over a stale socket file when no live owner answers", async () => {
+    const stalePath = join(dir, "stale.sock");
+    writeFileSync(stalePath, ""); // leftover file from a crashed daemon, no listener
+    const ipc2 = await startBrokerIpc({
+      sockPath: stalePath,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: () => true,
+    });
+    expect(ipc2).toBeDefined();
+    await ipc2.close();
   });
 });

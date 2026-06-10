@@ -91,6 +91,18 @@ export interface SessionSupervisorOptions {
    */
   sweepIntervalMs?: number;
   /**
+   * Wedge self-heal threshold: a lane that is `live` with an ALIVE tmux but has
+   * not ponged for this long has a wedged shim — its socket to the broker is
+   * dead (stolen/reconnect-looping with an unverifiable token), so it never
+   * re-enters the IPC heartbeat's connected set and would otherwise stay mute
+   * forever. The sweep recycles it (kill tmux + respawn with a fresh token).
+   * A healthy connected lane pongs every PING_INTERVAL_MS (10s) regardless of
+   * claude busyness, so this is a true wedge signal. Default 90s = 3x the IPC's
+   * 30s connected-wedge window, so the IPC heartbeat handles still-connected
+   * lanes first and the sweep only mops up the orphans-not-in-conns.
+   */
+  staleLanePongMs?: number;
+  /**
    * Reap (kill tmux + drop the registry entry) a lane with no USER activity (no
    * inbound) for this long. Reclaims abandoned-conversation lanes so a long-lived
    * daemon doesn't accumulate idle claude processes. A reaped lane cold-starts on
@@ -142,6 +154,12 @@ export interface SessionSupervisor {
   markPong(sessionKey: string): void;
   get(sessionKey: string): SessionEntry | undefined;
   list(): SessionEntry[];
+  /**
+   * Run one liveness sweep now: idle-reap, recycle lanes whose tmux died, and
+   * recycle `live` lanes whose shim has gone silent (wedge self-heal). Normally
+   * driven by the internal timer; exposed so it can be triggered deterministically.
+   */
+  sweep(): Promise<void>;
   shutdown(): Promise<void>;
 }
 
@@ -154,6 +172,10 @@ const DEFAULT_BREAKER_THRESHOLD = 5;
 // ran concurrently). Tunable via discord.connectTimeoutSeconds.
 const DEFAULT_CONNECT_TIMEOUT_MS = 120_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
+// 3x the IPC heartbeat's connected-wedge window (MAX_MISSED_PONGS * PING_INTERVAL_MS
+// = 30s): the IPC handles still-connected wedged lanes; the sweep mops up the
+// orphans that fell out of `conns` (can't re-hello) after a longer grace.
+const DEFAULT_STALE_LANE_PONG_MS = 90_000;
 const DEFAULT_IDLE_REAP_MS = 60 * 60_000; // 1 hour of no user activity → reap
 const DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux";
 
@@ -244,6 +266,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const breakerThreshold = opts.breakerThreshold ?? DEFAULT_BREAKER_THRESHOLD;
   const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
+  const staleLanePongMs = opts.staleLanePongMs ?? DEFAULT_STALE_LANE_PONG_MS;
   // Idle-reap: kill a lane with no user activity for this long (0 = disabled).
   const idleReapMs = opts.idleReapMs ?? DEFAULT_IDLE_REAP_MS;
   const tmuxBin = opts.tmuxBin ?? DEFAULT_TMUX_BIN;
@@ -292,14 +315,20 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     for (const s of sessions) {
       const tmuxName = typeof s?.tmuxName === "string" ? s.tmuxName : undefined;
       if (!tmuxName) continue;
-      if (tmuxHasSession(tmuxName)) {
-        log(`reconcile: killing orphan tmux ${tmuxName} (stale token from prior broker)`);
-        tmuxKillSession(tmuxName);
-        killed += 1;
-      }
+      // Kill UNCONDITIONALLY. At boot the in-memory registry is empty, so every
+      // persisted lane is from a prior broker and unadoptable (its token can never
+      // verify). Gating on tmuxHasSession would leak a still-live orphan whenever
+      // the probe transiently false-negatives (tmux server momentarily down /
+      // racing). tmuxKillSession is idempotent — killing a gone session is a
+      // harmless no-op. Safe because each cwd has a single broker (one registry +
+      // one socket, enforced by the boot single-flight check), so we never kill a
+      // peer broker's lanes.
+      log(`reconcile: killing orphan tmux ${tmuxName} (unadoptable token from prior broker)`);
+      tmuxKillSession(tmuxName);
+      killed += 1;
     }
     if (sessions.length > 0) {
-      log(`reconcile: ${sessions.length} persisted lane(s), ${killed} orphan tmux killed`);
+      log(`reconcile: ${sessions.length} persisted lane(s), ${killed} orphan tmux kill(s) issued`);
     }
   }
 
@@ -715,8 +744,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    * lane that has overshot its connect window, is recycled (automatic → backoff
    * + breaker). Per-session isolation: each entry handled independently.
    */
-  function sweepOnce(): void {
+  async function sweepOnce(): Promise<void> {
     if (shuttingDown) return;
+    const pending: Promise<void>[] = [];
     for (const entry of registry.values()) {
       // Idle-reap first: a lane with no user activity for idleReapMs is killed
       // outright (no respawn) and dropped from the registry; the next inbound
@@ -730,18 +760,31 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         void persist().catch(() => undefined);
         continue;
       }
-      if (entry.state === "live" && !tmuxHasSession(entry.tmuxName)) {
-        log(`sweep: lane ${entry.sessionKey} tmux gone while live; recycling`);
-        void recycleSession(entry.sessionKey, "tmux session died (sweep)").catch(() => undefined);
+      if (entry.state === "live") {
+        const alive = tmuxHasSession(entry.tmuxName);
+        if (!alive) {
+          log(`sweep: lane ${entry.sessionKey} tmux gone while live; recycling`);
+          pending.push(recycleSession(entry.sessionKey, "tmux session died (sweep)").catch(() => undefined));
+        } else if (now() - entry.lastPongAt > staleLanePongMs) {
+          // Wedge self-heal: tmux is alive but the shim has gone silent — its
+          // socket to the broker is dead (stolen / reconnect-looping with an
+          // unverifiable token), so it fell out of the IPC heartbeat's connected
+          // set and would stay mute forever. Recycle it (kill + fresh-token
+          // respawn) so the new shim hello's with a token this broker minted.
+          const silentS = Math.round((now() - entry.lastPongAt) / 1000);
+          log(`sweep: lane ${entry.sessionKey} alive but silent ${silentS}s (shim wedged); recycling`);
+          pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
+        }
       } else if (
         entry.state === "spawning" &&
         now() - entry.bootAt > connectTimeoutMs &&
         !tmuxHasSession(entry.tmuxName)
       ) {
         log(`sweep: lane ${entry.sessionKey} spawning but tmux gone; recycling`);
-        void recycleSession(entry.sessionKey, "spawn died (sweep)").catch(() => undefined);
+        pending.push(recycleSession(entry.sessionKey, "spawn died (sweep)").catch(() => undefined));
       }
     }
+    await Promise.allSettled(pending);
   }
 
   // Crash-recovery: kill orphan tmux sessions from a prior broker before serving.
@@ -754,11 +797,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sweepTimer =
     sweepIntervalMs > 0
       ? setInterval(() => {
-          try {
-            sweepOnce();
-          } catch (e) {
+          void sweepOnce().catch((e) => {
             log(`sweep error: ${e instanceof Error ? e.message : String(e)}`);
-          }
+          });
         }, sweepIntervalMs)
       : null;
   if (sweepTimer && typeof sweepTimer.unref === "function") sweepTimer.unref();
@@ -785,6 +826,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     markPong,
     get,
     list,
+    sweep: sweepOnce,
     shutdown,
   };
 }

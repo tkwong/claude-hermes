@@ -61,6 +61,48 @@ export function registerDaemon(entry: { pid: number; cwd: string }, opts: Regist
   });
 }
 
+/**
+ * Drop registry rows whose process is gone, returning the survivors. A `kill -9`
+ * skips the SIGTERM cleanup that would `unregisterDaemon`, so a dead pid lingers
+ * (confirmed live: a dead pid 85452 stayed in `daemons.json`); nothing pruned it
+ * at boot, only `--stop-all`. Called on daemon boot so the registry reflects
+ * reality before the single-flight conflict check consults it.
+ *
+ * Liveness via `process.kill(pid, 0)` (injectable as `kill` for tests): no throw
+ * or `EPERM` ⇒ the process exists (alive); `ESRCH` ⇒ gone (dead). A pid the OS
+ * has recycled for an unrelated process would read alive — acceptable, since the
+ * worst case is keeping one stale row, not deleting a live daemon's.
+ */
+export function pruneDeadDaemons(
+  opts: RegistryOpts & { kill?: (pid: number, signal: number) => void } = {}
+): Promise<DaemonEntry[]> {
+  const probe = opts.kill ?? ((pid: number, signal: number) => process.kill(pid, signal));
+  const isAlive = (pid: number): boolean => {
+    try {
+      probe(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+  };
+  let survivors: DaemonEntry[] = [];
+  return enqueue(async () => {
+    const path = resolveRegistryPath(opts);
+    const existing = await readEntries(path);
+    survivors = existing.filter((e) => isAlive(e.pid));
+    if (survivors.length === existing.length) return; // all alive — no rewrite
+    if (survivors.length === 0) {
+      try {
+        await unlink(path);
+      } catch {
+        // best-effort
+      }
+      return;
+    }
+    await writeEntries(path, survivors);
+  }).then(() => survivors);
+}
+
 export function unregisterDaemon(pid: number, opts: RegistryOpts = {}): Promise<void> {
   return enqueue(async () => {
     const path = resolveRegistryPath(opts);

@@ -8,7 +8,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -258,6 +258,105 @@ describe("session supervisor (stubbed spawn)", () => {
     // Next inbound cold-starts a fresh lane (reap is invisible to the user).
     await sup.ensureSession("workspace:idle", "/tmp/p");
     expect(sup.get("workspace:idle")?.state).toBe("spawning");
+    await sup.shutdown();
+  });
+
+  // Layer B (wedge self-heal): a lane whose shim lost the broker socket
+  // reconnect-loops with a token the broker can't verify, so it never re-enters
+  // the IPC heartbeat's `conns` set and is never pinged/recycled there. Its tmux
+  // is still ALIVE, so the existing `live && !tmuxHasSession` sweep branch misses
+  // it. It sits `state:"live"` with a frozen lastPongAt. The sweep must detect a
+  // live-but-silent lane (stale lastPongAt while tmux is alive) and recycle it.
+  test("sweep recycles a live lane whose shim is wedged (stale pong, tmux alive)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls, live } = makeSup({
+      now: () => clock,
+      staleLanePongMs: 90_000,
+    });
+    await sup.ensureSession("workspace:wedged", "/tmp/p");
+    sup.markPong("workspace:wedged"); // → live, lastPongAt = clock
+    const tmuxName = sup.get("workspace:wedged")?.tmuxName ?? "";
+    expect(sup.get("workspace:wedged")?.state).toBe("live");
+    expect(live.has(tmuxName)).toBe(true); // tmux is alive
+
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    const spawnsBefore = calls.filter((c) => c.args[0] === "new-session").length;
+
+    clock += 100_000; // 100s of silence (> 90s threshold), tmux still alive
+    await sup.sweep();
+
+    // Recycled: the wedged lane's tmux was killed and a fresh one respawned.
+    const killsAfter = calls.filter((c) => c.args[0] === "kill-session").length;
+    const spawnsAfter = calls.filter((c) => c.args[0] === "new-session").length;
+    expect(killsAfter).toBeGreaterThan(killsBefore);
+    expect(spawnsAfter).toBeGreaterThan(spawnsBefore);
+    await sup.shutdown();
+  });
+
+  test("sweep leaves a live lane alone while it is still ponging (fresh lastPongAt)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({ now: () => clock, staleLanePongMs: 90_000 });
+    await sup.ensureSession("workspace:healthy", "/tmp/p");
+    sup.markPong("workspace:healthy");
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    clock += 30_000; // 30s < 90s threshold
+    sup.markPong("workspace:healthy"); // still ponging
+    await sup.sweep();
+
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    expect(sup.get("workspace:healthy")?.state).toBe("live");
+    await sup.shutdown();
+  });
+
+  // Layer C (boot reconcile robustness): at boot the in-memory registry is empty,
+  // so every persisted lane is from a prior broker and unadoptable (its token can
+  // never verify). reconcileOnBoot must kill each one's tmux UNCONDITIONALLY —
+  // gating on a `tmuxHasSession` probe that can transiently false-negative (tmux
+  // server momentarily down) would leak a live orphan past the restart.
+  test("reconcileOnBoot kills every persisted lane's tmux, even when has-session reads false", async () => {
+    const live = new Set<string>(["hermes-alive-1"]); // an alive lane from a prior broker
+    writeFileSync(
+      registryPath,
+      JSON.stringify({
+        sessions: [
+          { sessionKey: "workspace:a", tmuxName: "hermes-alive-1" },
+          { sessionKey: "workspace:b", tmuxName: "hermes-ghost-2" }, // has-session reads false
+        ],
+      })
+    );
+    const { spawn, calls } = makeSpawn({ liveSessions: live });
+    const sup = createSessionSupervisor({
+      sockPath: join(dir, "broker.sock"),
+      registryPath,
+      spawn,
+      sweepIntervalMs: 0,
+    });
+    const killed = calls
+      .filter((c) => c.args[0] === "kill-session")
+      .map((c) => c.args[c.args.indexOf("-t") + 1]);
+    expect(killed).toContain("hermes-alive-1");
+    expect(killed).toContain("hermes-ghost-2"); // killed despite has-session=false
+    await sup.shutdown();
+  });
+
+  test("sweep wedge branch does not touch a spawning lane (connect watchdog owns that)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      staleLanePongMs: 90_000,
+      connectTimeoutMs: 10_000,
+    });
+    await sup.ensureSession("workspace:booting", "/tmp/p"); // spawning, never pongs
+    expect(sup.get("workspace:booting")?.state).toBe("spawning");
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    clock += 100_000; // stale, but tmux alive so the spawning branch (needs dead tmux) won't fire either
+    await sup.sweep();
+
+    // The wedge branch is gated on state==="live", so a spawning lane is untouched by it.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    expect(sup.get("workspace:booting")?.state).toBe("spawning");
     await sup.shutdown();
   });
 });
