@@ -1,5 +1,11 @@
-import { describe, expect, test } from "bun:test";
-import { DISCORD_API, discordApi, type FetchLike } from "./discord-api";
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  configureRestWatchdog,
+  DISCORD_API,
+  discordApi,
+  type FetchLike,
+  resetRestWatchdog,
+} from "./discord-api";
 
 interface FakeFetchCall {
   url: string;
@@ -323,5 +329,89 @@ describe("discordApi — defaults", () => {
     // shaped to accept no deps without throwing at the type level. This test
     // exists so a future refactor that breaks the optional-deps contract fails.
     expect(typeof discordApi).toBe("function");
+  });
+});
+
+// REST watchdog: the proven 2026-06-10 outage was a wedged Bun keep-alive pool —
+// every discordApi call threw "Unable to connect" for minutes even though the
+// machine's network had recovered. The retry budget can't fix it (every attempt
+// re-uses the poisoned pool). The watchdog counts CONSECUTIVE network/timeout
+// failures and, past a threshold, fires a hook so the daemon can self-recover
+// (process.exit → launchd respawns a clean daemon). Any response received resets
+// the counter (a 4xx/5xx means the connection works — only the wedge counts).
+describe("discordApi — REST watchdog (persistent-failure self-recovery)", () => {
+  afterEach(() => resetRestWatchdog()); // restore neutral defaults so other files aren't affected
+
+  test("fires onPersistentFailure after threshold consecutive network failures", async () => {
+    let fired = 0;
+    let firedCount = 0;
+    resetRestWatchdog();
+    configureRestWatchdog({
+      threshold: 3,
+      onPersistentFailure: (c) => {
+        fired++;
+        firedCount = c;
+      },
+    });
+
+    for (let i = 0; i < 3; i++) {
+      const { fetch, recorded } = makeFakeFetch([new Error("Unable to connect")]);
+      await discordApi("t", "GET", "/x", undefined, {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 0,
+      }).catch(() => {});
+    }
+    expect(fired).toBe(1); // fires once, not per-failure
+    expect(firedCount).toBe(3);
+  });
+
+  test("a successful response resets the failure counter", async () => {
+    let fired = 0;
+    resetRestWatchdog();
+    configureRestWatchdog({
+      threshold: 3,
+      onPersistentFailure: () => {
+        fired++;
+      },
+    });
+
+    const fail = async () => {
+      const { fetch, recorded } = makeFakeFetch([new Error("net")]);
+      await discordApi("t", "GET", "/x", undefined, {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 0,
+      }).catch(() => {});
+    };
+    const ok = async () => {
+      const { fetch, recorded } = makeFakeFetch([jsonResponse(200, {})]);
+      await discordApi("t", "GET", "/x", undefined, { fetch, sleep: makeFakeSleep(recorded) });
+    };
+    await fail();
+    await fail();
+    await ok(); // reset → counter back to 0
+    await fail();
+    await fail();
+    expect(fired).toBe(0); // never 3 consecutive
+  });
+
+  test("HTTP 4xx does NOT count as a network failure (connection works)", async () => {
+    let fired = 0;
+    resetRestWatchdog();
+    configureRestWatchdog({
+      threshold: 2,
+      onPersistentFailure: () => {
+        fired++;
+      },
+    });
+
+    for (let i = 0; i < 4; i++) {
+      const { fetch, recorded } = makeFakeFetch([textResponse(404, "nope")]);
+      await discordApi("t", "GET", "/x", undefined, { fetch, sleep: makeFakeSleep(recorded) }).catch(
+        () => {}
+      );
+    }
+    expect(fired).toBe(0);
   });
 });

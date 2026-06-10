@@ -632,6 +632,23 @@ export async function start(args: string[] = []) {
   async function initDiscord(token: string) {
     if (token && token !== discordToken) {
       const { startGateway, sendMessage, sendMessageToUser, stopGateway } = await import("./discord");
+      // Self-recovery for a wedged Discord REST connection pool (the proven
+      // 2026-06-10 outage): once discordApi has thrown connect/timeout errors on
+      // ~12 consecutive calls with no successful response in between, the pool is
+      // poisoned and no retry clears it — only a fresh process does. Exit so
+      // launchd's KeepAlive respawns a clean daemon; boot reconcile re-joins
+      // threads + re-verifies DMs. Guarded against a brief blip by the
+      // reset-on-any-response counter.
+      const { configureRestWatchdog } = await import("./discord-api");
+      configureRestWatchdog({
+        onPersistentFailure: (n) => {
+          console.error(
+            `[${ts()}] [FATAL] Discord REST wedged: ${n} consecutive connect/timeout failures with no response — exiting so launchd respawns a clean daemon.`,
+          );
+          // Give the log a tick to flush, then exit non-zero (launchd KeepAlive respawns).
+          setTimeout(() => process.exit(1), 250);
+        },
+      });
       if (discordToken) stopGateway();
       startGateway(debugFlag);
       discordStopGateway = stopGateway;

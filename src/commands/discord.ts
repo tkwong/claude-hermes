@@ -302,6 +302,9 @@ async function sendFilesToChannel(
     method: "POST",
     headers: { Authorization: `Bot ${token}` },
     body: form,
+    // multipart can't route through discordApi (JSON-only), so it needs its own
+    // timeout — without one a wedged connection hangs the lane's egress forever.
+    signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
@@ -769,7 +772,10 @@ async function downloadDiscordAttachment(
   const dir = discordInboxDir();
   await mkdir(dir, { recursive: true });
 
-  const response = await fetch(attachment.url);
+  // CDN download is on the hot inbound path (handleMessageCreate awaits it); a
+  // stalled socket without a timeout would hang the whole turn (typing spins,
+  // no reply ever). Bound it so a slow download degrades to a skip, not a hang.
+  const response = await fetch(attachment.url, { signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`Discord attachment download failed: ${response.status}`);
 
   const ext = extname(attachment.filename) || (type === "voice" ? ".ogg" : type === "image" ? ".jpg" : "");
@@ -816,6 +822,8 @@ async function respondToInteraction(
         type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
         data,
       }),
+      // A hung callback = Discord shows a permanent "application did not respond".
+      signal: AbortSignal.timeout(30_000),
     },
   );
 }
@@ -1238,6 +1246,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ content: result.message }),
+          signal: AbortSignal.timeout(30_000),
         },
       );
       return;
@@ -1398,6 +1407,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ content: body.slice(0, 2000) }),
+            signal: AbortSignal.timeout(30_000),
           },
         ).catch((err) => {
           console.error(

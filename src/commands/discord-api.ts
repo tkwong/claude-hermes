@@ -57,6 +57,56 @@ export interface DiscordApiDeps {
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+// --- REST watchdog: self-recovery for a persistently-wedged connection pool ---
+//
+// The proven 2026-06-10 outage: a transient network blip poisoned Bun's global
+// keep-alive pool, so EVERY discordApi call threw "Unable to connect" for minutes
+// even after the machine's network recovered (a fresh shell curl worked). The
+// retry budget can't fix it — all retries reuse the same dead pool. Only a daemon
+// restart cleared it. The watchdog counts CONSECUTIVE network/timeout failures
+// (a received HTTP response of ANY status resets it — the connection works) and,
+// past a threshold, fires `onPersistentFailure` exactly once. start.ts wires that
+// to `process.exit(1)`; launchd's KeepAlive respawns a clean daemon, whose boot
+// reconcile re-joins threads and re-verifies DMs.
+const DEFAULT_PERSISTENT_FAILURE_THRESHOLD = 12;
+let restNetFailures = 0;
+let restWatchdogThreshold = DEFAULT_PERSISTENT_FAILURE_THRESHOLD;
+let restWatchdogHook: ((consecutive: number) => void) | null = null;
+let restWatchdogFired = false;
+
+/** Register the self-recovery hook + (optional) threshold. Called once at boot. */
+export function configureRestWatchdog(opts: {
+  threshold?: number;
+  onPersistentFailure?: ((consecutive: number) => void) | null;
+}): void {
+  if (opts.threshold !== undefined) restWatchdogThreshold = opts.threshold;
+  if (opts.onPersistentFailure !== undefined) restWatchdogHook = opts.onPersistentFailure;
+}
+
+/** Reset the watchdog to neutral (counter 0, default threshold, no hook). For tests. */
+export function resetRestWatchdog(): void {
+  restNetFailures = 0;
+  restWatchdogThreshold = DEFAULT_PERSISTENT_FAILURE_THRESHOLD;
+  restWatchdogHook = null;
+  restWatchdogFired = false;
+}
+
+function reportRestSuccess(): void {
+  restNetFailures = 0;
+}
+
+function reportRestNetworkFailure(): void {
+  restNetFailures += 1;
+  if (restNetFailures >= restWatchdogThreshold && !restWatchdogFired && restWatchdogHook) {
+    restWatchdogFired = true;
+    try {
+      restWatchdogHook(restNetFailures);
+    } catch {
+      // a throwing hook must not mask the original network error
+    }
+  }
+}
+
 export async function discordApi<T>(
   token: string,
   method: string,
@@ -90,8 +140,14 @@ export async function discordApi<T>(
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(timeoutMs),
       });
+      // A response of ANY status proves the connection works → clear the wedge counter.
+      reportRestSuccess();
     } catch (err) {
-      if (attempt >= maxRetries) throw err;
+      // fetch threw (connect refused / DNS / timeout) — the wedge signature.
+      if (attempt >= maxRetries) {
+        reportRestNetworkFailure();
+        throw err;
+      }
       await sleep(backoffWithJitter(attempt));
       attempt++;
       continue;
