@@ -55,6 +55,19 @@ export interface SessionEntry {
    * cold-starts again on the next inbound (ensureSession), so this is invisible.
    */
   lastActivityAt: number;
+  /**
+   * When the circuit breaker last opened (now()). After breakerCooldownMs the
+   * next inbound triggers a single half-open auto-retry so a transient failure
+   * storm can't mute a channel forever without an operator /discord recycle.
+   */
+  breakerOpenedAt?: number;
+  /**
+   * When set, the lane spawns under THIS claude session id instead of the
+   * deterministic one. Used by the breaker half-open path to abandon a transcript
+   * that crashes claude on --resume: a fresh id starts a clean conversation
+   * (history lost) so a resume-crash can't brick the lane forever.
+   */
+  freshSessionId?: string;
 }
 
 /**
@@ -77,6 +90,12 @@ export interface SessionSupervisorOptions {
   backoffMaxMs?: number;
   stableResetMs?: number;
   breakerThreshold?: number;
+  /**
+   * After the breaker opens, the next inbound past this cooldown gets ONE
+   * half-open auto-retry (no operator action needed). Default 5 min; a broken
+   * lane re-opens and waits another cooldown, so retries are rate-limited.
+   */
+  breakerCooldownMs?: number;
   /**
    * Grace period after a successful tmux spawn for the shim to say hello before
    * the lane is treated as a boot failure (claude crashed / wedged at a prompt).
@@ -139,6 +158,12 @@ export interface SessionSupervisorOptions {
   spawn?: (bin: string, args: string[], opts: { cwd?: string; env?: Record<string, string> }) => TmuxResult;
   /** Clock injection for deterministic backoff/stability tests. Defaults to Date.now. */
   now?: () => number;
+  /**
+   * Injectable transcript-existence probe (resume vs fresh-session decision).
+   * Defaults to the real on-disk check; tests stub it to drive the
+   * resume-crash fallback deterministically.
+   */
+  claudeSessionExists?: (cwd: string, uuid: string) => boolean;
 }
 
 export interface SessionSupervisor {
@@ -167,6 +192,10 @@ const DEFAULT_BACKOFF_BASE_MS = 1000;
 const DEFAULT_BACKOFF_MAX_MS = 30_000;
 const DEFAULT_STABLE_RESET_MS = 60_000;
 const DEFAULT_BREAKER_THRESHOLD = 5;
+// After the breaker opens, the next inbound past this cooldown gets ONE half-open
+// auto-retry — so a transient failure storm (e.g. a network wedge) can't mute a
+// channel permanently until an operator runs /discord recycle.
+const DEFAULT_BREAKER_COOLDOWN_MS = 5 * 60_000;
 // Generous enough to cover resuming a large (multi-MB) session under load — the
 // old 30s recycled legitimately-booting lanes mid-resume (esp. when a /compact
 // ran concurrently). Tunable via discord.connectTimeoutSeconds.
@@ -264,6 +293,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const backoffMaxMs = opts.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
   const stableResetMs = opts.stableResetMs ?? DEFAULT_STABLE_RESET_MS;
   const breakerThreshold = opts.breakerThreshold ?? DEFAULT_BREAKER_THRESHOLD;
+  const breakerCooldownMs = opts.breakerCooldownMs ?? DEFAULT_BREAKER_COOLDOWN_MS;
   const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
   const staleLanePongMs = opts.staleLanePongMs ?? DEFAULT_STALE_LANE_PONG_MS;
@@ -274,6 +304,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const channelPlugin = opts.channelPlugin ?? "discord@claude-plugins-official";
   const spawn = opts.spawn ?? realSpawn;
   const now = opts.now ?? (() => Date.now());
+  const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
   const onAlert = opts.onAlert;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
@@ -429,8 +460,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // transcript on disk and --resume's it, so the conversation survives — a reaped
     // lane cold-starts WITH its history instead of as a blank slate. (--session-id
     // on an existing id errors "already in use", hence the file-existence switch.)
-    const sessionId = sessionUuidFor(entry.sessionKey);
-    const resumeArgs = claudeSessionExists(entry.cwd, sessionId)
+    // A freshSessionId (set by the breaker half-open path) abandons a transcript
+    // that crashes claude on --resume; otherwise the deterministic id resumes the
+    // conversation. Either way claude errors if --session-id reuses an existing id,
+    // hence the file-existence switch to --resume.
+    const sessionId = entry.freshSessionId ?? sessionUuidFor(entry.sessionKey);
+    const resumeArgs = sessionExists(entry.cwd, sessionId)
       ? ["--resume", sessionId]
       : ["--session-id", sessionId];
     const claudeCmd = [
@@ -551,6 +586,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     log(`lane spawn failed (#${entry.failures}) ${entry.sessionKey}: ${reason}`);
     if (entry.failures >= breakerThreshold) {
       entry.state = "breaker-open";
+      entry.breakerOpenedAt = now();
       const msg = `circuit breaker OPEN after ${entry.failures} rapid failures: ${reason}`;
       log(`${entry.sessionKey}: ${msg} — lane held; manual /discord recycle required`);
       try {
@@ -600,8 +636,26 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         return;
       }
 
-      // Breaker is open — held lane, do NOT auto-respawn. Operator must recycle.
+      // Breaker is open. Held until the cooldown elapses, then ONE half-open
+      // auto-retry on this inbound so a transient failure storm (e.g. a network
+      // wedge) recovers without an operator /discord recycle. Setting failures to
+      // threshold-1 rate-limits it: a single fresh failure re-opens the breaker
+      // (and re-stamps breakerOpenedAt) for another cooldown; a successful spawn
+      // that reaches a stable-uptime window resets failures to 0 normally.
       if (entry.state === "breaker-open") {
+        if (now() - (entry.breakerOpenedAt ?? 0) < breakerCooldownMs) return;
+        // Abandon a possibly-poisoned transcript: start the half-open retry on a
+        // FRESH session id (history lost) so a --resume that crashes claude can't
+        // brick the lane forever. Minted once; later respawns --resume the new id.
+        entry.freshSessionId ??= randomSessionUuid();
+        log(`breaker half-open for ${sessionKey}: cooldown elapsed, one auto-retry on a fresh session`);
+        entry.failures = Math.max(0, breakerThreshold - 1);
+        entry.nextBackoffMs = backoffBaseMs;
+        entry.state = "spawning";
+        if (tmuxHasSession(entry.tmuxName)) tmuxKillSession(entry.tmuxName);
+        entry.token = mintTokenValue();
+        trySpawn(entry);
+        await persist();
         return;
       }
 
@@ -876,6 +930,13 @@ function shellQuote(s: string): string {
  */
 export function sessionUuidFor(sessionKey: string): string {
   const h = createHash("sha256").update(`hermes-lane:${sessionKey}`).digest("hex");
+  const variant = ((Number.parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** Random v4-shaped UUID for a fresh (non-resumable) lane session. */
+function randomSessionUuid(): string {
+  const h = randomBytes(16).toString("hex");
   const variant = ((Number.parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }

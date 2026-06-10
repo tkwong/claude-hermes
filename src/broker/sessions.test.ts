@@ -193,6 +193,67 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // A breaker-open lane used to require a MANUAL /discord recycle — so a transient
+  // failure storm (e.g. the network wedge) muted a channel permanently. The
+  // breaker now auto-retries (half-open) once the cooldown elapses, on the next
+  // inbound: continued traffic recovers the channel without operator action.
+  test("breaker-open lane auto-retries (half-open) after the cooldown on the next inbound", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      breakerThreshold: 1,
+      breakerCooldownMs: 60_000,
+    });
+    await sup.ensureSession("workspace:hb", "/tmp/p");
+    sup.markPong("workspace:hb");
+    await sup.recycleSession("workspace:hb", "wedged"); // threshold=1 → breaker-open
+    expect(sup.get("workspace:hb")?.state).toBe("breaker-open");
+    const spawnsBefore = calls.filter((c) => c.args[0] === "new-session").length;
+
+    // Within the cooldown: an inbound does NOT respawn (still held).
+    await sup.ensureSession("workspace:hb", "/tmp/p");
+    expect(calls.filter((c) => c.args[0] === "new-session").length).toBe(spawnsBefore);
+    expect(sup.get("workspace:hb")?.state).toBe("breaker-open");
+
+    // After the cooldown: the next inbound triggers a half-open auto-retry.
+    clock += 61_000;
+    await sup.ensureSession("workspace:hb", "/tmp/p");
+    expect(calls.filter((c) => c.args[0] === "new-session").length).toBeGreaterThan(spawnsBefore);
+    expect(sup.get("workspace:hb")?.state).toBe("spawning");
+    await sup.shutdown();
+  });
+
+  // Resume-crash brick: if a lane's transcript crashes claude on --resume, every
+  // respawn re-resumes the same poison and the lane can never start (breaker opens
+  // forever). The breaker half-open retry must start a FRESH session (drop the
+  // poisoned --resume) so the lane recovers, even though history is lost.
+  test("breaker half-open starts a FRESH session, not a (poisoned) --resume", async () => {
+    let clock = 1_000_000;
+    const deterministicId = sessionUuidFor("workspace:rc");
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      breakerThreshold: 1,
+      breakerCooldownMs: 60_000,
+      // The deterministic transcript "exists" (and is poisoned); fresh ids don't.
+      claudeSessionExists: (_cwd, uuid) => uuid === deterministicId,
+    });
+    await sup.ensureSession("workspace:rc", "/tmp/p");
+    const firstSpawn = calls.find((c) => c.args[0] === "new-session");
+    expect(firstSpawn?.args.join(" ")).toContain("--resume"); // normally resumes
+    sup.markPong("workspace:rc");
+    await sup.recycleSession("workspace:rc", "resume crash"); // threshold=1 → breaker-open
+
+    clock += 61_000;
+    const before = calls.filter((c) => c.args[0] === "new-session").length;
+    await sup.ensureSession("workspace:rc", "/tmp/p"); // half-open auto-retry
+    const halfOpen = calls.filter((c) => c.args[0] === "new-session").slice(before)[0];
+    const joined = halfOpen?.args.join(" ") ?? "";
+    expect(joined).toContain("--session-id"); // fresh session
+    expect(joined).not.toContain("--resume"); // NOT the poisoned transcript
+    expect(joined).not.toContain(deterministicId); // a brand-new id
+    await sup.shutdown();
+  });
+
   test("mintToken is read-only for a live lane (does not rotate the running shim's token)", async () => {
     const { sup } = makeSup();
     await sup.ensureSession("workspace:k6", "/tmp/p");
