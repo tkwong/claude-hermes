@@ -606,6 +606,11 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const parentChatId = asString(msg.parent_chat_id);
     const name = asString(msg.name) ?? "";
     const seedText = asString(msg.seed_text) ?? undefined;
+    // The parent inbound row this create_thread answers. Creating a thread IS the
+    // lane's response to that message, so mark it answered on success — otherwise
+    // the delivered-not-answered row replays on every reconnect/recycle and the
+    // lane re-creates the thread (the stranded-row/duplicate-thread bug).
+    const seq = asNumber(msg.seq);
     if (rpcId === null) {
       logErr(`create_thread from ${sessionKey} missing rpcId; dropping`);
       return;
@@ -633,6 +638,13 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           name,
           seedText,
         });
+        if (seq !== null) {
+          try {
+            markAnswered(db, seq);
+          } catch (e) {
+            logErr(`markAnswered(${seq}) on create_thread failed: ${String(e)}`);
+          }
+        }
         safeWrite(c, { type: "create_thread_ack", sessionKey, rpcId, ok: true, threadId, parentId });
       } catch (e) {
         const error =

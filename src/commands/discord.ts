@@ -478,17 +478,31 @@ export async function brokerReply(
   }
   // Outbound files (multipart). On partial failure, tell the user which were dropped.
   if (files && files.length > 0) {
-    const { skipped } = await sendFilesToChannel(config.token, chatId, cleanedText, files, replyTo);
-    if (skipped.length > 0) {
-      await sendMessage(
-        config.token,
-        chatId,
-        `⚠️ Couldn't attach: ${skipped.join(", ")}`,
-        undefined,
-        replyTo,
+    try {
+      const { skipped } = await sendFilesToChannel(config.token, chatId, cleanedText, files, replyTo);
+      if (skipped.length > 0) {
+        await sendMessage(
+          config.token,
+          chatId,
+          `⚠️ Couldn't attach: ${skipped.join(", ")}`,
+          undefined,
+          replyTo,
+        );
+      }
+      return;
+    } catch (err) {
+      // The multipart upload threw (e.g. CDN/network/permission). Don't lose the
+      // text reply with it — send the answer as plain text + a note so the user
+      // still gets it. (If this also throws, egress fails and the row replays.)
+      console.error(
+        `[Discord] broker file upload failed, falling back to text reply: ${err instanceof Error ? err.message : err}`,
       );
+      if (cleanedText.trim()) {
+        await sendMessage(config.token, chatId, cleanedText, undefined, replyTo);
+      }
+      await sendMessage(config.token, chatId, "⚠️ Couldn't attach the file(s).", undefined, replyTo);
+      return;
     }
-    return;
   }
   // `reply_to` → native Discord reply reference (a quote of that message).
   await sendMessage(config.token, chatId, cleanedText, undefined, replyTo);

@@ -128,6 +128,7 @@ describe("broker ipc (fake shim)", () => {
       recycleSession: async (sk) => {
         recycled.push(sk);
       },
+      onCreateThread: async () => ({ threadId: "thread-xyz", parentId: "chan-A" }),
       verifyToken: (_sk, t) => t === token,
       pingIntervalMs: 300,
       maxMissedPongs: 2,
@@ -294,6 +295,38 @@ describe("broker ipc (fake shim)", () => {
     await new Promise((r) => setTimeout(r, 1100));
     expect(recycled).toContain("s7");
     shim.close();
+  });
+
+  // create_thread answers the parent inbound: a lane that responds by spinning up
+  // a thread (instead of a plain reply) must mark the triggering row answered, or
+  // it replays on every reconnect/recycle and re-creates the thread forever.
+  test("create_thread carrying the parent seq marks the row answered (no replay)", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("sct", token, 9);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const rec = await ipc.sendInbound("sct", "make me a thread", metaFor("sct", "mct"));
+    const inbound = await shim.waitFor((m) => m.type === "inbound");
+    shim.send({ type: "inbound_ack", sessionKey: "sct", seq: inbound.seq });
+
+    // The lane answers by creating a thread, passing the parent seq.
+    shim.send({
+      type: "create_thread",
+      sessionKey: "sct",
+      rpcId: "ct1",
+      parent_chat_id: "chan-A",
+      name: "spun-up thread",
+      seq: rec.seq,
+    });
+    const ack = await shim.waitFor((m) => m.type === "create_thread_ack" && m.rpcId === "ct1");
+    expect(ack.ok).toBe(true);
+
+    // The parent row is answered → does NOT replay on reconnect (no duplicate thread).
+    const shim2 = new FakeShim(sockPath);
+    await shim2.hello("sct", token, 99);
+    const helloAck = await shim2.waitFor((m) => m.type === "hello_ack");
+    expect(helloAck.replayCount).toBe(0);
+    shim.close();
+    shim2.close();
   });
 
   // Layer A2 (single-flight): startBrokerIpc unconditionally unlink()ed the socket

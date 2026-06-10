@@ -151,14 +151,20 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (!BROKER_MODE) {
       return { isError: true, content: [{ type: "text", text: "create_thread requires broker mode" }] };
     }
+    // Creating a thread IS the response to the parent inbound: peek its seq so the
+    // broker marks that row answered on success (else it replays forever and
+    // re-creates the thread on every reconnect/recycle). Consume only on success.
+    const parentSeq = peekInboundSeqFor(a.chat_id);
     const ack = await rpcCreateThread({
       parent_chat_id: a.chat_id,
       name: a.name,
       seed_text: a.seed_text,
+      seq: parentSeq,
     });
     if (!ack.ok || !ack.threadId) {
       return { isError: true, content: [{ type: "text", text: ack.error ?? "create_thread failed" }] };
     }
+    if (parentSeq !== undefined) clearInboundSeqFor(a.chat_id);
     return {
       content: [
         {
@@ -185,7 +191,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     // the row open until this point means a mid-turn shim reconnect still
     // replays the prompt (durability §4); answering only on the seq-bearing
     // reply means a progress-only reply can't strand the final answer.
-    const seq = consumeInboundSeqFor(a.chat_id);
+    // PEEK the inbound seq (don't consume yet). If egress FAILS we must leave the
+    // seq tracked so a retry still carries it + can mark the row answered —
+    // consuming up-front stranded the row 'delivered' forever (it then replayed
+    // as a spurious duplicate after the next recycle). Consume only on ack.ok.
+    const seq = peekInboundSeqFor(a.chat_id);
     const ack = await rpcReply({
       chat_id: a.chat_id,
       text: a.text,
@@ -200,6 +210,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         content: [{ type: "text", text: ack.error ?? "reply failed" }],
       };
     }
+    if (seq !== undefined) clearInboundSeqFor(a.chat_id);
     return { content: [{ type: "text", text: ack.id }] };
   }
   // POC sink: append to a log file.
@@ -349,10 +360,14 @@ const pendingProgress = new Map<string, (ack: ProgressAck) => void>();
  * inbound consumes it (becomes the final, answered reply); later replies with no
  * intervening inbound get undefined → no seq → broker leaves the row as-is.
  */
-function consumeInboundSeqFor(chatId: string): number | undefined {
-  const seq = lastSeqByChat.get(chatId);
-  if (seq !== undefined) lastSeqByChat.delete(chatId);
-  return seq;
+/** Read the tracked inbound seq WITHOUT clearing it (consume only on egress success). */
+function peekInboundSeqFor(chatId: string): number | undefined {
+  return lastSeqByChat.get(chatId);
+}
+
+/** Clear the tracked inbound seq for a chat (after a confirmed-answered reply). */
+function clearInboundSeqFor(chatId: string): void {
+  lastSeqByChat.delete(chatId);
 }
 
 function writeFrame(obj: object): void {
@@ -395,6 +410,7 @@ function rpcCreateThread(args: {
   parent_chat_id: string;
   name: string;
   seed_text?: string;
+  seq?: number;
 }): Promise<CreateThreadAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<CreateThreadAck>((resolve) => {
@@ -411,6 +427,9 @@ function rpcCreateThread(args: {
       parent_chat_id: args.parent_chat_id,
       name: args.name,
       seed_text: args.seed_text,
+      // The parent inbound this create_thread answers — the broker marks that row
+      // answered on success so it doesn't replay (and re-create the thread) forever.
+      seq: args.seq,
     });
   });
 }
