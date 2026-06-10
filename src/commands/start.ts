@@ -731,9 +731,11 @@ export async function start(args: string[] = []) {
     const sockPath = brokerSockPath();
     const supervisor = createSessionSupervisor({
       sockPath,
-      // Reap a lane after N min idle (config: discord.idleReapMinutes, default 60,
-      // 0 disables). A reaped lane cold-starts on the next message.
-      idleReapMs: (currentSettings.discord.idleReapMinutes ?? 60) * 60_000,
+      // Reap a lane after N min idle (config: discord.idleReapMinutes; 0 = off).
+      // Default OFF: the current idle-reap doesn't bump lastActivityAt during a
+      // running turn, so a non-zero default would SIGKILL a lane mid-long-turn
+      // (dropping the reply). Opt in explicitly once that's turn-aware.
+      idleReapMs: (currentSettings.discord.idleReapMinutes ?? 0) * 60_000,
       // Wait this long for a fresh lane's hello before recycling it as a failed
       // boot (config: discord.connectTimeoutSeconds, default 120). Large-session
       // resumes under load need well over the old 30s.

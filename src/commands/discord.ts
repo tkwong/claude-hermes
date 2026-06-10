@@ -169,6 +169,19 @@ const THREAD_RECONCILE_INTERVAL_MS = 120_000;
 // humans present) must not become an egress destination.
 const knownDMs = new Set<string>();
 
+// Guild channels where the allowlisted user has triggered the bot this boot
+// (mention / listen channel / thread). A lane spawned by such a trigger may reply
+// here even if the channel isn't in channelDirectories/listenChannels — otherwise
+// a mention in an unmapped channel runs a lane whose reply is silently dropped.
+// Only an authorized inbound populates it, so a lane can't reach a channel the
+// user never engaged it in.
+const triggeredChannels = new Set<string>();
+
+/** Record a guild channel the allowlisted user triggered the bot in (egress target). */
+export function registerTriggeredChannel(channelId: string): void {
+  triggeredChannels.add(channelId);
+}
+
 // Broker live-progress: chatId -> the message id of the current turn's editable
 // "status" message (e.g. "🔍 睇緊 memory…"). brokerProgress posts it once then
 // edits it in place; the turn-final reply deletes it via clearBrokerStatus.
@@ -440,9 +453,10 @@ async function assertBrokerEgressAllowed(
     mapped.has(chatId) ||
     (parentId !== undefined && mapped.has(parentId)) ||
     knownThreads.has(chatId) ||
+    triggeredChannels.has(chatId) ||
     (await verifyDmChannel(config.token, chatId, config.allowedUserIds));
   if (!allowed) {
-    throw new Error(`${caller}: chat_id ${chatId} not allowlisted (no channelDirectories/listenChannels/thread/DM match)`);
+    throw new Error(`${caller}: chat_id ${chatId} not allowlisted (no channelDirectories/listenChannels/thread/DM/trigger match)`);
   }
   const isThread = knownThreads.has(chatId);
   const channelOwner = workspaceKey(resolveChannelCwd(chatId));
@@ -907,6 +921,14 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   // channelDirectories or listenChannels. Verification (not a blind insert):
   // `!guild_id` is also true for group DMs (type 3), which must stay barred.
   if (isDM) void verifyDmChannel(config.token, channelId, config.allowedUserIds);
+
+  // Authorized guild message that triggered the bot (mention / listen channel /
+  // thread): record the channel as a valid broker egress target. Without this, a
+  // mention in a channel that isn't in channelDirectories/listenChannels spawns a
+  // lane but its reply is rejected by assertBrokerEgressAllowed ("not allowlisted")
+  // — the user gets total silence. A lane can only reply where the allowlisted
+  // user actually engaged it, so this stays safe against the exfiltration vector.
+  if (isGuild) registerTriggeredChannel(channelId);
 
   // Detect attachments — image / voice get special handling (vision /
   // transcribe); everything else is a generic file we download + hand Claude the
@@ -1552,6 +1574,13 @@ function resetGatewayState(): void {
 }
 
 function sendIdentify(token: string): void {
+  // A fresh IDENTIFY = a brand-new gateway connection with NO carried-over thread
+  // subscriptions. Clear the per-connection joinedThreads cache so rejoinThreads
+  // (on GUILD_CREATE) and reconcileGuildThreads (the 120s sweep) actually re-PUT
+  // /thread-members/@me instead of skipping every thread as "already joined" —
+  // otherwise threads go deaf after a full reconnect. (RESUME keeps subscriptions
+  // and goes through sendResume, not here, so it's not cleared on resume.)
+  joinedThreads.clear();
   sendWs({
     op: GatewayOp.IDENTIFY,
     d: {
