@@ -102,6 +102,14 @@ export interface DiscordConfig {
    * reaped lane cold-starts on the next message. Default 60; 0 disables.
    */
   idleReapMinutes?: number;
+  /**
+   * Broker connect watchdog: how long to wait for a freshly-spawned lane's shim
+   * to say hello before treating the boot as failed (recycle + backoff). Must be
+   * generous enough to cover resuming a large session under load — a multi-MB
+   * transcript resumed while a compact runs can take well past the old 30s,
+   * which got legitimately-booting lanes killed mid-resume. Default 120; min 30.
+   */
+  connectTimeoutSeconds?: number;
 }
 
 export type SecurityLevel =
@@ -366,6 +374,10 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
       idleReapMinutes:
         typeof raw.discord?.idleReapMinutes === "number" && raw.discord.idleReapMinutes >= 0
           ? raw.discord.idleReapMinutes
+          : undefined,
+      connectTimeoutSeconds:
+        typeof raw.discord?.connectTimeoutSeconds === "number" && raw.discord.connectTimeoutSeconds >= 30
+          ? raw.discord.connectTimeoutSeconds
           : undefined,
     },
     security: {

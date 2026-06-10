@@ -147,6 +147,19 @@ let readyGuildIds: Set<string> | null = null;
 // Track known thread channel IDs and their parent channel IDs for multi-session support
 const knownThreads = new Map<string, { parentId: string }>();
 
+// Threads whose MESSAGE_CREATE we've subscribed THIS gateway connection to via
+// PUT /thread-members/@me. A bot gets NO THREAD_CREATE gateway event for threads
+// it creates itself (the REST POST returns the thread but is not echoed), so a
+// self-created thread is never auto-subscribed — the bot can POST into it but
+// goes deaf to replies until a reconnect's GUILD_CREATE re-enumerates. We track
+// joins so the periodic reconcile only PUTs threads it hasn't joined this
+// connection. Cleared on gateway reset (a new connection has no subscriptions).
+const joinedThreads = new Set<string>();
+
+// Periodic thread-reconcile timer (catches threads created by any path).
+let threadReconcileTimer: ReturnType<typeof setInterval> | null = null;
+const THREAD_RECONCILE_INTERVAL_MS = 120_000;
+
 // DM channels VERIFIED this boot. A DM channel id never appears in
 // channelDirectories / listenChannels, so broker egress needs its own record of
 // which chat_ids are DMs we may reply to. Populated only by verifyDmChannel
@@ -590,6 +603,11 @@ export async function brokerCreateThread(
     { name: cleanName, type: 11 /* PUBLIC_THREAD */, auto_archive_duration: 4320 },
   );
   knownThreads.set(thread.id, { parentId: parentChatId });
+  // Self-created threads get no THREAD_CREATE echo, so the live gateway connection
+  // is never subscribed to this thread's MESSAGE_CREATE — explicitly join now, or
+  // the user's replies into it would be silently dropped (the "no response in a
+  // new thread" bug) until the next reconnect.
+  await joinThreadForGateway(config.token, thread.id);
   if (seedText && seedText.trim()) {
     await sendMessage(config.token, thread.id, seedText);
   }
@@ -615,6 +633,65 @@ function extractReactionDirective(text: string): { cleanedText: string; reaction
   return { cleanedText, reactionEmoji };
 }
 
+// --- Thread subscription helpers ---
+
+/**
+ * Subscribe the LIVE gateway connection to a thread's MESSAGE_CREATE by joining
+ * it (PUT /thread-members/@me) — the same call the THREAD_CREATE handler makes
+ * for user-opened threads. Mere membership (auto-join on create) does NOT
+ * subscribe the connection; the explicit join is what wires it up. Because the
+ * bot receives no THREAD_CREATE for its OWN creations, any code that creates a
+ * thread must call this itself, or the thread stays write-only until reconnect.
+ * Idempotent (skips if already joined this connection) + best-effort.
+ */
+async function joinThreadForGateway(token: string, threadId: string): Promise<void> {
+  if (joinedThreads.has(threadId)) return;
+  try {
+    await discordApi(token, "PUT", `/channels/${threadId}/thread-members/@me`);
+    joinedThreads.add(threadId);
+  } catch (err) {
+    console.error(`[Discord] Failed to self-join thread ${threadId} for gateway delivery: ${err}`);
+  }
+}
+
+/**
+ * Periodic reconcile: enumerate each guild's active threads and join any watched
+ * thread not yet subscribed on this connection. Catches threads created by ANY
+ * path — including a lane bulk-creating session→thread migrations via the Discord
+ * REST API directly, which never go through brokerCreateThread and never surface
+ * a THREAD_CREATE the bot can see. Without this they stay deaf until reconnect.
+ */
+async function reconcileGuildThreads(token: string): Promise<void> {
+  const guildIds = readyGuildIds ? Array.from(readyGuildIds) : [];
+  if (guildIds.length === 0) return;
+  const cfg = getSettings().discord;
+  const isWatched = (parentId?: string): boolean =>
+    !!parentId &&
+    (cfg.listenChannels.includes(parentId) || Boolean(cfg.channelDirectories?.[parentId]));
+  let joined = 0;
+  for (const guildId of guildIds) {
+    let threads: Array<{ id: string; parent_id?: string }> = [];
+    try {
+      const res = await discordApi<{ threads?: Array<{ id: string; parent_id?: string }> }>(
+        token,
+        "GET",
+        `/guilds/${guildId}/threads/active`,
+      );
+      threads = res.threads ?? [];
+    } catch (err) {
+      console.error(`[Discord] thread reconcile: list active threads failed for guild ${guildId}: ${err}`);
+      continue;
+    }
+    for (const t of threads) {
+      if (joinedThreads.has(t.id) || !t.parent_id || !isWatched(t.parent_id)) continue;
+      knownThreads.set(t.id, { parentId: t.parent_id });
+      await joinThreadForGateway(token, t.id);
+      if (joinedThreads.has(t.id)) joined++;
+    }
+  }
+  if (joined > 0) console.log(`[Discord] thread reconcile: subscribed ${joined} new watched thread(s)`);
+}
+
 // --- Thread rejoin helper ---
 async function rejoinThreads(token: string): Promise<void> {
   // Union of persisted (metered sessionManager) threads + in-memory knownThreads.
@@ -629,6 +706,7 @@ async function rejoinThreads(token: string): Promise<void> {
   for (const threadId of ids) {
     try {
       await discordApi(token, "PUT", `/channels/${threadId}/thread-members/@me`);
+      joinedThreads.add(threadId);
       if (!knownThreads.has(threadId)) {
         const ch = await discordApi<{ parent_id?: string }>(token, "GET", `/channels/${threadId}`);
         if (ch.parent_id) knownThreads.set(threadId, { parentId: ch.parent_id });
@@ -1440,6 +1518,13 @@ function resetGatewayState(): void {
   botUsername = null;
   applicationId = null;
   knownThreads.clear();
+  // A new gateway connection carries over no thread subscriptions; force the
+  // reconcile/rejoin paths to re-PUT every watched thread.
+  joinedThreads.clear();
+  if (threadReconcileTimer) {
+    clearInterval(threadReconcileTimer);
+    threadReconcileTimer = null;
+  }
 }
 
 function sendIdentify(token: string): void {
@@ -1487,6 +1572,15 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       registerSlashCommands(token).catch((err) =>
         console.error(`[Discord] Failed to register slash commands: ${err}`),
       );
+      // Periodically catch threads created mid-session by any path (incl. a lane
+      // bulk-creating them via REST) and subscribe this connection to them.
+      if (threadReconcileTimer) clearInterval(threadReconcileTimer);
+      threadReconcileTimer = setInterval(() => {
+        reconcileGuildThreads(token).catch((err) =>
+          console.error(`[Discord] thread reconcile failed: ${err}`),
+        );
+      }, THREAD_RECONCILE_INTERVAL_MS);
+      if (typeof threadReconcileTimer.unref === "function") threadReconcileTimer.unref();
       break;
 
     case "RESUMED":
@@ -1542,9 +1636,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
           cfg.listenChannels.includes(data.parent_id) ||
           Boolean(cfg.channelDirectories?.[data.parent_id]);
         if (watched) {
-          void discordApi(token, "PUT", `/channels/${data.id}/thread-members/@me`).catch((err) =>
-            console.error(`[Discord] Failed to join thread ${data.id}: ${err}`),
-          );
+          void joinThreadForGateway(token, data.id);
         }
       }
       break;

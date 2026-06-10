@@ -705,6 +705,10 @@ export async function start(args: string[] = []) {
       // Reap a lane after N min idle (config: discord.idleReapMinutes, default 60,
       // 0 disables). A reaped lane cold-starts on the next message.
       idleReapMs: (currentSettings.discord.idleReapMinutes ?? 60) * 60_000,
+      // Wait this long for a fresh lane's hello before recycling it as a failed
+      // boot (config: discord.connectTimeoutSeconds, default 120). Large-session
+      // resumes under load need well over the old 30s.
+      connectTimeoutMs: (currentSettings.discord.connectTimeoutSeconds ?? 120) * 1000,
       onAlert: (sessionKey, msg) => {
         console.error(`[${ts()}] [broker] ALERT ${sessionKey}: ${msg}`);
         // Best-effort operator DM so a breaker-open lane is visible off-box.

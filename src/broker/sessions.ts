@@ -149,7 +149,10 @@ const DEFAULT_BACKOFF_BASE_MS = 1000;
 const DEFAULT_BACKOFF_MAX_MS = 30_000;
 const DEFAULT_STABLE_RESET_MS = 60_000;
 const DEFAULT_BREAKER_THRESHOLD = 5;
-const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+// Generous enough to cover resuming a large (multi-MB) session under load — the
+// old 30s recycled legitimately-booting lanes mid-resume (esp. when a /compact
+// ran concurrently). Tunable via discord.connectTimeoutSeconds.
+const DEFAULT_CONNECT_TIMEOUT_MS = 120_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
 const DEFAULT_IDLE_REAP_MS = 60 * 60_000; // 1 hour of no user activity → reap
 const DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux";
