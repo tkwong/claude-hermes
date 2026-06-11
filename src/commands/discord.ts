@@ -716,6 +716,8 @@ async function reconcileGuildThreads(token: string): Promise<void> {
     for (const t of threads) {
       if (joinedThreads.has(t.id) || !t.parent_id || !isWatched(t.parent_id)) continue;
       knownThreads.set(t.id, { parentId: t.parent_id });
+      // Pace the join PUTs (same per-route 429 risk as rejoinThreads).
+      if (joined > 0) await new Promise((r) => setTimeout(r, 200));
       await joinThreadForGateway(token, t.id);
       if (joinedThreads.has(t.id)) joined++;
     }
@@ -734,7 +736,18 @@ async function rejoinThreads(token: string): Promise<void> {
   for (const ts of persisted) ids.add(ts.threadId);
   for (const id of knownThreads.keys()) ids.add(id);
   let n = 0;
+  let first = true;
   for (const threadId of ids) {
+    // Already subscribed on THIS connection (e.g. a RESUME kept the session, or a
+    // prior reconcile already joined it) — don't re-PUT.
+    if (joinedThreads.has(threadId)) continue;
+    // Pace the PUT burst: a workspace with dozens of threads would fire 40+
+    // /thread-members/@me PUTs back-to-back and trip Discord's per-route rate
+    // limit (429), so some threads failed to subscribe and went deaf. ~5/s keeps
+    // the whole rejoin well under the bucket. (reconcileGuildThreads mops up any
+    // that still fail on the next 120s sweep.)
+    if (!first) await new Promise((r) => setTimeout(r, 200));
+    first = false;
     try {
       await discordApi(token, "PUT", `/channels/${threadId}/thread-members/@me`);
       joinedThreads.add(threadId);
