@@ -63,7 +63,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       name: "reply",
       description:
         "Send a message back to the originating Discord chat. Pass back the chat_id you " +
-        "received in the <channel> frame. You may call it multiple times (progress + final). " +
+        "received in the <channel> frame. You MAY call it multiple times in one turn (e.g. an " +
+        "intermediate update then the real answer): set `final:false` on intermediate replies and " +
+        "`final:true` (the default) on the LAST one. `final:true` closes the message — it stops the " +
+        "typing indicator, removes any live status line, and marks the prompt answered so it won't " +
+        "replay. So if you intend to keep typing, you MUST pass `final:false`, otherwise the row is " +
+        "closed and a crash before your real answer loses it. (For short progress notes prefer the " +
+        "`progress` tool, which edits one status line in place.) " +
         "To REACT to a message with an emoji, include `[react:👍]` anywhere in `text` AND set " +
         "`reply_to` to that message's id (the message_id attribute in the <channel> frame) — the " +
         "reaction lands on that message; remaining text is sent as a normal message (omit text " +
@@ -75,6 +81,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           chat_id: { type: "string", description: "Discord channel/thread id from meta.chat_id" },
           text: { type: "string" },
+          final: {
+            type: "boolean",
+            description:
+              "True (default) if this is the LAST reply of the turn — closes the prompt (stops " +
+              "typing, clears status, marks answered). Set false if you will send more replies for " +
+              "this same message.",
+          },
           reply_to: {
             type: "string",
             description:
@@ -178,24 +191,25 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const a = req.params.arguments as {
     chat_id: string;
     text: string;
+    final?: boolean;
     reply_to?: string;
     files?: string[];
   };
   if (BROKER_MODE) {
-    // Broker performs the real Discord sendMessage. Attach the inbound seq this
-    // reply answers — but ONLY on the first reply after an inbound, and mark it
-    // `final` so the broker closes (marks answered) the row exactly once. We
-    // CONSUME the tracked seq here so any subsequent reply for the same chat
-    // (a follow-up / progress message with no new inbound) carries NO seq and
-    // NOT final — it must never re-mark or prematurely-answer the row. Keeping
-    // the row open until this point means a mid-turn shim reconnect still
-    // replays the prompt (durability §4); answering only on the seq-bearing
-    // reply means a progress-only reply can't strand the final answer.
-    // PEEK the inbound seq (don't consume yet). If egress FAILS we must leave the
-    // seq tracked so a retry still carries it + can mark the row answered —
-    // consuming up-front stranded the row 'delivered' forever (it then replayed
-    // as a spurious duplicate after the next recycle). Consume only on ack.ok.
-    const seq = peekInboundSeqFor(a.chat_id);
+    // `final` defaults to true (backward compat: a single reply answers the turn).
+    // The tool contract lets Claude send intermediate replies (final:false) before
+    // the real answer; only the FINAL reply closes the prompt. We must NOT treat
+    // an intermediate reply as turn-final, or it marks the row answered + clears
+    // the status before the substantive answer and a crash in between loses it.
+    const isFinal = a.final !== false;
+    // The inbound seq this reply answers. Only a FINAL reply carries the seq +
+    // `final` flag so the broker marks the row answered exactly once; an
+    // intermediate reply carries no seq + final:false so the row stays open and
+    // replayable. PEEK (don't consume yet): if egress FAILS we must leave the seq
+    // tracked so a retry still carries it — consuming up-front stranded the row
+    // 'delivered' forever (it then replayed as a spurious duplicate after the
+    // next recycle). Consume only on a successful FINAL reply.
+    const seq = isFinal ? peekInboundSeqFor(a.chat_id) : undefined;
     const ack = await rpcReply({
       chat_id: a.chat_id,
       text: a.text,
@@ -325,8 +339,14 @@ function createFrameDecoder(
 
 let sock: Socket | null = null;
 const pending = new Map<string, (ack: ReplyAck) => void>();
-// Track the most recent inbound seq per chat_id so the reply tool can correlate.
-const lastSeqByChat = new Map<string, number>();
+// Per-chat FIFO of UNANSWERED inbound seqs so the reply tool can correlate each
+// reply to the right inbound. A single slot was wrong: two user messages for one
+// chat can both reach the shim before Claude's first reply (the runner releases
+// its serial lane on the DELIVERED ack, not on the answer), so a single slot let
+// message B overwrite A — Claude's reply to A then marked B answered while A was
+// stranded 'delivered' forever and replayed as a ghost duplicate after every
+// recycle. A FIFO (oldest first) makes reply N answer inbound N in arrival order.
+const unansweredSeqsByChat = new Map<string, number[]>();
 // Highest inbound seq already EMITTED to the parent Claude session. Seqs are
 // monotonic per broker and replay is ordered, so a simple high-water mark
 // dedups broker->session delivery: a row pushed live then replayed (or replayed
@@ -355,25 +375,70 @@ interface ProgressAck {
 }
 const pendingProgress = new Map<string, (ack: ProgressAck) => void>();
 
-/**
- * Return AND clear the tracked inbound seq for a chat. The first reply after an
- * inbound consumes it (becomes the final, answered reply); later replies with no
- * intervening inbound get undefined → no seq → broker leaves the row as-is.
- */
-/** Read the tracked inbound seq WITHOUT clearing it (consume only on egress success). */
-function peekInboundSeqFor(chatId: string): number | undefined {
-  return lastSeqByChat.get(chatId);
+/** Append an inbound seq to a chat's unanswered FIFO (newest at the tail). */
+function trackInboundSeqFor(chatId: string, seq: number): void {
+  const q = unansweredSeqsByChat.get(chatId);
+  if (q) q.push(seq);
+  else unansweredSeqsByChat.set(chatId, [seq]);
 }
 
-/** Clear the tracked inbound seq for a chat (after a confirmed-answered reply). */
+/**
+ * Read the OLDEST unanswered inbound seq for a chat WITHOUT consuming it (consume
+ * only on egress success). Oldest-first so reply N answers inbound N in arrival
+ * order — a later pipelined inbound can't steal an earlier message's reply.
+ */
+function peekInboundSeqFor(chatId: string): number | undefined {
+  return unansweredSeqsByChat.get(chatId)?.[0];
+}
+
+/** Drop the oldest unanswered inbound seq for a chat (after a confirmed answer). */
 function clearInboundSeqFor(chatId: string): void {
-  lastSeqByChat.delete(chatId);
+  const q = unansweredSeqsByChat.get(chatId);
+  if (!q) return;
+  q.shift();
+  if (q.length === 0) unansweredSeqsByChat.delete(chatId);
 }
 
 function writeFrame(obj: object): void {
   const s = sock;
   if (!s || s.destroyed) return;
   s.write(frame(obj));
+}
+
+// An RPC that gets no ack must NOT await forever: if the broker received the
+// frame but never acks (e.g. its per-lane egress chain is wedged), the MCP tool
+// call would hang the whole Claude turn while the shim keeps answering pings —
+// invisible to every watchdog. Each rpc arms this deadline; on expiry it deletes
+// the pending entry and resolves ok:false so the turn surfaces an error instead.
+const RPC_ACK_TIMEOUT_MS = Number(process.env.HERMES_RPC_ACK_TIMEOUT_MS ?? "90000");
+
+/**
+ * Register `resolve` in `map` under `rpcId` and arm an ack deadline. Returns a
+ * wrapped resolver that the ack handler stores so resolving (via ack) cancels
+ * the timer; if the timer fires first it removes the entry and resolves with the
+ * provided timeout value. Single-shot either way.
+ */
+function registerWithDeadline<T>(
+  map: Map<string, (ack: T) => void>,
+  rpcId: string,
+  resolve: (ack: T) => void,
+  onTimeout: T,
+): void {
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    map.delete(rpcId);
+    process.stderr.write(`[shim ${SESSION_KEY}] rpc ${rpcId} ack timeout after ${RPC_ACK_TIMEOUT_MS}ms\n`);
+    resolve(onTimeout);
+  }, RPC_ACK_TIMEOUT_MS);
+  if (typeof timer.unref === "function") timer.unref();
+  map.set(rpcId, (ack: T) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(ack);
+  });
 }
 
 function rpcReply(args: {
@@ -386,12 +451,15 @@ function rpcReply(args: {
 }): Promise<ReplyAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<ReplyAck>((resolve) => {
-    pending.set(rpcId, resolve);
     if (!sock || sock.destroyed) {
-      pending.delete(rpcId);
       resolve({ ok: false, id: "", error: "broker socket not connected" });
       return;
     }
+    registerWithDeadline(pending, rpcId, resolve, {
+      ok: false,
+      id: "",
+      error: "broker ack timeout",
+    });
     writeFrame({
       type: "reply",
       sessionKey: SESSION_KEY,
@@ -414,12 +482,14 @@ function rpcCreateThread(args: {
 }): Promise<CreateThreadAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<CreateThreadAck>((resolve) => {
-    pendingCreateThread.set(rpcId, resolve);
     if (!sock || sock.destroyed) {
-      pendingCreateThread.delete(rpcId);
       resolve({ ok: false, error: "broker socket not connected" });
       return;
     }
+    registerWithDeadline(pendingCreateThread, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
     writeFrame({
       type: "create_thread",
       sessionKey: SESSION_KEY,
@@ -437,12 +507,14 @@ function rpcCreateThread(args: {
 function rpcProgress(args: { chat_id: string; text: string }): Promise<ProgressAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<ProgressAck>((resolve) => {
-    pendingProgress.set(rpcId, resolve);
     if (!sock || sock.destroyed) {
-      pendingProgress.delete(rpcId);
       resolve({ ok: false, error: "broker socket not connected" });
       return;
     }
+    registerWithDeadline(pendingProgress, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
     writeFrame({ type: "progress", sessionKey: SESSION_KEY, rpcId, chat_id: args.chat_id, text: args.text });
   });
 }
@@ -450,6 +522,13 @@ function rpcProgress(args: { chat_id: string; text: string }): Promise<ProgressA
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
+      // Reset backoff ONLY after the broker has VERIFIED our token (hello_ack),
+      // not on bare TCP connect. A shim holding a rotated/stale token connects
+      // fine but is rejected at hello (socket destroyed); resetting on connect
+      // would pin the delay at BACKOFF_BASE_MS and hammer the broker in a tight
+      // reject loop. Resetting here keeps an auth-rejected loop doubling toward
+      // BACKOFF_MAX_MS.
+      backoffMs = BACKOFF_BASE_MS;
       const replayCount = typeof msg.replayCount === "number" ? msg.replayCount : 0;
       process.stderr.write(`[shim ${SESSION_KEY}] hello_ack (replayCount=${replayCount})\n`);
       break;
@@ -468,7 +547,7 @@ function handleFrame(msg: Record<string, unknown>): void {
       // delivered + resolve awaitDelivered (the ack is idempotent).
       const alreadyEmitted = seq !== undefined && seq <= maxEmittedSeq;
       if (!alreadyEmitted) {
-        if (chatId !== undefined && seq !== undefined) lastSeqByChat.set(chatId, seq);
+        if (chatId !== undefined && seq !== undefined) trackInboundSeqFor(chatId, seq);
         if (seq !== undefined) maxEmittedSeq = seq;
         emitInbound(content, meta);
       }
@@ -572,7 +651,8 @@ function connectBroker(): void {
   sock = s;
 
   s.on("connect", () => {
-    backoffMs = BACKOFF_BASE_MS; // reset on a successful connect
+    // NB: do NOT reset backoff here — a stale-token shim connects fine then gets
+    // rejected at hello. Backoff is reset in the 'hello_ack' case (post-auth).
     process.stderr.write(`[shim ${SESSION_KEY}] connected to broker ${SOCK}\n`);
     writeFrame({ type: "hello", sessionKey: SESSION_KEY, token: TOKEN, shimPid: process.pid });
   });
