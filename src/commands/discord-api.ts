@@ -188,3 +188,52 @@ export async function discordApi<T>(
     return (await res.json()) as T;
   }
 }
+
+// --- Gateway connection helpers (pure; used by the gateway WebSocket loop) ---
+
+/**
+ * Discord's READY/RESUMED payload hands back `resume_gateway_url` WITHOUT the
+ * `?v=&encoding=` query params the gateway requires (e.g.
+ * `wss://gateway-us-east1-b.discord.gg`). Reconnecting to it verbatim makes the
+ * gateway fall back to a default/legacy API version — payload shapes drift from
+ * v10 and a 4012 (invalid API version) close is fatal, permanently stopping
+ * reconnection. Always re-attach the same version/encoding the main GATEWAY_URL
+ * carries. Idempotent: if the URL already has the params it returns unchanged.
+ */
+export function normalizeGatewayUrl(url: string, version = "10", encoding = "json"): string {
+  const u = new URL(url);
+  u.searchParams.set("v", version);
+  u.searchParams.set("encoding", encoding);
+  return u.toString();
+}
+
+export interface GatewayBackoffOpts {
+  /** First-attempt delay floor. */
+  baseMs?: number;
+  /** Hard cap so a long outage settles at a steady poll, not a tight loop. */
+  capMs?: number;
+  /** Random source in [0, 1) for jitter. Defaults to Math.random. */
+  rng?: () => number;
+}
+
+const GATEWAY_BACKOFF_BASE_MS = 1_000;
+const GATEWAY_BACKOFF_CAP_MS = 300_000; // 5 min
+
+/**
+ * Exponential-with-jitter backoff for gateway reconnect attempts.
+ *
+ * Discord allows ~1000 IDENTIFYs/day and invalidates the bot token if that
+ * budget is abused. A degraded state where connections establish, IDENTIFY,
+ * then drop on a fixed 3-7s cycle is >12k identifies/day — a transient outage
+ * becomes a permanent one (token reset). `attempt` is the count of consecutive
+ * failed connections (0 for the first retry); delay grows base·2^attempt,
+ * capped, with up to +50% jitter so fleets don't retry in lockstep. At the cap
+ * (5 min) a 24h outage costs ~290 identifies — comfortably under budget.
+ */
+export function gatewayBackoffMs(attempt: number, opts: GatewayBackoffOpts = {}): number {
+  const base = opts.baseMs ?? GATEWAY_BACKOFF_BASE_MS;
+  const cap = opts.capMs ?? GATEWAY_BACKOFF_CAP_MS;
+  const rng = opts.rng ?? Math.random;
+  const exp = Math.min(cap, base * 2 ** Math.max(0, attempt));
+  return Math.floor(exp * (1 + rng() * 0.5));
+}

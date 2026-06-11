@@ -4,6 +4,8 @@ import {
   DISCORD_API,
   discordApi,
   type FetchLike,
+  gatewayBackoffMs,
+  normalizeGatewayUrl,
   resetRestWatchdog,
 } from "./discord-api";
 
@@ -413,5 +415,58 @@ describe("discordApi — REST watchdog (persistent-failure self-recovery)", () =
       );
     }
     expect(fired).toBe(0);
+  });
+});
+
+// #20: resume_gateway_url arrives without the v/encoding query params the
+// gateway needs; reconnecting verbatim risks a fatal 4012 (invalid API version).
+describe("normalizeGatewayUrl — #20", () => {
+  test("appends v=10&encoding=json to a bare resume_gateway_url", () => {
+    const out = normalizeGatewayUrl("wss://gateway-us-east1-b.discord.gg");
+    const u = new URL(out);
+    expect(u.searchParams.get("v")).toBe("10");
+    expect(u.searchParams.get("encoding")).toBe("json");
+  });
+
+  test("is idempotent when params already present (main GATEWAY_URL shape)", () => {
+    const out = normalizeGatewayUrl("wss://gateway.discord.gg/?v=10&encoding=json");
+    const u = new URL(out);
+    expect(u.searchParams.get("v")).toBe("10");
+    expect(u.searchParams.get("encoding")).toBe("json");
+    // No duplicate params.
+    expect(out.match(/encoding=/g)?.length).toBe(1);
+  });
+
+  test("overwrites a stale/legacy version on the resume host", () => {
+    const out = normalizeGatewayUrl("wss://gateway-eu-west.discord.gg/?v=6");
+    expect(new URL(out).searchParams.get("v")).toBe("10");
+  });
+});
+
+// #21: fixed 3-7s reconnect loop can burn the daily IDENTIFY budget during a
+// sustained outage. Backoff must grow exponentially and cap.
+describe("gatewayBackoffMs — #21", () => {
+  test("grows exponentially from the base before the cap", () => {
+    const noJitter = { rng: () => 0, baseMs: 1000, capMs: 300_000 };
+    expect(gatewayBackoffMs(0, noJitter)).toBe(1000);
+    expect(gatewayBackoffMs(1, noJitter)).toBe(2000);
+    expect(gatewayBackoffMs(2, noJitter)).toBe(4000);
+    expect(gatewayBackoffMs(5, noJitter)).toBe(32_000);
+  });
+
+  test("clamps to the cap for large attempt counts", () => {
+    const noJitter = { rng: () => 0, baseMs: 1000, capMs: 300_000 };
+    expect(gatewayBackoffMs(20, noJitter)).toBe(300_000);
+    expect(gatewayBackoffMs(100, noJitter)).toBe(300_000);
+  });
+
+  test("jitter adds up to +50% and never below the exponential floor", () => {
+    const base = { baseMs: 1000, capMs: 300_000 };
+    expect(gatewayBackoffMs(2, { ...base, rng: () => 0 })).toBe(4000);
+    expect(gatewayBackoffMs(2, { ...base, rng: () => 0.999 })).toBe(5998);
+  });
+
+  test("treats negative attempts as attempt 0 (defensive)", () => {
+    expect(gatewayBackoffMs(-3, { rng: () => 0, baseMs: 1000 })).toBe(1000);
   });
 });
