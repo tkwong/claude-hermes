@@ -14,7 +14,7 @@ import { discordInboxDir } from "../paths";
 import { projectSlugFromCwd } from "../runtime/claude-paths";
 import { extractSessionAndResultFromText } from "../runtime/claude-output";
 import { createDiscordStatusSink, type DiscordTransport } from "../status/sinks/discord";
-import { DISCORD_API, discordApi } from "./discord-api";
+import { DISCORD_API, discordApi, gatewayBackoffMs, normalizeGatewayUrl } from "./discord-api";
 import { buildSlashCommandList } from "./slash-commands";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
@@ -135,6 +135,23 @@ let resumeGatewayUrl: string | null = null;
 let heartbeatAcked = true;
 let running = true;
 let discordDebug = false;
+
+// Pending reconnect / INVALID_SESSION retry timers. Tracked (not fire-and-forget)
+// so stopGateway can cancel them — otherwise a timer scheduled by ws.onclose
+// fires connectGateway(oldToken) AFTER stopGateway() nulled `ws`, reviving a
+// zombie connection with a stale token (hot reload / token rotation). See #23.
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let invalidSessionTimer: ReturnType<typeof setTimeout> | null = null;
+// One-shot deadline armed at connect; closes a socket that opens but never
+// delivers HELLO (half-open TCP after NAT/sleep-wake) so the bot can't sit
+// deaf on an ESTABLISHED-but-dead socket. Cleared in the HELLO case. See #17.
+let helloDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
+// Consecutive failed gateway connections (reset on READY/RESUMED). Drives the
+// exponential reconnect backoff so a sustained outage can't burn the daily
+// IDENTIFY budget and get the token invalidated. See #21.
+let reconnectAttempts = 0;
+// A socket that never delivers HELLO is recycled after this long.
+const HELLO_DEADLINE_MS = 20_000;
 
 // Bot identity (populated from READY)
 let botUserId: string | null = null;
@@ -1566,6 +1583,47 @@ function stopHeartbeat(): void {
   heartbeatJitterTimer = null;
 }
 
+/** Disarm the pre-HELLO zombie-socket deadline (#17). */
+function clearHelloDeadline(): void {
+  if (helloDeadlineTimer) clearTimeout(helloDeadlineTimer);
+  helloDeadlineTimer = null;
+}
+
+/**
+ * Cancel any pending reconnect / INVALID_SESSION retry. Called from stopGateway
+ * and at the top of connectGateway so a timer scheduled by a dying socket can't
+ * resurrect the gateway after teardown or stack a second connection on top of a
+ * fresh one (#23).
+ */
+function clearReconnectTimers(): void {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (invalidSessionTimer) clearTimeout(invalidSessionTimer);
+  invalidSessionTimer = null;
+}
+
+/**
+ * Best-effort operator alert + self-heal for a fatal gateway close (4004 bad
+ * token, 4014 disallowed intents, …). The gateway can't reconnect on these, but
+ * the rest of the daemon keeps running — without this the bot goes silently and
+ * permanently deaf until someone reads the log. DM the allowlisted operator (REST
+ * may still work for intent errors), then exit non-zero so launchd respawns; if
+ * the cause is config the respawn loop is at least visible. Mirrors the REST
+ * watchdog's [FATAL] format (start.ts). See #22.
+ */
+function handleFatalGatewayClose(token: string, code: number, reason: string): void {
+  const msg = `Discord gateway fatal close ${code}: ${reason || "(no reason)"} — gateway cannot reconnect.`;
+  console.error(`[Discord] [FATAL] ${msg} Exiting so launchd respawns.`);
+  const operator = getSettings().discord.allowedUserIds[0];
+  const notify = operator
+    ? sendMessageToUser(token, operator, `⚠️ ${msg} The daemon is restarting.`).catch(() => {})
+    : Promise.resolve();
+  // Give the DM + log a moment to flush, then exit non-zero (launchd KeepAlive
+  // respawns a clean daemon). Don't block the close handler on the network.
+  void notify;
+  setTimeout(() => process.exit(1), 250);
+}
+
 function resetGatewayState(): void {
   heartbeatIntervalMs = 0;
   heartbeatAcked = true;
@@ -1627,6 +1685,9 @@ function handleDispatch(token: string, eventName: string, data: any): void {
 
   switch (eventName) {
     case "READY":
+      // A completed handshake clears the reconnect backoff so the next outage
+      // starts from the base delay, not wherever the last storm left off (#21).
+      reconnectAttempts = 0;
       gatewaySessionId = data.session_id;
       resumeGatewayUrl = data.resume_gateway_url;
       botUserId = data.user.id;
@@ -1650,6 +1711,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       break;
 
     case "RESUMED":
+      reconnectAttempts = 0;
       console.log("[Discord] Session resumed — rejoining threads");
       rejoinThreads(token).catch((err) =>
         console.error(`[Discord] Failed to rejoin threads on RESUMED: ${err}`),
@@ -1746,6 +1808,9 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
 
   switch (payload.op) {
     case GatewayOp.HELLO:
+      // HELLO arrived — the socket is alive, so disarm the pre-HELLO zombie
+      // deadline (#17).
+      clearHelloDeadline();
       heartbeatIntervalMs = payload.d.heartbeat_interval;
       startHeartbeat();
       if (gatewaySessionId && lastSequence !== null) {
@@ -1760,8 +1825,13 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
       break;
 
     case GatewayOp.HEARTBEAT:
-      // Server-requested heartbeat
-      sendHeartbeat();
+      // Server-requested heartbeat. Respond immediately, but DON'T flip
+      // `heartbeatAcked = false` (as `sendHeartbeat` would): a server request
+      // landing just before the local interval tick would then make the tick
+      // observe `!heartbeatAcked` while the ACK is still in flight and self-
+      // close a healthy socket with 4000 'Heartbeat timeout'. The next
+      // HEARTBEAT_ACK still arrives and is handled normally. See #24.
+      sendWs({ op: GatewayOp.HEARTBEAT, d: lastSequence });
       break;
 
     case GatewayOp.RECONNECT:
@@ -1776,7 +1846,16 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
         gatewaySessionId = null;
         lastSequence = null;
       }
-      setTimeout(() => {
+      // Bind the retry to THIS socket. Without the capture, a delayed timer can
+      // fire after onclose already replaced `ws` with a successor that's past
+      // HELLO and authenticated — a second IDENTIFY/RESUME on it draws a 4005
+      // close and an extra reconnect cycle. Also guard `running` so a stopGateway
+      // between schedule and fire doesn't re-IDENTIFY a torn-down gateway. See #23.
+      const socketAtSchedule = ws;
+      if (invalidSessionTimer) clearTimeout(invalidSessionTimer);
+      invalidSessionTimer = setTimeout(() => {
+        invalidSessionTimer = null;
+        if (!running || ws !== socketAtSchedule) return;
         if (resumable && gatewaySessionId) {
           sendResume(token);
         } else {
@@ -1793,13 +1872,33 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
 }
 
 function connectGateway(token: string, url?: string): void {
-  const gatewayUrl = url || GATEWAY_URL;
+  // A new attempt supersedes any pending retry timer — clear it so we don't end
+  // up with two in-flight connectGateway calls / sockets (#23).
+  clearReconnectTimers();
+  clearHelloDeadline();
+
+  // resume_gateway_url arrives without ?v=&encoding= (e.g.
+  // wss://gateway-us-east1-b.discord.gg); reconnecting verbatim risks a fatal
+  // 4012. Always re-attach the version/encoding the main GATEWAY_URL carries (#20).
+  const gatewayUrl = url ? normalizeGatewayUrl(url) : GATEWAY_URL;
   debugLog(`Connecting to gateway: ${gatewayUrl}`);
 
   ws = new WebSocket(gatewayUrl);
+  const socket = ws;
 
   ws.onopen = () => {
     debugLog("Gateway WebSocket opened");
+    // Arm the pre-HELLO zombie deadline: a half-open socket (TCP up, path
+    // silently dropped) never fires onclose and the heartbeat watchdog only
+    // starts on HELLO, so without this the bot can sit ESTABLISHED-but-deaf for
+    // hours. HELLO clears it; if it doesn't arrive, recycle the socket (#17).
+    helloDeadlineTimer = setTimeout(() => {
+      helloDeadlineTimer = null;
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        debugLog("No HELLO within deadline — recycling socket");
+        socket.close(4000, "No HELLO");
+      }
+    }, HELLO_DEADLINE_MS);
   };
 
   ws.onmessage = (event) => {
@@ -1814,25 +1913,44 @@ function connectGateway(token: string, url?: string): void {
   ws.onclose = (event) => {
     debugLog(`Gateway closed: code=${event.code} reason=${event.reason}`);
     stopHeartbeat();
+    clearHelloDeadline();
     if (!running) return;
 
-    // Fatal close codes — do not reconnect
+    // Fatal close codes — gateway can't reconnect. Alert the operator + exit so
+    // the daemon doesn't run on silently deaf (#22).
     if (FATAL_CLOSE_CODES.has(event.code)) {
-      console.error(`[Discord] Fatal close code ${event.code}: ${event.reason}. Not reconnecting.`);
+      handleFatalGatewayClose(token, event.code, event.reason);
       return;
     }
+
+    // Exponential backoff keyed on consecutive failed attempts (reset on
+    // READY/RESUMED). A fixed 3-7s loop during a sustained outage can exceed the
+    // ~1000/day IDENTIFY budget and get the token invalidated (#21). 4008 (rate
+    // limited) gets an extra step so we back further off when Discord says so.
+    reconnectAttempts += 1;
+    const extra = event.code === 4008 ? 1 : 0;
+    const delay = gatewayBackoffMs(reconnectAttempts - 1 + extra);
 
     // Attempt resume if we have session state
     const canResume = gatewaySessionId && lastSequence !== null;
     if (canResume) {
-      debugLog("Attempting resume...");
-      setTimeout(() => connectGateway(token, resumeGatewayUrl || undefined), 1000 + Math.random() * 2000);
+      debugLog(`Attempting resume in ${delay}ms (attempt ${reconnectAttempts})`);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!running) return;
+        connectGateway(token, resumeGatewayUrl || undefined);
+      }, delay);
     } else {
       // Full reconnect
       gatewaySessionId = null;
       lastSequence = null;
       resumeGatewayUrl = null;
-      setTimeout(() => connectGateway(token), 3000 + Math.random() * 4000);
+      debugLog(`Reconnecting in ${delay}ms (attempt ${reconnectAttempts})`);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!running) return;
+        connectGateway(token);
+      }, delay);
     }
   };
 
@@ -1850,6 +1968,12 @@ export { sendMessage, sendMessageToUser };
 export function stopGateway(): void {
   running = false;
   stopHeartbeat();
+  // Cancel any pending reconnect / INVALID_SESSION / HELLO-deadline timer BEFORE
+  // nulling ws, so a timer scheduled by a dying socket can't fire connectGateway
+  // (with a now-stale token) after teardown — the zombie-revival bug (#23).
+  clearReconnectTimers();
+  clearHelloDeadline();
+  reconnectAttempts = 0;
   if (ws) {
     try {
       ws.close(1000, "Gateway stop requested");
