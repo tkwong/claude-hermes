@@ -174,6 +174,15 @@ export interface SessionSupervisor {
    * heartbeat-driven) accounts the recycle as a failure (backoff + breaker).
    */
   recycleSession(sessionKey: string, reason: string, manual?: boolean): Promise<void>;
+  /**
+   * Operator `/reset`: abandon the lane's current transcript and start a clean
+   * conversation. Mints a fresh random session uuid into the entry's
+   * freshSessionId (so the respawn starts a brand-new claude session instead of
+   * --resume'ing the old transcript — history is intentionally dropped), then
+   * manually recycles the lane (clears breaker + backoff, respawns immediately).
+   * No-op for an unknown lane.
+   */
+  resetLane(sessionKey: string): Promise<void>;
   mintToken(sessionKey: string): string;
   verifyToken(sessionKey: string, token: string): boolean;
   markPong(sessionKey: string): void;
@@ -255,10 +264,14 @@ export function installChannelShim(
   if (!name || !marketplace) return null;
   const base = join(home, ".claude", "plugins", "cache", marketplace, name);
   if (!existsSync(base)) return null;
-  // Highest version dir that actually ships a server.ts.
+  // Highest version dir that actually ships a server.ts. A plain string .sort()
+  // orders lexicographically, so '10.0.0' < '9.0.0' and the shim lands in the
+  // stale 9.x dir while claude loads 10.x's untouched vendor server.ts. Compare
+  // each dotted component NUMERICALLY (semver-aware) so multi-digit versions sort
+  // correctly; non-numeric/missing components fall back to a string compare.
   const versions = readdirSync(base)
     .filter((v) => existsSync(join(base, v, "server.ts")))
-    .sort();
+    .sort(compareVersionDirs);
   const ver = versions[versions.length - 1];
   if (!ver) return null;
   const target = join(base, ver, "server.ts");
@@ -266,6 +279,36 @@ export function installChannelShim(
   if (!existsSync(backup)) copyFileSync(target, backup);
   copyFileSync(shimPath, target);
   return target;
+}
+
+/**
+ * Semver-aware comparator for plugin version DIR names. Splits on '.' and
+ * compares each component numerically so '10.0.0' sorts ABOVE '9.0.0' (a plain
+ * string sort gets this backwards once any component reaches two digits). A
+ * component that isn't a pure integer (e.g. a '1.0.0-beta' pre-release tag)
+ * falls back to a localeCompare for that position; a shorter version is treated
+ * as having implicit 0 components ('1.2' < '1.2.1'). Use with Array.sort to get
+ * ascending order — the supervisor takes the LAST (highest) entry.
+ */
+export function compareVersionDirs(a: string, b: string): number {
+  const pa = a.split(".");
+  const pb = b.split(".");
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const sa = pa[i] ?? "0";
+    const sb = pb[i] ?? "0";
+    const na = Number.parseInt(sa, 10);
+    const nb = Number.parseInt(sb, 10);
+    const aNum = /^\d+$/.test(sa);
+    const bNum = /^\d+$/.test(sb);
+    if (aNum && bNum) {
+      if (na !== nb) return na - nb;
+    } else {
+      const cmp = sa.localeCompare(sb);
+      if (cmp !== 0) return cmp;
+    }
+  }
+  return 0;
 }
 
 function realSpawn(
@@ -309,6 +352,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
   const registry = new Map<string, SessionEntry>();
+  // sessionKey → freshSessionId carried over from a PRIOR broker's persisted
+  // registry by reconcileOnBoot. The breaker half-open path mints freshSessionId
+  // to abandon a transcript that crashes claude on --resume; it persists, but the
+  // in-memory registry is deliberately NOT repopulated from disk (clean cold-start
+  // per key is the safe path). Without this carry-over a daemon restart would
+  // newEntry() the lane with freshSessionId=undefined and --resume the SAME
+  // poisoned transcript again — replaying 5 failures + backoff + breaker + a mute
+  // every boot. We keep just the poison-abandon decision (not the whole entry) so
+  // the first cold-start after a restart spawns on the already-known fresh id.
+  const poisonedTranscripts = new Map<string, string>();
   // Serialize ensure/recycle per sessionKey so concurrent inbound for the same
   // lane can't double-spawn or interleave a kill with a respawn. Distinct keys
   // run fully in parallel (per-session isolation).
@@ -334,7 +387,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    * the safe path; the file is then overwritten on the next persist().
    */
   function reconcileOnBoot(): void {
-    let parsed: { sessions?: Array<{ tmuxName?: string; sessionKey?: string }> } | null = null;
+    let parsed: {
+      sessions?: Array<{ tmuxName?: string; sessionKey?: string; freshSessionId?: string }>;
+    } | null = null;
     try {
       const text = readFileSync(registryPath, "utf8");
       parsed = JSON.parse(text);
@@ -344,6 +399,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const sessions = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
     let killed = 0;
     for (const s of sessions) {
+      // Carry over a prior broker's poison-abandon decision: if the breaker
+      // half-open path had minted a freshSessionId to escape a --resume-crashing
+      // transcript, remember it so the first cold-start after this restart spawns
+      // on that fresh id instead of re-resuming the same poisoned transcript.
+      if (typeof s?.sessionKey === "string" && typeof s?.freshSessionId === "string" && s.freshSessionId) {
+        poisonedTranscripts.set(s.sessionKey, s.freshSessionId);
+      }
       const tmuxName = typeof s?.tmuxName === "string" ? s.tmuxName : undefined;
       if (!tmuxName) continue;
       // Kill UNCONDITIONALLY. At boot the in-memory registry is empty, so every
@@ -533,6 +595,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       failures: 0,
       nextBackoffMs: backoffBaseMs,
       lastActivityAt: now(),
+      // Survive a daemon restart's poison-abandon decision: if a prior broker had
+      // minted a freshSessionId to escape a --resume-crashing transcript (carried
+      // over by reconcileOnBoot), cold-start on that fresh id rather than resuming
+      // the known-poisoned transcript and replaying the breaker storm every boot.
+      freshSessionId: poisonedTranscripts.get(sessionKey),
     };
   }
 
@@ -741,6 +808,53 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     });
   }
 
+  /**
+   * Respawn a lane stuck in `backoff` whose backoff window has elapsed, WITHOUT
+   * accounting a new failure (the failure that put it in backoff was already
+   * counted by recordFailure). Driven by the sweep: a tmux-layer spawn failure
+   * (ensureSession cold-start or the recycleSession respawn) leaves the lane in
+   * `backoff` with no retry scheduled, so the triggering durable inbox row would
+   * otherwise wait indefinitely for the NEXT user inbound. Re-checks state inside
+   * the lane chain so it can't race a concurrent ensureSession into a double-spawn.
+   */
+  async function retryBackoffLane(sessionKey: string): Promise<void> {
+    return enqueueLane(sessionKey, async () => {
+      if (shuttingDown) return;
+      const entry = registry.get(sessionKey);
+      // Only act if it's STILL in backoff with the window elapsed — a concurrent
+      // ensureSession/recycle may have already moved it on while we were queued.
+      if (!entry || entry.state !== "backoff") return;
+      if (now() - entry.bootAt < entry.nextBackoffMs) return;
+      log(`sweep: lane ${sessionKey} backoff window elapsed; respawning`);
+      if (tmuxHasSession(entry.tmuxName)) tmuxKillSession(entry.tmuxName);
+      entry.token = mintTokenValue();
+      trySpawn(entry);
+      await persist();
+    });
+  }
+
+  /**
+   * Operator `/reset`: mint a fresh random session uuid so the lane abandons its
+   * current (possibly long / wedged) transcript and starts a clean conversation,
+   * then manually recycle it (clears breaker + backoff, respawns now). Setting
+   * freshSessionId BEFORE the recycle (which is enqueued on the lane chain) means
+   * the manual respawn's trySpawn picks up the new id and --session-id's a brand-
+   * new claude session. Also stamp it into poisonedTranscripts so the decision
+   * survives a daemon restart (same carry-over path as the breaker half-open).
+   */
+  async function resetLane(sessionKey: string): Promise<void> {
+    const entry = registry.get(sessionKey);
+    if (!entry) {
+      log(`reset ignored, unknown lane: ${sessionKey}`);
+      return;
+    }
+    const fresh = randomSessionUuid();
+    entry.freshSessionId = fresh;
+    poisonedTranscripts.set(sessionKey, fresh);
+    log(`reset lane ${sessionKey}: fresh session ${fresh}, recycling`);
+    await recycleSession(sessionKey, "user /reset", true);
+  }
+
   function mintTokenValue(): string {
     return randomBytes(24).toString("hex");
   }
@@ -815,6 +929,20 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         continue;
       }
       if (entry.state === "live") {
+        // Time-based failure-counter reset (NOT gated on a fresh inbound). The
+        // ensureSession warm-branch only resets `failures` when a NEW inbound
+        // arrives while the lane is live+stable; a lane that wedges once per quiet
+        // period (auto-recycle → recordFailure) otherwise accumulates isolated
+        // failures across days of healthy uptime until the 5th trips the breaker.
+        // The sweep runs on its own cadence, so resetting here breaks that false
+        // trip: once a lane has been live for stableResetMs, its prior failures
+        // are stale and start fresh. Same condition as the ensureSession branch.
+        if (now() - entry.bootAt >= stableResetMs && entry.failures !== 0) {
+          log(`sweep: lane ${entry.sessionKey} stable for ${stableResetMs}ms; resetting failure counter`);
+          entry.failures = 0;
+          entry.nextBackoffMs = backoffBaseMs;
+          void persist().catch(() => undefined);
+        }
         const alive = tmuxHasSession(entry.tmuxName);
         if (!alive) {
           log(`sweep: lane ${entry.sessionKey} tmux gone while live; recycling`);
@@ -836,6 +964,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       ) {
         log(`sweep: lane ${entry.sessionKey} spawning but tmux gone; recycling`);
         pending.push(recycleSession(entry.sessionKey, "spawn died (sweep)").catch(() => undefined));
+      } else if (entry.state === "backoff" && now() - entry.bootAt >= entry.nextBackoffMs) {
+        // A lane stuck in `backoff` (a tmux-layer spawn failure left it here with
+        // no retry scheduled) is black-holing its pending inbox row until the next
+        // user inbound. Once its backoff window has elapsed, respawn it from the
+        // sweep so a failed spawn self-heals instead of waiting indefinitely.
+        pending.push(retryBackoffLane(entry.sessionKey).catch(() => undefined));
       }
     }
     await Promise.allSettled(pending);
@@ -875,6 +1009,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   return {
     ensureSession,
     recycleSession,
+    resetLane,
     mintToken,
     verifyToken,
     markPong,

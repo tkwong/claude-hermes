@@ -12,6 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  compareVersionDirs,
   createSessionSupervisor,
   sanitizeTmuxName,
   sessionUuidFor,
@@ -75,16 +76,21 @@ describe("session supervisor (stubbed spawn)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function makeSup(extra?: Partial<Parameters<typeof createSessionSupervisor>[0]>): {
+  function makeSup(
+    extra?: Partial<Parameters<typeof createSessionSupervisor>[0]> & {
+      // Test-only spawn knob (consumed by makeSpawn, not a supervisor option):
+      // when it returns true the stubbed `tmux new-session` fails, driving a lane
+      // into `backoff` so the sweep's backoff-retry path can be exercised.
+      failNewSession?: () => boolean;
+    }
+  ): {
     sup: SessionSupervisor;
     calls: SpawnCall[];
     live: Set<string>;
   } {
     const live = new Set<string>();
-    const { spawn, calls } = makeSpawn({
-      liveSessions: live,
-      ...(extra as { failNewSession?: () => boolean }),
-    });
+    const { failNewSession, ...supExtra } = extra ?? {};
+    const { spawn, calls } = makeSpawn({ liveSessions: live, failNewSession });
     const sup = createSessionSupervisor({
       sockPath: join(dir, "broker.sock"),
       registryPath,
@@ -94,7 +100,7 @@ describe("session supervisor (stubbed spawn)", () => {
       backoffMaxMs: 20,
       breakerThreshold: 3,
       connectTimeoutMs: 10_000,
-      ...extra,
+      ...supExtra,
     });
     return { sup, calls, live };
   }
@@ -419,5 +425,172 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
     expect(sup.get("workspace:booting")?.state).toBe("spawning");
     await sup.shutdown();
+  });
+
+  // Issue #2: the failure counter must reset on a TIME basis (stable uptime), not
+  // only when a fresh inbound arrives while live+stable. A lane that wedges once
+  // per quiet period (auto-recycle → recordFailure) otherwise accumulates isolated
+  // failures across days of healthy uptime and the Nth wedge falsely trips the
+  // breaker. The sweep, which runs on its own cadence with no inbound, must clear
+  // failures once the lane has been live for stableResetMs.
+  test("sweep time-resets the failure counter for a long-stable live lane (no inbound needed)", async () => {
+    let clock = 1_000_000;
+    const { sup } = makeSup({
+      now: () => clock,
+      breakerThreshold: 3,
+      stableResetMs: 60_000,
+      // Keep the wedge-self-heal branch out of this test: we re-pong on the same
+      // mocked clock, so a low stale-pong window would recycle the lane (and re-add
+      // a failure) before we can assert the time-based reset alone.
+      staleLanePongMs: 10_000_000,
+    });
+    await sup.ensureSession("workspace:s2", "/tmp/p");
+    sup.markPong("workspace:s2"); // → live, bootAt = clock
+    // Two isolated auto-recycles leave failures=2 (below threshold=3). Each recycle
+    // respawns, so re-pong it back to live and let stable uptime accrue.
+    await sup.recycleSession("workspace:s2", "wedge 1");
+    sup.markPong("workspace:s2");
+    clock += 120_000; // stable for > stableResetMs
+    await sup.recycleSession("workspace:s2", "wedge 2");
+    sup.markPong("workspace:s2");
+    expect(sup.get("workspace:s2")?.failures).toBeGreaterThan(0);
+
+    // Sweep with the lane stable for > stableResetMs since its last (re)boot, and
+    // pong still fresh so only the time-based failure reset fires.
+    clock += 120_000;
+    sup.markPong("workspace:s2");
+    await sup.sweep();
+    expect(sup.get("workspace:s2")?.state).toBe("live");
+    expect(sup.get("workspace:s2")?.failures).toBe(0);
+    await sup.shutdown();
+  });
+
+  // Issue #7: a tmux-layer spawn failure leaves the lane in `backoff` with NO
+  // retry scheduled, so the triggering inbox row black-holes until the next user
+  // inbound. The sweep must respawn a backoff lane once its backoff window has
+  // elapsed — WITHOUT accounting a fresh failure.
+  test("sweep respawns a backoff lane after its window elapses (failed spawn self-heals)", async () => {
+    let clock = 1_000_000;
+    let failSpawn = true;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      breakerThreshold: 5,
+      backoffBaseMs: 1000,
+      failNewSession: () => failSpawn,
+    });
+    // Cold-start: the tmux new-session fails → recordFailure → state 'backoff'.
+    await sup.ensureSession("workspace:bo", "/tmp/p");
+    expect(sup.get("workspace:bo")?.state).toBe("backoff");
+    const failuresAfterSpawn = sup.get("workspace:bo")?.failures ?? 0;
+    const spawnsBefore = calls.filter((c) => c.args[0] === "new-session").length;
+
+    // Before the backoff window elapses the sweep must NOT respawn.
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "new-session").length).toBe(spawnsBefore);
+
+    // Window elapsed and tmux now spawns cleanly → sweep respawns it, no extra failure.
+    failSpawn = false;
+    clock += 5000;
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "new-session").length).toBeGreaterThan(spawnsBefore);
+    expect(sup.get("workspace:bo")?.state).toBe("spawning");
+    // The backoff retry is NOT a new failure: the count is unchanged (a successful
+    // spawn leaves failures as-is; markPong/stable-uptime later resets it).
+    expect(sup.get("workspace:bo")?.failures).toBe(failuresAfterSpawn);
+    await sup.shutdown();
+  });
+
+  // Issue #45: freshSessionId (the breaker half-open poison-abandon decision) is
+  // persisted but reconcileOnBoot did not repopulate it, so after a daemon restart
+  // newEntry() left it undefined and the lane --resume'd the SAME crashing
+  // transcript — replaying the breaker storm every boot. reconcileOnBoot must carry
+  // a persisted freshSessionId so the first cold-start spawns on the fresh id.
+  test("reconcileOnBoot carries a persisted freshSessionId so the restart does not resume the poisoned transcript", async () => {
+    const freshId = "11111111-2222-4333-8444-555555555555";
+    const deterministicId = sessionUuidFor("workspace:poison");
+    writeFileSync(
+      registryPath,
+      JSON.stringify({
+        sessions: [
+          {
+            sessionKey: "workspace:poison",
+            tmuxName: sanitizeTmuxName("workspace:poison"),
+            freshSessionId: freshId,
+          },
+        ],
+      })
+    );
+    // The deterministic transcript "exists" (and is the poison); the fresh id does not.
+    const { spawn, calls } = makeSpawn({ liveSessions: new Set<string>() });
+    const sup = createSessionSupervisor({
+      sockPath: join(dir, "broker.sock"),
+      registryPath,
+      spawn,
+      sweepIntervalMs: 0,
+      claudeSessionExists: (_cwd, uuid) => uuid === deterministicId,
+    });
+    await sup.ensureSession("workspace:poison", "/tmp/p");
+    const newSession = calls.find((c) => c.args[0] === "new-session");
+    const joined = newSession?.args.join(" ") ?? "";
+    // Cold-start must spawn on the carried fresh id, NOT --resume the poison.
+    expect(joined).toContain("--session-id");
+    expect(joined).toContain(freshId);
+    expect(joined).not.toContain("--resume");
+    expect(joined).not.toContain(deterministicId);
+    expect(sup.get("workspace:poison")?.freshSessionId).toBe(freshId);
+    await sup.shutdown();
+  });
+
+  // Extra: resetLane mints a fresh random session uuid (abandon the transcript)
+  // and manually recycles (clears breaker + backoff, respawns immediately).
+  test("resetLane mints a fresh session id and manual-recycles the lane", async () => {
+    const deterministicId = sessionUuidFor("workspace:reset");
+    const { sup, calls } = makeSup({
+      breakerThreshold: 1,
+      // The deterministic transcript exists — a normal spawn would --resume it.
+      claudeSessionExists: (_cwd, uuid) => uuid === deterministicId,
+    });
+    await sup.ensureSession("workspace:reset", "/tmp/p");
+    sup.markPong("workspace:reset");
+    // Drive the lane into breaker-open so we can prove reset clears it too.
+    await sup.recycleSession("workspace:reset", "wedged"); // threshold=1 → breaker-open
+    expect(sup.get("workspace:reset")?.state).toBe("breaker-open");
+
+    const spawnsBefore = calls.filter((c) => c.args[0] === "new-session").length;
+    await sup.resetLane("workspace:reset");
+
+    const entry = sup.get("workspace:reset");
+    expect(entry?.failures).toBe(0); // manual recycle cleared the breaker accounting
+    expect(entry?.state).toBe("spawning"); // respawned immediately
+    expect(entry?.freshSessionId).toBeDefined();
+    expect(entry?.freshSessionId).not.toBe(deterministicId);
+    // The respawn uses the fresh id with --session-id, not the poisoned --resume.
+    const resetSpawn = calls.filter((c) => c.args[0] === "new-session").slice(spawnsBefore)[0];
+    const joined = resetSpawn?.args.join(" ") ?? "";
+    expect(joined).toContain("--session-id");
+    expect(joined).toContain(entry?.freshSessionId ?? "");
+    expect(joined).not.toContain("--resume");
+    await sup.shutdown();
+  });
+
+  test("resetLane is a no-op for an unknown lane", async () => {
+    const { sup, calls } = makeSup();
+    const before = calls.length;
+    await sup.resetLane("workspace:nope");
+    expect(calls.length).toBe(before); // nothing spawned/killed
+    await sup.shutdown();
+  });
+
+  test("compareVersionDirs sorts numerically (10.0.0 > 9.0.0), ascending for Array.sort", () => {
+    // Plain lexicographic sort gets this wrong: '10.0.0' < '9.0.0' as strings.
+    const dirs = ["9.0.0", "10.0.0", "1.2.0", "1.10.0", "1.9.0"];
+    const sorted = [...dirs].sort(compareVersionDirs);
+    expect(sorted[sorted.length - 1]).toBe("10.0.0"); // highest is last
+    expect(sorted).toEqual(["1.2.0", "1.9.0", "1.10.0", "9.0.0", "10.0.0"]);
+    // Equal versions compare to 0; a shorter version is treated as trailing zeros.
+    expect(compareVersionDirs("1.2.0", "1.2.0")).toBe(0);
+    expect(compareVersionDirs("1.2", "1.2.1")).toBeLessThan(0);
+    // Non-numeric (pre-release) components fall back to a string compare, not NaN.
+    expect(compareVersionDirs("1.0.0-beta", "1.0.0-alpha")).toBeGreaterThan(0);
   });
 });
