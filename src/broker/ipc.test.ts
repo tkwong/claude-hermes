@@ -347,6 +347,108 @@ describe("broker ipc (fake shim)", () => {
     ).rejects.toThrow(/already owned by a live (daemon|broker)|single-flight/i);
   });
 
+  // #9: an unauthenticated socket (never sends a valid hello) is never pinged or
+  // recycled (only hello-bound conns enter `conns`). A hello deadline must reap it
+  // so a connected-but-silent client can't hold a socket forever.
+  test("unauthenticated socket is reaped after the hello deadline", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-hello-"));
+    const sock2 = join(dir2, "broker.sock");
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: () => true,
+      helloDeadlineMs: 200,
+    });
+    const silent = new FakeShim(sock2);
+    let closed = false;
+    silent.socket.on("close", () => {
+      closed = true;
+    });
+    await silent.connected;
+    // Never send hello. Before the deadline the socket is still open.
+    await new Promise((r) => setTimeout(r, 80));
+    expect(closed).toBe(false);
+    // After the deadline the broker destroys it.
+    await new Promise((r) => setTimeout(r, 250));
+    expect(closed).toBe(true);
+    silent.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // #9: a socket that authenticates within the grace must NOT be reaped.
+  test("authenticated socket survives past the hello deadline", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-hello2-"));
+    const sock2 = join(dir2, "broker.sock");
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      helloDeadlineMs: 150,
+      pingIntervalMs: 10_000,
+    });
+    const shim = new FakeShim(sock2);
+    let closed = false;
+    shim.socket.on("close", () => {
+      closed = true;
+    });
+    await shim.hello("auth", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    // Past the deadline — a bound lane must stay connected.
+    await new Promise((r) => setTimeout(r, 250));
+    expect(closed).toBe(false);
+    shim.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // #3: a never-settling egress (onReply that hangs) must not block the lane
+  // forever. The chained egress is raced against egressTimeoutMs, so a stuck
+  // reply still acks (ok:false) and a SUBSEQUENT reply on the same lane proceeds.
+  test("a hung onReply times out and does not jam the lane's future replies", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-egress-"));
+    const sock2 = join(dir2, "broker.sock");
+    let calls = 0;
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {
+        calls += 1;
+        if (calls === 1) {
+          // First reply hangs forever — must be cut off by the egress deadline.
+          await new Promise<void>(() => {});
+        }
+        // Second reply resolves normally.
+      },
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      egressTimeoutMs: 200,
+    });
+    const shim = new FakeShim(sock2);
+    await shim.hello("hung", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    shim.send({ type: "reply", sessionKey: "hung", rpcId: "h1", chat_id: "chan-A", text: "stuck" });
+    const ack1 = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "h1", 2000);
+    expect(ack1.ok).toBe(false); // timed out, not hung forever
+
+    // A later reply on the SAME lane must still go through (chain settled).
+    shim.send({ type: "reply", sessionKey: "hung", rpcId: "h2", chat_id: "chan-A", text: "next" });
+    const ack2 = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "h2", 2000);
+    expect(ack2.ok).toBe(true);
+
+    shim.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
   test("binds over a stale socket file when no live owner answers", async () => {
     const stalePath = join(dir, "stale.sock");
     writeFileSync(stalePath, ""); // leftover file from a crashed daemon, no listener

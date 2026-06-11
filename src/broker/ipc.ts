@@ -41,6 +41,14 @@ export const PING_INTERVAL_MS = 10_000;
 /** Consecutive missed pongs (>= ~30s wedged) before the lane is recycled. */
 export const MAX_MISSED_PONGS = 3;
 /**
+ * Grace for a freshly-accepted socket to send a valid `hello` before it is
+ * reaped. An unauthenticated conn (sessionKey still null) never enters `conns`,
+ * so the heartbeat never pings or recycles it — without this deadline a
+ * connected-but-silent client (a buggy shim variant or a stray local process)
+ * would hold the socket forever, invisible to every watchdog.
+ */
+export const HELLO_DEADLINE_MS = 10_000;
+/**
  * Upper bound on a single frame body. A buggy/hostile shim that writes a huge
  * length prefix must NOT make the broker buffer unboundedly — past this we
  * destroy the socket. MUST match the shim's inline copy to stay wire-compatible.
@@ -231,6 +239,10 @@ export interface BrokerIpcOptions {
   laneState?: (sessionKey: string) => string | undefined;
   pingIntervalMs?: number;
   maxMissedPongs?: number;
+  /** Grace for a socket to authenticate (send a valid hello) before it's reaped. */
+  helloDeadlineMs?: number;
+  /** Upper bound on a single egress callback; a stuck one can't jam the lane. */
+  egressTimeoutMs?: number;
 }
 
 export interface BrokerIpc {
@@ -263,6 +275,8 @@ interface Conn {
   sentSeqs: Set<number>;
   /** Rows freshly inserted while `replaying` — drained in seq order after. */
   queuedDuringReplay: InboxRow[];
+  /** Reaps the socket if no valid hello arrives in time; cleared on bind/close. */
+  helloTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface DeliveryWaiter {
@@ -272,6 +286,33 @@ interface DeliveryWaiter {
 }
 
 const DEFAULT_DELIVER_TIMEOUT_MS = 30_000;
+/**
+ * Upper bound on a single egress callback (onReply/onProgress/onCreateThread).
+ * The per-session reply chain awaits each callback in turn; a callback that
+ * never settles (e.g. a wedged Discord client) would otherwise block EVERY
+ * future reply of that lane forever — invisible to the heartbeat (the read loop
+ * keeps answering pings). Racing each callback against this deadline guarantees
+ * the chain always settles, so a stuck egress can't permanently jam the lane.
+ */
+const EGRESS_TIMEOUT_MS = 60_000;
+
+/** Reject with `label timeout` if `p` doesn't settle within `ms` (timer unref'd). */
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timeout after ${ms}ms`)), ms);
+    if (typeof timer.unref === "function") timer.unref();
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
 
 function logErr(msg: string): void {
   process.stderr.write(`[${new Date().toLocaleTimeString()}] [broker-ipc] ${msg}\n`);
@@ -293,6 +334,8 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   const sockPath = opts.sockPath ?? brokerSockPath();
   const pingIntervalMs = opts.pingIntervalMs ?? PING_INTERVAL_MS;
   const maxMissedPongs = opts.maxMissedPongs ?? MAX_MISSED_PONGS;
+  const helloDeadlineMs = opts.helloDeadlineMs ?? HELLO_DEADLINE_MS;
+  const egressTimeoutMs = opts.egressTimeoutMs ?? EGRESS_TIMEOUT_MS;
   const db = opts.inboxDb;
 
   // Global error boundary — log-and-keep-serving (stability §4). Installed once
@@ -451,6 +494,11 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         // already gone
       }
     }
+    // Authenticated: cancel the unauthenticated-socket reaper.
+    if (conn.helloTimer) {
+      clearTimeout(conn.helloTimer);
+      conn.helloTimer = null;
+    }
     conn.sessionKey = sessionKey;
     conn.alive = true;
     conn.lastPongAt = Date.now();
@@ -507,6 +555,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     // hiccup in markDelivered can never cost a 30s lane stall.
     const cachedMsgId = seqToMsgId.get(seq);
     if (cachedMsgId) resolveDelivery(sessionKey, cachedMsgId);
+    // The cache only exists to resolve this one delivery waiter; drop the entry
+    // now that delivery is acked so the map can't grow one-per-message forever
+    // on a long-lived daemon. A later replay re-populates it via deliverRow.
+    seqToMsgId.delete(seq);
     try {
       markDelivered(db, seq);
       if (!cachedMsgId) {
@@ -563,7 +615,11 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const prev = replyChains.get(sessionKey) ?? Promise.resolve();
     const run = prev.then(async () => {
       try {
-        await opts.onReply({ sessionKey, chatId, text, replyTo, files, final: isFinal });
+        await withTimeout(
+          opts.onReply({ sessionKey, chatId, text, replyTo, files, final: isFinal }),
+          egressTimeoutMs,
+          `onReply(${sessionKey})`,
+        );
         // Mark answered ONLY on the final reply (idempotent on an already-
         // answered row). Progress replies leave the row open + replayable.
         if (isFinal && seq !== null) {
@@ -572,6 +628,8 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           } catch (e) {
             logErr(`markAnswered(${seq}) failed: ${String(e)}`);
           }
+          // Row is closed — its delivery cache entry (if any survived) is dead.
+          seqToMsgId.delete(seq);
         }
         safeWrite(c, { type: "reply_ack", sessionKey, rpcId, ok: true, id: "sent" });
       } catch (e) {
@@ -632,18 +690,18 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const prev = replyChains.get(sessionKey) ?? Promise.resolve();
     const run = prev.then(async () => {
       try {
-        const { threadId, parentId } = await opts.onCreateThread!({
-          sessionKey,
-          parentChatId,
-          name,
-          seedText,
-        });
+        const { threadId, parentId } = await withTimeout(
+          opts.onCreateThread!({ sessionKey, parentChatId, name, seedText }),
+          egressTimeoutMs,
+          `onCreateThread(${sessionKey})`,
+        );
         if (seq !== null) {
           try {
             markAnswered(db, seq);
           } catch (e) {
             logErr(`markAnswered(${seq}) on create_thread failed: ${String(e)}`);
           }
+          seqToMsgId.delete(seq);
         }
         safeWrite(c, { type: "create_thread_ack", sessionKey, rpcId, ok: true, threadId, parentId });
       } catch (e) {
@@ -689,7 +747,11 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const prev = replyChains.get(sessionKey) ?? Promise.resolve();
     const run = prev.then(async () => {
       try {
-        await opts.onProgress!({ sessionKey, chatId, text });
+        await withTimeout(
+          opts.onProgress!({ sessionKey, chatId, text }),
+          egressTimeoutMs,
+          `onProgress(${sessionKey})`,
+        );
         safeWrite(c, { type: "progress_ack", sessionKey, rpcId, ok: true });
       } catch (e) {
         logErr(`onProgress for ${sessionKey} failed: ${String(e)}`);
@@ -735,7 +797,25 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       replaying: false,
       sentSeqs: new Set(),
       queuedDuringReplay: [],
+      helloTimer: null,
     };
+
+    // Reap a connected-but-silent socket: an unauthenticated conn never enters
+    // `conns`, so the heartbeat can't see it. If no valid hello binds it within
+    // the grace, destroy it (handleHello clears this timer on bind). Unref'd so
+    // it never keeps the process alive on its own.
+    conn.helloTimer = setTimeout(() => {
+      conn.helloTimer = null;
+      if (conn.sessionKey !== null) return; // already authenticated
+      logErr(`socket sent no valid hello within ${helloDeadlineMs}ms; destroying (pid=${conn.shimPid ?? "?"})`);
+      conn.alive = false;
+      try {
+        conn.socket.destroy();
+      } catch {
+        // already gone
+      }
+    }, helloDeadlineMs);
+    if (typeof conn.helloTimer.unref === "function") conn.helloTimer.unref();
 
     const decode = createFrameDecoder(
       (msg) => {
@@ -794,12 +874,21 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     });
     socket.on("close", () => {
       conn.alive = false;
+      if (conn.helloTimer) {
+        clearTimeout(conn.helloTimer);
+        conn.helloTimer = null;
+      }
       // Only drop the registry entry if THIS socket is still the bound one — a
       // reconnect may have already superseded it (don't evict the fresh shim).
       if (conn.sessionKey) {
         const cur = conns.get(conn.sessionKey);
         if (cur === conn) {
           conns.delete(conn.sessionKey);
+          // Reset the egress chain: it's keyed by sessionKey (not by conn), so a
+          // chain left holding a still-pending egress promise would block EVERY
+          // future reply of this lane even across recycles. The fresh shim on
+          // reconnect must start from a clean Promise.resolve().
+          replyChains.delete(conn.sessionKey);
           // Fail any in-flight delivery waiters fast: holding the serial lane
           // the full 30s after the shim is known dead just delays error
           // surfacing + lane release. The durable row replays on reconnect, so
@@ -843,6 +932,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         conn.alive = false;
         const dead = conns.get(sessionKey);
         if (dead === conn) conns.delete(sessionKey);
+        // Drop the egress chain so a wedged lane's stuck reply promise can't
+        // block the recycled lane's future replies (chain is keyed by sessionKey,
+        // survives the recycle otherwise).
+        replyChains.delete(sessionKey);
         // Fail in-flight waiters now so execClaude's catch fires immediately
         // instead of after its own 30s timeout (lane is durable + replayable).
         rejectAllWaiters(sessionKey, `lane ${sessionKey} recycled (wedged)`);
