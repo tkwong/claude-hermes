@@ -186,6 +186,13 @@ const THREAD_RECONCILE_INTERVAL_MS = 120_000;
 // humans present) must not become an egress destination.
 const knownDMs = new Set<string>();
 
+// Negative DM cache: channel ids that returned type!=1 or non-allowlisted
+// recipient. Maps chatId → boot-relative expiry ms (Date.now() + TTL). Avoids
+// paying a full GET /channels + retry budget on every rejected egress frame from
+// a bad chat_id. API errors are NOT cached so transient failures stay retryable.
+const rejectedDMs = new Map<string, number>();
+const REJECTED_DM_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
 // Guild channels where the allowlisted user has triggered the bot this boot
 // (mention / listen channel / thread). A lane spawned by such a trigger may reply
 // here even if the channel isn't in channelDirectories/listenChannels — otherwise
@@ -258,6 +265,47 @@ export function discordStatusTransport(token: string): DiscordTransport {
   };
 }
 
+/**
+ * Advance `pos` up to `maxLen` code units forward in `str`, then scan back to
+ * avoid splitting a UTF-16 surrogate pair (which would produce lone surrogates
+ * that Discord rejects with 400) or, preferably, a word/newline boundary. The
+ * returned value is the exclusive end index for the next chunk.
+ *
+ * When the remaining text fits within `maxLen`, returns `str.length` (no scan
+ * needed — we're at the last chunk anyway).
+ */
+function safeSplitPos(str: string, start: number, maxLen: number): number {
+  // Remaining text fits — no split needed.
+  if (start + maxLen >= str.length) return str.length;
+
+  const end = start + maxLen;
+  // Guard: if the character at `end-1` is a high surrogate and `end` is inside
+  // the string, the next char is the low surrogate — we'd split the pair.
+  let pos = end;
+  {
+    const prev = str.charCodeAt(pos - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) {
+      pos -= 1; // back off one code unit to keep the pair together
+    }
+  }
+  // Try to find a nicer split point (newline or space) within a 100-char window
+  // so we don't chop mid-word every time.
+  const SCAN_WINDOW = 100;
+  const scanFrom = Math.max(start + 1, pos - SCAN_WINDOW);
+  let nice = -1;
+  for (let i = pos - 1; i >= scanFrom; i--) {
+    const c = str[i];
+    if (c === "\n" || c === " ") {
+      nice = i + 1; // split AFTER the whitespace
+      break;
+    }
+  }
+  // Only use the nicer split if it's actually further into the text
+  // (i.e. it makes progress) to avoid infinite loops on a run of spaces.
+  if (nice > start) pos = nice;
+  return pos;
+}
+
 async function sendMessage(
   token: string,
   channelId: string,
@@ -268,11 +316,14 @@ async function sendMessage(
   const normalized = text.replace(/\[react:[^\]\r\n]+\]/gi, "").trim();
   if (!normalized) return;
   const MAX_LEN = 2000;
-  for (let i = 0; i < normalized.length; i += MAX_LEN) {
-    const chunk = normalized.slice(i, i + MAX_LEN);
+  let i = 0;
+  while (i < normalized.length) {
+    const splitAt = safeSplitPos(normalized, i, MAX_LEN);
+    const chunk = normalized.slice(i, splitAt);
+    const isLast = splitAt >= normalized.length;
     const body: Record<string, unknown> = { content: chunk };
     // Attach components only to the last chunk
-    if (components && i + MAX_LEN >= normalized.length) {
+    if (components && isLast) {
       body.components = components;
     }
     // A native reply reference belongs only on the FIRST chunk. fail_if_not_exists
@@ -282,6 +333,7 @@ async function sendMessage(
       body.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
     }
     await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
+    i = splitAt;
   }
 }
 
@@ -298,9 +350,9 @@ async function sendFilesToChannel(
   filePaths: string[],
   replyToMessageId?: string,
 ): Promise<{ skipped: string[] }> {
-  const form = new FormData();
   const skipped: string[] = [];
-  let n = 0;
+  // Collect attachable paths (existence + size checks).
+  const attachable: string[] = [];
   for (const p of filePaths) {
     const file = Bun.file(p);
     if (!(await file.exists())) {
@@ -311,34 +363,61 @@ async function sendFilesToChannel(
       skipped.push(`${basename(p)} (>25MB)`);
       continue;
     }
-    form.append(`files[${n}]`, new Blob([await file.arrayBuffer()]), basename(p));
-    n++;
+    attachable.push(p);
   }
-  const payload: Record<string, unknown> = {};
+
   const content = text.replace(/\[react:[^\]\r\n]+\]/gi, "").trim();
-  if (content) payload.content = content.slice(0, 2000);
-  if (replyToMessageId) {
-    payload.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
-  }
+
   // Nothing attachable and no text → nothing to send.
-  if (n === 0 && !content) return { skipped };
-  if (n === 0) {
-    // All files skipped but there's text — fall back to a plain message.
+  if (attachable.length === 0 && !content) return { skipped };
+  if (attachable.length === 0) {
+    // All files skipped but there's text — fall back to a plain message with chunking.
     await sendMessage(token, channelId, content, undefined, replyToMessageId);
     return { skipped };
   }
-  form.append("payload_json", JSON.stringify(payload));
-  const res = await fetch(`${DISCORD_API}/channels/${channelId}/messages`, {
-    method: "POST",
-    headers: { Authorization: `Bot ${token}` },
-    body: form,
-    // multipart can't route through discordApi (JSON-only), so it needs its own
-    // timeout — without one a wedged connection hangs the lane's egress forever.
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Discord file upload failed: ${res.status} ${errText}`);
+
+  // Discord limits 10 attachments per message (#36). Chunk into batches of ≤10.
+  // The caption goes with the first batch only; follow-up batches are bare file
+  // messages.  Caption over 2000 chars: first 2000 chars go in the attachment
+  // caption, the rest are sent as plain text chunks after the upload (#29).
+  const MAX_ATTACHMENTS = 10;
+  const MAX_LEN = 2000;
+  let firstBatch = true;
+  for (let batchStart = 0; batchStart < attachable.length; batchStart += MAX_ATTACHMENTS) {
+    const batch = attachable.slice(batchStart, batchStart + MAX_ATTACHMENTS);
+    const form = new FormData();
+    let n = 0;
+    for (const p of batch) {
+      const file = Bun.file(p);
+      form.append(`files[${n}]`, new Blob([await file.arrayBuffer()]), basename(p));
+      n++;
+    }
+    const payload: Record<string, unknown> = {};
+    if (firstBatch) {
+      // Only the first 2000 chars go in the multipart caption.
+      if (content) payload.content = content.slice(0, MAX_LEN);
+      if (replyToMessageId) {
+        payload.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
+      }
+    }
+    form.append("payload_json", JSON.stringify(payload));
+    const res = await fetch(`${DISCORD_API}/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${token}` },
+      body: form,
+      // multipart can't route through discordApi (JSON-only), so it needs its own
+      // timeout — without one a wedged connection hangs the lane's egress forever.
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Discord file upload failed: ${res.status} ${errText}`);
+    }
+    // After the first batch, send any caption overflow as chunked plain messages (#29).
+    if (firstBatch && content.length > MAX_LEN) {
+      await sendMessage(token, channelId, content.slice(MAX_LEN));
+    }
+    firstBatch = false;
   }
   return { skipped };
 }
@@ -424,6 +503,10 @@ async function verifyDmChannel(
   allowedUserIds: string[],
 ): Promise<boolean> {
   if (knownDMs.has(chatId)) return true;
+  // Negative cache: avoid a full GET /channels + retry budget for every
+  // rejected egress frame from a bad chat_id (#39). API errors are NOT cached.
+  const rejectedExpiry = rejectedDMs.get(chatId);
+  if (rejectedExpiry !== undefined && Date.now() < rejectedExpiry) return false;
   try {
     const ch = await discordApi<{ type?: number; recipients?: Array<{ id?: string }> }>(
       token,
@@ -433,9 +516,15 @@ async function verifyDmChannel(
     const ok =
       ch.type === 1 &&
       (ch.recipients ?? []).some((r) => r.id !== undefined && allowedUserIds.includes(r.id));
-    if (ok) knownDMs.add(chatId);
+    if (ok) {
+      knownDMs.add(chatId);
+      rejectedDMs.delete(chatId);
+    } else {
+      rejectedDMs.set(chatId, Date.now() + REJECTED_DM_TTL_MS);
+    }
     return ok;
   } catch {
+    // Do not cache API errors — transient failures must stay retryable.
     return false;
   }
 }
@@ -632,8 +721,14 @@ export async function brokerCreateThread(
   }
   const mapped = new Set<string>(Object.keys(config.channelDirectories ?? {}));
   for (const ch of config.listenChannels) mapped.add(ch);
+  // Also accept triggeredChannels: a lane spawned by a mention in an unmapped
+  // channel can reply there (assertBrokerEgressAllowed allows it), so
+  // create_thread must accept the same parents to avoid a confusing capability
+  // split (#40). Only an allowlisted inbound populates triggeredChannels, so
+  // this does not widen the attack surface.
+  for (const ch of triggeredChannels) mapped.add(ch);
   if (!mapped.has(parentChatId)) {
-    throw new Error(`brokerCreateThread: parent ${parentChatId} not allowlisted (no channelDirectories/listenChannels match)`);
+    throw new Error(`brokerCreateThread: parent ${parentChatId} not allowlisted (no channelDirectories/listenChannels/triggeredChannels match)`);
   }
   // A thread is a child of a CHANNEL lane (Discord forbids threads-in-threads),
   // so the creating session must own the parent channel's workspace lane.
@@ -749,9 +844,22 @@ async function rejoinThreads(token: string): Promise<void> {
   // so a resume that rejoined only the persisted set would silently stop the bot
   // receiving their MESSAGE_CREATE events — the "no response in a new thread" bug.
   const persisted = await listThreadSessions();
+  const cfg = getSettings().discord;
+  const isWatched = (parentId?: string): boolean =>
+    !!parentId &&
+    (cfg.listenChannels.includes(parentId) || Boolean(cfg.channelDirectories?.[parentId]));
   const ids = new Set<string>();
+  // Persisted sessions represent real conversations — always rejoin regardless of
+  // whether the parent is still configured as a watched channel.
   for (const ts of persisted) ids.add(ts.threadId);
-  for (const id of knownThreads.keys()) ids.add(id);
+  // knownThreads is populated from GUILD_CREATE for ALL active threads with no
+  // watched-parent filter (#25). Only add threads whose parent is watched so we
+  // don't self-join (and subscribe to MESSAGE_CREATE for) dozens of unrelated
+  // threads. The periodic reconcile (reconcileGuildThreads) already does this
+  // filtering correctly; rejoinThreads must match it.
+  for (const [id, info] of knownThreads.entries()) {
+    if (isWatched(info.parentId)) ids.add(id);
+  }
   let n = 0;
   let first = true;
   for (const threadId of ids) {
@@ -792,13 +900,17 @@ function guildTriggerReason(message: DiscordMessage): string | null {
   // Mention in content (fallback)
   if (botUserId && message.content.includes(`<@${botUserId}>`)) return "mention_in_content";
 
-  // Listen channel (respond to all messages, no mention needed)
+  // Listen channel or channelDirectories-mapped channel (respond to all messages, no mention needed).
+  // Use the same union as the thread-join/egress paths so a channel mapped ONLY in
+  // channelDirectories is not deaf to plain messages (#15).
   const config = getSettings().discord;
-  if (config.listenChannels.includes(message.channel_id)) return "listen_channel";
+  const isWatched = (chId: string): boolean =>
+    config.listenChannels.includes(chId) || Boolean(config.channelDirectories?.[chId]);
+  if (isWatched(message.channel_id)) return "listen_channel";
 
-  // Thread whose parent channel is a listen channel
+  // Thread whose parent channel is watched
   const threadInfo = knownThreads.get(message.channel_id);
-  if (threadInfo && config.listenChannels.includes(threadInfo.parentId)) return "listen_channel_thread";
+  if (threadInfo && isWatched(threadInfo.parentId)) return "listen_channel_thread";
 
   return null;
 }
@@ -871,7 +983,7 @@ async function respondToInteraction(
   interaction: DiscordInteraction,
   data: { content: string; flags?: number; components?: unknown[] },
 ): Promise<void> {
-  await fetch(
+  const res = await fetch(
     `${DISCORD_API}/interactions/${interaction.id}/${interaction.token}/callback`,
     {
       method: "POST",
@@ -884,6 +996,12 @@ async function respondToInteraction(
       signal: AbortSignal.timeout(30_000),
     },
   );
+  // Check res.ok so failed callbacks (expired 3s window, unknown interaction,
+  // missing perms) surface a log instead of vanishing silently (#42).
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    console.error(`[Discord] respondToInteraction failed: ${res.status} ${body}`);
+  }
 }
 
 // --- Message handler ---
@@ -899,6 +1017,30 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   const isDM = !message.guild_id;
   const isGuild = !!message.guild_id;
   const content = message.content;
+
+  // Group DMs (channel type 3) must be silently ignored: the bot is not DM-only
+  // with the user, 'Unauthorized.' in a group chat is a bad UX leak, and the
+  // metered path would reply into a multi-human channel (#31). We can't know the
+  // channel type from the gateway MESSAGE_CREATE payload alone (no type field),
+  // but we can detect *all* group DMs as follows: a message has no guild_id AND
+  // is not yet a verifiedDM. When that's the case AND the message has no @bot
+  // mention we should defer silently. However, the simplest safe approach is to
+  // check rejectedDMs (populated by verifyDmChannel for type-3 channels) or to
+  // check message.type: Discord sets message.type=0 for normal messages in all
+  // channel types, so we can't use that. Instead, use a proactive type check:
+  // treat a guildless message as a *potential* group DM if the channel is NOT
+  // already in knownDMs — verify first; if type-3 or non-allowlisted, skip.
+  // For already-knownDM channels this adds zero overhead (Set.has is O(1)).
+  if (isDM && !knownDMs.has(channelId)) {
+    // Quick type-check before we do anything visible (send typing / "Unauthorized.").
+    // verifyDmChannel will populate rejectedDMs on type-3/non-allowlisted results.
+    const isRealDM = await verifyDmChannel(config.token, channelId, config.allowedUserIds);
+    if (!isRealDM) {
+      debugLog(`Skip guildless message channel=${channelId} from=${userId} reason=not_real_dm (group DM or non-allowlisted)`);
+      return;
+    }
+    // It IS a real DM — fall through to the normal DM processing path below.
+  }
 
   // Recover lost thread from sessions.json (fallback for knownThreads volatility)
   if (isGuild && !knownThreads.has(channelId)) {
@@ -1015,8 +1157,12 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   try {
     await sendTyping(config.token, channelId);
 
-    let imagePath: string | null = null;
-    let voicePath: string | null = null;
+    // Multiple images: ALL are downloaded and handed to Claude as separate prompt
+    // lines (#35). Previously only imageAttachments[0] was processed; extras were
+    // silently dropped with no unsupportedNotes entry.
+    const imagePaths: string[] = [];
+    // Multiple voice clips: first is transcribed; any beyond the first get an
+    // unsupportedNotes entry so Claude can tell the user (#35).
     let voiceTranscript: string | null = null;
     const filePaths: string[] = [];
     // Things we saw but can't fully process — surfaced to Claude so it can tell
@@ -1042,30 +1188,39 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     }
 
     if (hasImage) {
-      try {
-        imagePath = await downloadDiscordAttachment(imageAttachments[0], "image");
-      } catch (err) {
-        console.error(`[Discord] Failed to download image for ${label}: ${err instanceof Error ? err.message : err}`);
+      // Download ALL image attachments so Claude can inspect each one (#35).
+      for (const att of imageAttachments) {
+        try {
+          const p = await downloadDiscordAttachment(att, "image");
+          if (p) imagePaths.push(p);
+        } catch (err) {
+          console.error(`[Discord] Failed to download image ${att.filename} for ${label}: ${err instanceof Error ? err.message : err}`);
+        }
       }
     }
 
     if (hasVoice) {
+      // Transcribe the first voice clip; note any extras so the user isn't left
+      // wondering why nothing happened for the second/third clip (#35).
       try {
-        voicePath = await downloadDiscordAttachment(voiceAttachments[0], "voice");
+        const voicePath = await downloadDiscordAttachment(voiceAttachments[0], "voice");
+        if (voicePath) {
+          debugLog(`Voice file saved: path=${voicePath}`);
+          try {
+            voiceTranscript = await transcribeAudioToText(voicePath, {
+              debug: discordDebug,
+              log: (msg) => debugLog(msg),
+            });
+          } catch (err) {
+            console.error(`[Discord] Failed to transcribe voice for ${label}: ${err instanceof Error ? err.message : err}`);
+          }
+        }
       } catch (err) {
         console.error(`[Discord] Failed to download voice for ${label}: ${err instanceof Error ? err.message : err}`);
       }
-
-      if (voicePath) {
-        try {
-          debugLog(`Voice file saved: path=${voicePath}`);
-          voiceTranscript = await transcribeAudioToText(voicePath, {
-            debug: discordDebug,
-            log: (msg) => debugLog(msg),
-          });
-        } catch (err) {
-          console.error(`[Discord] Failed to transcribe voice for ${label}: ${err instanceof Error ? err.message : err}`);
-        }
+      // Note any additional voice clips beyond the first.
+      for (let vi = 1; vi < voiceAttachments.length; vi++) {
+        unsupportedNotes.push(`an additional voice clip "${voiceAttachments[vi].filename}" (only the first clip was transcribed)`);
       }
     }
 
@@ -1170,9 +1325,13 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     } else if (cleanContent.trim()) {
       promptParts.push(`Message: ${cleanContent}`);
     }
-    if (imagePath) {
-      promptParts.push(`Image path: ${imagePath}`);
-      promptParts.push("The user attached an image. Inspect this image file directly before answering.");
+    if (imagePaths.length > 0) {
+      for (const ip of imagePaths) promptParts.push(`Image path: ${ip}`);
+      promptParts.push(
+        imagePaths.length === 1
+          ? "The user attached an image. Inspect this image file directly before answering."
+          : `The user attached ${imagePaths.length} images. Inspect each image file above before answering.`,
+      );
     } else if (hasImage) {
       promptParts.push("The user attached an image, but downloading it failed. Respond and ask them to resend.");
     }
@@ -1306,15 +1465,22 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           })
         : undefined;
       const result = await compactCurrentSession(sink ? { sink } : undefined);
-      await fetch(
-        `${DISCORD_API}/webhooks/${applicationId}/${interaction.token}/messages/@original`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: result.message }),
-          signal: AbortSignal.timeout(30_000),
-        },
-      );
+      {
+        const patchRes = await fetch(
+          `${DISCORD_API}/webhooks/${applicationId}/${interaction.token}/messages/@original`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ content: result.message }),
+            signal: AbortSignal.timeout(30_000),
+          },
+        );
+        // Log non-ok webhook PATCH so failed interaction callbacks don't vanish silently (#42).
+        if (!patchRes.ok) {
+          const errBody = await patchRes.text().catch(() => "");
+          console.error(`[Discord] compact webhook PATCH failed: ${patchRes.status} ${errBody}`);
+        }
+      }
       return;
     }
 
@@ -1475,7 +1641,13 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
             body: JSON.stringify({ content: body.slice(0, 2000) }),
             signal: AbortSignal.timeout(30_000),
           },
-        ).catch((err) => {
+        ).then(async (patchRes) => {
+          // Log non-ok webhook PATCH so failed callbacks don't vanish silently (#42).
+          if (!patchRes.ok) {
+            const errBody = await patchRes.text().catch(() => "");
+            console.error(`[Discord] slash-command webhook PATCH failed: ${patchRes.status} ${errBody}`);
+          }
+        }).catch((err) => {
           console.error(
             `[Discord] Failed to patch slash-command response: ${err}`,
           );
@@ -1772,6 +1944,10 @@ function handleDispatch(token: string, eventName: string, data: any): void {
     case "THREAD_DELETE":
       if (data.id) {
         knownThreads.delete(data.id);
+        // Clear the gateway subscription record so the id doesn't grow stale
+        // in joinedThreads and fool reconcileGuildThreads / rejoinThreads into
+        // skipping a re-join if the thread is ever recreated (#16).
+        joinedThreads.delete(data.id);
         removeThreadSession("discord", data.id).catch((err) =>
           console.error(`[Discord] Failed to cleanup thread session: ${err}`),
         );
@@ -1783,12 +1959,25 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       if (data.id && data.parent_id) {
         if (data.thread_metadata?.archived) {
           knownThreads.delete(data.id);
+          // Remove from joinedThreads too: the stale entry would prevent
+          // reconcileGuildThreads / rejoinThreads from re-subscribing when the
+          // thread is later unarchived (#16).
+          joinedThreads.delete(data.id);
           removeThreadSession("discord", data.id).catch((err) =>
             console.error(`[Discord] Failed to cleanup archived thread session: ${err}`),
           );
           debugLog(`Thread archived and cleaned up: ${data.id}`);
         } else {
           knownThreads.set(data.id, { parentId: data.parent_id });
+          // Unarchive: if the parent is still watched, immediately re-subscribe
+          // so the thread is live without waiting for the next 120s reconcile (#16).
+          const cfg = getSettings().discord;
+          const parentWatched =
+            cfg.listenChannels.includes(data.parent_id) ||
+            Boolean(cfg.channelDirectories?.[data.parent_id]);
+          if (parentWatched) {
+            void joinThreadForGateway(token, data.id);
+          }
         }
       }
       break;

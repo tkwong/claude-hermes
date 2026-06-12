@@ -1,11 +1,18 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { reloadSettings, resetSettingsCacheForTest } from "../config";
 import { workspaceKey } from "../router/session-key";
-import { brokerProgress, brokerReply, sendReaction } from "./discord";
+import {
+  brokerCreateThread,
+  brokerProgress,
+  brokerReply,
+  registerTriggeredChannel,
+  sendMessage,
+  sendReaction,
+} from "./discord";
 
 // PL-2: sendReaction should route through discordApi() so that a Discord 429
 // rate-limit is retried (honoring `retry_after`) instead of silently dropping
@@ -179,5 +186,302 @@ describe("brokerReply — DM egress", () => {
     const post = ok.find((c) => c.method === "POST" && c.url.includes("/channels/900001/messages"));
     expect(post).toBeDefined();
     expect(post!.body).toContain("reading memory");
+  });
+
+  // #39: negative cache — a type-3 channel should NOT pay a fresh GET every time
+  test("#39 negative DM cache: type-3 rejection is cached, avoids repeated GET", async () => {
+    // First call should hit the API and discover type=3 → rejected.
+    let getCount = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.includes("/channels/910001")) {
+        getCount++;
+        return new Response(
+          JSON.stringify({ type: 3, recipients: [{ id: "111222333" }, { id: "424242" }] }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }
+        );
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof globalThis.fetch;
+
+    await expect(brokerReply(sessionKey, "910001", "nope")).rejects.toThrow(/not allowlisted/);
+    expect(getCount).toBe(1);
+
+    // Second call: should use the negative cache, not hit GET again.
+    await expect(brokerReply(sessionKey, "910001", "nope2")).rejects.toThrow(/not allowlisted/);
+    expect(getCount).toBe(1); // still 1
+  });
+});
+
+// #37: sendMessage must never split a UTF-16 surrogate pair across chunks.
+// Naive `.slice(i, i + 2000)` can land the split inside a surrogate pair
+// (high surrogate at 1999, low at 2000) → Discord 400.
+describe("sendMessage — #37 safe surrogate-aware chunking", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("does not split a surrogate pair at the 2000-char boundary", async () => {
+    // Build a string whose 2000th char is a high surrogate. U+1F600 (😀) encodes
+    // as a surrogate pair: 😀. Place it so \uD83D falls at index 1999
+    // and \uDE00 falls at index 2000 — a naive slice(0,2000) would yield a lone
+    // high surrogate.
+    const padding = "a".repeat(1999); // indices 0-1998
+    const emoji = "\u{1F600}"; // 😀 — indices 1999-2000
+    const trailer = "b".repeat(10); // more text after
+    const text = padding + emoji + trailer;
+    // text.length = 1999 + 2 + 10 = 2011 code units — forces a split.
+
+    const chunks: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/messages") && init?.method === "POST") {
+        const parsed = JSON.parse(typeof init.body === "string" ? init.body : "{}");
+        if (parsed.content) chunks.push(parsed.content);
+      }
+      return new Response(JSON.stringify({ id: "m1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    await sendMessage("fake-token", "ch1", text);
+
+    // Should produce exactly 2 chunks (no empty/orphan chunk).
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    // No chunk should contain a lone high surrogate (0xD800-0xDBFF followed by
+    // a non-low-surrogate, or at the very end).
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.length; i++) {
+        const code = chunk.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          // Must be followed by a low surrogate
+          const next = chunk.charCodeAt(i + 1);
+          expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+        }
+      }
+    }
+    // Reconstructed text must equal input (no data loss).
+    expect(chunks.join("")).toBe(text.replace(/\[react:[^\]\r\n]+\]/gi, "").trim());
+  });
+
+  test("short message below 2000 chars sends in one chunk", async () => {
+    const chunks: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/messages") && init?.method === "POST") {
+        const parsed = JSON.parse(typeof init.body === "string" ? init.body : "{}");
+        if (parsed.content) chunks.push(parsed.content);
+      }
+      return new Response(JSON.stringify({ id: "m1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    await sendMessage("fake-token", "ch2", "hello world");
+
+    expect(chunks.length).toBe(1);
+    expect(chunks[0]).toBe("hello world");
+  });
+});
+
+// #40: brokerCreateThread must accept triggeredChannels as valid parents,
+// not just channelDirectories and listenChannels.
+describe("brokerCreateThread — #40 triggeredChannels allowlist", () => {
+  const originalFetch = globalThis.fetch;
+  const originalCwd = process.cwd();
+  let tempDir: string;
+  let sessionKey: string;
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-broker-createthread-"));
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    await Bun.write(
+      join(tempDir, ".claude", "hermes", "settings.json"),
+      JSON.stringify({
+        discord: {
+          token: "fake-token",
+          allowedUserIds: ["111222333"],
+          listenChannels: [],
+          channelDirectories: {},
+        },
+      })
+    );
+    process.chdir(tempDir);
+    await reloadSettings();
+    sessionKey = workspaceKey(process.cwd());
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    resetSettingsCacheForTest();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("triggered channel is accepted as a parent", async () => {
+    const parentId = "77700";
+    registerTriggeredChannel(parentId);
+
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      calls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.includes("/threads") && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "t999", name: "my-thread" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      // PUT /thread-members/@me
+      if (url.includes("/thread-members/@me")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ id: "m1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    const result = await brokerCreateThread(sessionKey, parentId, "my-thread");
+    expect(result.threadId).toBe("t999");
+    expect(result.parentId).toBe(parentId);
+  });
+
+  test("unmapped channel that was never triggered is still rejected", async () => {
+    await expect(brokerCreateThread(sessionKey, "99999", "bad-thread")).rejects.toThrow(/not allowlisted/);
+  });
+});
+
+// #29: brokerReply with files + long caption — overflow text sent as follow-up.
+// #36: sendFilesToChannel batches >10 attachments into separate messages.
+describe("brokerReply files — #29 caption overflow / #36 10-file batching", () => {
+  const originalFetch = globalThis.fetch;
+  const originalCwd = process.cwd();
+  let tempDir: string;
+  let sessionKey: string;
+  let filePaths: string[];
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-broker-files-"));
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    await Bun.write(
+      join(tempDir, ".claude", "hermes", "settings.json"),
+      JSON.stringify({
+        discord: {
+          token: "fake-token",
+          allowedUserIds: ["111222333"],
+          listenChannels: ["555"],
+          channelDirectories: {},
+        },
+      })
+    );
+    process.chdir(tempDir);
+    await reloadSettings();
+    sessionKey = workspaceKey(process.cwd());
+
+    // Create 12 small dummy files for the 10-file batch test.
+    filePaths = [];
+    for (let i = 0; i < 12; i++) {
+      const p = join(tempDir, `test-file-${i}.txt`);
+      await writeFile(p, `content ${i}`);
+      filePaths.push(p);
+    }
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    resetSettingsCacheForTest();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("#36: 12 files → 2 multipart messages (batches of ≤10)", async () => {
+    const multipartPosts: number[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      // multipart upload (FormData body)
+      if (url.includes("/channels/555/messages") && init?.body instanceof FormData) {
+        multipartPosts.push(1);
+        return new Response(JSON.stringify({ id: "m1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      // plain text fallback
+      if (url.includes("/channels/555/messages") && init?.method === "POST") {
+        return new Response(JSON.stringify({ id: "m2" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof globalThis.fetch;
+
+    await brokerReply(sessionKey, "555", "caption", undefined, filePaths);
+
+    // Should have sent 2 multipart batches (10 + 2 files).
+    expect(multipartPosts.length).toBe(2);
+  });
+
+  test("#29: caption > 2000 chars sends overflow as follow-up text message", async () => {
+    const longCaption = "x".repeat(2500);
+    const multipartPosts: string[] = [];
+    const textPosts: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/channels/555/messages") && init?.body instanceof FormData) {
+        const fd = init.body as FormData;
+        const pj = fd.get("payload_json");
+        multipartPosts.push(typeof pj === "string" ? pj : "");
+        return new Response(JSON.stringify({ id: "m1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/channels/555/messages") && init?.method === "POST") {
+        const body = typeof init.body === "string" ? init.body : "{}";
+        textPosts.push(body);
+        return new Response(JSON.stringify({ id: "m2" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof globalThis.fetch;
+
+    // Use only 1 file to keep batching simple.
+    await brokerReply(sessionKey, "555", longCaption, undefined, [filePaths[0]]);
+
+    // The multipart post should have caption truncated to 2000.
+    expect(multipartPosts.length).toBe(1);
+    const pl = JSON.parse(multipartPosts[0] ?? "{}");
+    expect(pl.content?.length).toBe(2000);
+
+    // At least one follow-up text message for the remaining 500 chars.
+    expect(textPosts.length).toBeGreaterThanOrEqual(1);
+    const allText = textPosts
+      .map((s) => {
+        try {
+          return JSON.parse(s).content ?? "";
+        } catch {
+          return "";
+        }
+      })
+      .join("");
+    expect(allText).toContain("x".repeat(500));
   });
 });
