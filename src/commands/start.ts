@@ -683,7 +683,9 @@ export async function start(args: string[] = []) {
   // own sendMessage (via brokerReply) — the broker never re-implements it.
   async function startBroker(): Promise<void> {
     if (brokerIpc) return; // idempotent (hot-reload may re-enter)
-    const { openInbox, inboxDbFile, closeInbox, pruneAnsweredRows } = await import("../broker/inbox");
+    const { openInbox, inboxDbFile, closeInbox, pruneAnsweredRows, backlogSessions } = await import(
+      "../broker/inbox"
+    );
     const { loadWatches, saveWatches } = await import("../broker/workflow-watch-store");
     const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
@@ -968,6 +970,29 @@ export async function start(args: string[] = []) {
       console.log(`[${ts()}] [broker] re-arming workflow watch for chat ${w.chatId} (${w.label ?? "workflow"})`);
       armWorkflowWatch(w.sessionKey, w.chatId, w.runDir, w.label, w.laneCwd);
     }
+    // Drain inbox backlog left by a restart: a message acked (delivered) but never
+    // answered because its lane was killed mid-turn won't auto-respawn its lane
+    // (lanes spawn lazily on new inbound). Spawn each backlogged session now so
+    // its hello-driven replay re-emits the stranded message and the lane replies —
+    // without the user having to send another message.
+    const BACKLOG_DRAIN_WINDOW_MS = 2 * 60 * 60_000; // only recent restart-stranded messages
+    // STAGGER the spawns: each backlog lane is a `claude --resume` of a (possibly
+    // large) session at opus/max — firing them all at once is a thundering herd
+    // that starves the machine and wedges every lane in `spawning`. Space them out.
+    const BACKLOG_SPAWN_STAGGER_MS = 4000;
+    backlogSessions(inboxDb, Date.now() - BACKLOG_DRAIN_WINDOW_MS).forEach(
+      ({ sessionKey, cwd }, i) => {
+        const timer = setTimeout(() => {
+          console.log(`[${ts()}] [broker] draining inbox backlog: spawning ${sessionKey}`);
+          void supervisor
+            .ensureSession(sessionKey, cwd || process.cwd())
+            .catch((e) =>
+              console.error(`[${ts()}] [broker] backlog drain spawn failed for ${sessionKey}: ${String(e)}`),
+            );
+        }, i * BACKLOG_SPAWN_STAGGER_MS);
+        timer.unref?.();
+      },
+    );
     // Inject the supervisor into discord.ts so /reset, /recycle, /status can
     // use it. Mirrors the setBrokerIpc pattern — breaks the cycle at bring-up.
     setBrokerSupervisor(supervisor);

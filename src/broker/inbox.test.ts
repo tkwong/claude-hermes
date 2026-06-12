@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  backlogSessions,
   closeInbox,
   getRowByMsgId,
   markAnswered,
@@ -93,6 +94,36 @@ describe("pruneAnsweredRows — #13 retention", () => {
     answered(db, sk, "recent");
     expect(pruneAnsweredRows(db, Date.now() - 60_000)).toBe(0);
     expect(getRowByMsgId(db, "recent")).not.toBeNull();
+    closeInbox(db);
+  });
+});
+
+describe("backlogSessions — restart drain", () => {
+  test("returns sessions with replay-eligible backlog + cwd; skips answered + one-shot nudges", () => {
+    const db = openInbox(":memory:");
+    const a = record(db, "thread:discord:1", "real-1");
+    markDelivered(db, a.seq); // delivered real message → backlog
+    record(db, "workspace:2", "pending-1"); // pending → backlog
+    const c = record(db, "thread:discord:3", "done-1");
+    markDelivered(db, c.seq);
+    markAnswered(db, c.seq); // answered → NOT backlog
+    const d = record(db, "thread:discord:4", `${WORKFLOW_COMPLETE_MSG_PREFIX}x:/p/wf.json`);
+    markDelivered(db, d.seq); // delivered one-shot nudge → NOT backlog
+
+    const got = backlogSessions(db);
+    expect(got.map((s) => s.sessionKey).sort()).toEqual(["thread:discord:1", "workspace:2"]);
+    expect(got.every((s) => s.cwd === "/tmp")).toBe(true); // cwd recovered from meta
+    closeInbox(db);
+  });
+
+  test("the sinceMs age floor excludes rows older than the cutoff", () => {
+    const db = openInbox(":memory:");
+    const a = record(db, "thread:discord:1", "real-1");
+    markDelivered(db, a.seq); // created_at ≈ now
+    expect(backlogSessions(db, Date.now() + 60_000)).toEqual([]); // cutoff in future → excluded
+    expect(backlogSessions(db, Date.now() - 60_000).map((s) => s.sessionKey)).toEqual([
+      "thread:discord:1",
+    ]); // cutoff in past → included
     closeInbox(db);
   });
 });

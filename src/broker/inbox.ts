@@ -234,6 +234,46 @@ export function replayFor(db: Database, sessionKey: string): InboxRow[] {
   return rows.map(toRow);
 }
 
+/**
+ * Distinct sessions that still have replay-eligible backlog (pending OR
+ * delivered-not-answered real messages), each with a cwd recovered from its
+ * latest such row's meta. On boot the broker spawns these so a message that
+ * arrived just before a restart — and was acked (delivered) but never answered
+ * because the lane was killed mid-turn — gets drained + replied without waiting
+ * for the user to send another message. One-shot wf-complete nudges are excluded
+ * (same rule as replayFor) so a stale nudge can't resurrect a dead lane.
+ */
+export function backlogSessions(
+  db: Database,
+  sinceMs = 0,
+): Array<{ sessionKey: string; cwd: string }> {
+  // A restart-stranded message is always recent (received seconds–minutes before
+  // the restart). `sinceMs` (created_at floor) keeps the boot drain from
+  // resurrecting ancient delivered-not-answered rows and belatedly replying to
+  // messages the user has long moved past.
+  const rows = db
+    .query(
+      `SELECT session_key, meta_json, MAX(seq) AS max_seq FROM inbox
+       WHERE state IN ('pending','delivered')
+         AND created_at >= ?
+         AND NOT (state = 'delivered' AND discord_msg_id LIKE ?)
+       GROUP BY session_key`,
+    )
+    .all(sinceMs, `${WORKFLOW_COMPLETE_MSG_PREFIX}%`) as Array<{
+    session_key: string;
+    meta_json: string;
+  }>;
+  return rows.map((r) => {
+    let cwd = "";
+    try {
+      cwd = (JSON.parse(r.meta_json) as InboxMeta).cwd ?? "";
+    } catch {
+      cwd = "";
+    }
+    return { sessionKey: r.session_key, cwd };
+  });
+}
+
 export function getRow(db: Database, seq: number): InboxRow | null {
   const r = db.query("SELECT * FROM inbox WHERE seq = ?").get(seq) as RawInboxRow | null;
   return r ? toRow(r) : null;
