@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { reloadSettings, resetSettingsCacheForTest } from "../config";
-import { workspaceKey } from "../router/session-key";
+import { threadKey, workspaceKey } from "../router/session-key";
 import {
   allInboundAttachments,
+  egressDecision,
   brokerCreateThread,
   brokerProgress,
   brokerReply,
@@ -696,5 +697,67 @@ describe("allInboundAttachments — #41 forwarded attachments", () => {
       message_snapshots: [{ message: { content: "just text" } }],
     } as never);
     expect(all).toEqual([]);
+  });
+});
+
+// #28 (2026-06-12): the egress gate accepted ANY known thread (knownThreads is
+// populated for every guild thread) and let the daemon-cwd lane own threads under
+// unmapped parents via the resolveChannelCwd→process.cwd() ownership fallback —
+// an exfiltration primitive. egressDecision tightens both.
+describe("egressDecision — #28 thread ownership", () => {
+  const mapped = new Set(["PARENT-MAPPED"]);
+  const daemonOwner = "workspace:daemon"; // the channelOwner a process.cwd() fallback yields
+
+  test("thread under a MAPPED parent: allowed; owned by its lane AND the parent workspace lane", () => {
+    const d = egressDecision({
+      chatId: "T1",
+      mapped,
+      isThread: true,
+      parentId: "PARENT-MAPPED",
+      triggered: false,
+      channelOwner: "workspace:mapped",
+    });
+    expect(d.allowedNonDm).toBe(true);
+    expect(d.ownerKeys).toEqual([threadKey("discord", "T1"), "workspace:mapped"]);
+  });
+
+  test("thread under an UNMAPPED parent, not triggered: NOT allowed, owned only by its own lane", () => {
+    const d = egressDecision({
+      chatId: "T2",
+      mapped,
+      isThread: true,
+      parentId: "PARENT-UNMAPPED",
+      triggered: false,
+      channelOwner: daemonOwner, // the process.cwd() fallback
+    });
+    expect(d.allowedNonDm).toBe(false); // closed: bare known-thread match removed
+    expect(d.ownerKeys).toEqual([threadKey("discord", "T2")]); // daemon-cwd lane NOT an owner
+    expect(d.ownerKeys).not.toContain(daemonOwner);
+  });
+
+  test("thread under an UNMAPPED parent the lane WAS triggered in: allowed, still owned only by its own lane", () => {
+    const d = egressDecision({
+      chatId: "T3",
+      mapped,
+      isThread: true,
+      parentId: "PARENT-UNMAPPED",
+      triggered: true,
+      channelOwner: daemonOwner,
+    });
+    expect(d.allowedNonDm).toBe(true); // triggered → reachable
+    expect(d.ownerKeys).toEqual([threadKey("discord", "T3")]); // but daemon lane can't OWN it
+  });
+
+  test("plain mapped channel: allowed, owned by its workspace lane", () => {
+    const d = egressDecision({
+      chatId: "PARENT-MAPPED",
+      mapped,
+      isThread: false,
+      parentId: undefined,
+      triggered: false,
+      channelOwner: "workspace:mapped",
+    });
+    expect(d.allowedNonDm).toBe(true);
+    expect(d.ownerKeys).toEqual(["workspace:mapped"]);
   });
 });

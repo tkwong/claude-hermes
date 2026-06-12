@@ -665,6 +665,41 @@ async function verifyDmChannel(
  * path is an exfiltration primitive (the worst a gated lane can reach is a DM
  * with an already-allowlisted user).
  */
+/**
+ * Pure allowlist + ownership decision for broker egress (the async DM check is
+ * layered on separately by assertBrokerEgressAllowed). Extracted so the
+ * security-critical logic is unit-testable.
+ *
+ * #28 hardening vs the old gate:
+ *  - allowlist no longer accepts a BARE "any known thread" — knownThreads is
+ *    populated for EVERY guild thread, so that let a lane egress into threads
+ *    under parents it never watched. A thread now qualifies only if its PARENT is
+ *    mapped, or the lane was triggered in it, or the chat itself is mapped.
+ *  - ownership: a thread's parent-channel workspace lane is an owner ONLY when the
+ *    parent is actually mapped — otherwise the daemon-cwd lane (which serves all
+ *    DMs/unmapped channels) could claim ANY thread under an unmapped parent via
+ *    the resolveChannelCwd → process.cwd() fallback. Unmapped-parent threads are
+ *    owned solely by their own lane (threadKey).
+ */
+export function egressDecision(args: {
+  chatId: string;
+  mapped: Set<string>;
+  isThread: boolean;
+  parentId: string | undefined;
+  triggered: boolean;
+  channelOwner: string;
+}): { allowedNonDm: boolean; ownerKeys: string[] } {
+  const { chatId, mapped, isThread, parentId, triggered, channelOwner } = args;
+  const parentMapped = parentId !== undefined && mapped.has(parentId);
+  const allowedNonDm = mapped.has(chatId) || parentMapped || triggered;
+  const ownerKeys = isThread
+    ? parentMapped
+      ? [threadKey("discord", chatId), channelOwner]
+      : [threadKey("discord", chatId)]
+    : [channelOwner];
+  return { allowedNonDm, ownerKeys };
+}
+
 async function assertBrokerEgressAllowed(
   caller: string,
   sessionKey: string,
@@ -673,19 +708,19 @@ async function assertBrokerEgressAllowed(
 ): Promise<void> {
   const mapped = new Set<string>(Object.keys(config.channelDirectories ?? {}));
   for (const ch of config.listenChannels) mapped.add(ch);
-  const parentId = knownThreads.get(chatId)?.parentId;
+  const { allowedNonDm, ownerKeys } = egressDecision({
+    chatId,
+    mapped,
+    isThread: knownThreads.has(chatId),
+    parentId: knownThreads.get(chatId)?.parentId,
+    triggered: triggeredChannels.has(chatId),
+    channelOwner: workspaceKey(resolveChannelCwd(chatId)),
+  });
   const allowed =
-    mapped.has(chatId) ||
-    (parentId !== undefined && mapped.has(parentId)) ||
-    knownThreads.has(chatId) ||
-    triggeredChannels.has(chatId) ||
-    (await verifyDmChannel(config.token, chatId, config.allowedUserIds));
+    allowedNonDm || (await verifyDmChannel(config.token, chatId, config.allowedUserIds));
   if (!allowed) {
-    throw new Error(`${caller}: chat_id ${chatId} not allowlisted (no channelDirectories/listenChannels/thread/DM/trigger match)`);
+    throw new Error(`${caller}: chat_id ${chatId} not allowlisted (no channelDirectories/listenChannels/thread-parent/DM/trigger match)`);
   }
-  const isThread = knownThreads.has(chatId);
-  const channelOwner = workspaceKey(resolveChannelCwd(chatId));
-  const ownerKeys = isThread ? [threadKey("discord", chatId), channelOwner] : [channelOwner];
   if (!ownerKeys.includes(sessionKey)) {
     throw new Error(
       `${caller}: chat_id ${chatId} not allowlisted for session ${sessionKey} (owners ${ownerKeys.join("/")})`,
