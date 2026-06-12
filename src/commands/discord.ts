@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { transcribeAudioToText } from "../whisper";
 import { resolveSkillPrompt } from "../skills";
 import { discoverSkills } from "../skills/discovery";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readdir, stat } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { discordInboxDir, hermesDir } from "../paths";
 import { projectSlugFromCwd } from "../runtime/claude-paths";
@@ -1099,6 +1099,35 @@ export function allInboundAttachments(message: {
 }): DiscordAttachment[] {
   const forwarded = message.message_snapshots?.[0]?.message?.attachments ?? [];
   return [...message.attachments, ...forwarded];
+}
+
+/**
+ * Delete downloaded inbound attachments older than `maxAgeMs`. Images/voice/files
+ * fetched from Discord pile up in the inbox dir forever otherwise (#13). Best-
+ * effort: a missing dir or a racing unlink is ignored. Returns the count removed.
+ */
+export async function pruneOldAttachments(maxAgeMs: number, now: number = Date.now()): Promise<number> {
+  const dir = discordInboxDir();
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return 0; // dir not created yet
+  }
+  let removed = 0;
+  for (const name of entries) {
+    const p = join(dir, name);
+    try {
+      const st = await stat(p);
+      if (st.isFile() && now - st.mtimeMs > maxAgeMs) {
+        await unlink(p);
+        removed++;
+      }
+    } catch {
+      // racing unlink / permission / vanished — skip
+    }
+  }
+  return removed;
 }
 
 function isImageAttachment(a: DiscordAttachment): boolean {

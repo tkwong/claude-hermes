@@ -188,6 +188,18 @@ export function markAnswered(db: Database, seq: number): void {
 }
 
 /**
+ * Delete ANSWERED rows older than `cutoffMs` (epoch ms). The inbox is otherwise
+ * append-only — on a long-lived daemon it grows without bound, and each row's
+ * meta_json holds full message content (#13). Only fully-answered rows are
+ * removed; pending/delivered rows (still replayable) are never touched, so this
+ * cannot drop an undelivered message. Returns the number of rows deleted.
+ */
+export function pruneAnsweredRows(db: Database, cutoffMs: number): number {
+  const r = db.run(`DELETE FROM inbox WHERE state = 'answered' AND answered_at < ?`, [cutoffMs]);
+  return r.changes;
+}
+
+/**
  * discord_msg_id prefix for broker-injected workflow-completion nudges (the
  * "your background Workflow finished — synthesize + reply" inbound the broker
  * injects when a lane's Workflow completes). Shared with start.ts so the dedup

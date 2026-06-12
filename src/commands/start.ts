@@ -682,7 +682,7 @@ export async function start(args: string[] = []) {
   // own sendMessage (via brokerReply) — the broker never re-implements it.
   async function startBroker(): Promise<void> {
     if (brokerIpc) return; // idempotent (hot-reload may re-enter)
-    const { openInbox, inboxDbFile, closeInbox } = await import("../broker/inbox");
+    const { openInbox, inboxDbFile, closeInbox, pruneAnsweredRows } = await import("../broker/inbox");
     const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
     const {
@@ -695,6 +695,7 @@ export async function start(args: string[] = []) {
       clearAllBrokerStatus,
       sendMessageToUser,
       setBrokerSupervisor,
+      pruneOldAttachments,
     } = await import("./discord");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
@@ -745,6 +746,27 @@ export async function start(args: string[] = []) {
     );
 
     const inboxDb = openInbox(inboxDbFile());
+    // Retention sweep (#13): the inbox is append-only and downloaded attachments
+    // accumulate forever on a long-lived daemon. Every 6h, drop answered inbox
+    // rows + downloaded attachments older than 14 days. Unref'd so it never holds
+    // the process open; runs once shortly after boot too.
+    const RETENTION_MS = 14 * 24 * 60 * 60_000;
+    const runRetentionSweep = () => {
+      try {
+        const rows = pruneAnsweredRows(inboxDb, Date.now() - RETENTION_MS);
+        if (rows > 0) console.log(`[${ts()}] [broker] retention: pruned ${rows} answered inbox row(s)`);
+      } catch (e) {
+        console.error(`[${ts()}] [broker] inbox prune failed: ${String(e)}`);
+      }
+      void pruneOldAttachments(RETENTION_MS)
+        .then((n) => {
+          if (n > 0) console.log(`[${ts()}] [broker] retention: pruned ${n} old attachment(s)`);
+        })
+        .catch((e) => console.error(`[${ts()}] [broker] attachment prune failed: ${String(e)}`));
+    };
+    const retentionTimer = setInterval(runRetentionSweep, 6 * 60 * 60_000);
+    retentionTimer.unref?.();
+    setTimeout(runRetentionSweep, 60_000).unref?.(); // first pass ~1min after boot
     const sockPath = brokerSockPath();
     const supervisor = createSessionSupervisor({
       sockPath,
@@ -917,6 +939,7 @@ export async function start(args: string[] = []) {
     brokerShutdown = async () => {
       setBrokerIpc(null);
       setBrokerSupervisor(null);
+      clearInterval(retentionTimer);
       for (const t of typingTimers.values()) clearInterval(t);
       typingTimers.clear();
       typingDeadline.clear();

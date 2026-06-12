@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 
 import {
   closeInbox,
+  getRowByMsgId,
   markAnswered,
   markDelivered,
   openInbox,
+  pruneAnsweredRows,
   recordInbound,
   replayFor,
   WORKFLOW_COMPLETE_MSG_PREFIX,
@@ -59,6 +61,38 @@ describe("replayFor — workflow-completion nudges are one-shot", () => {
     markDelivered(db, nudge.seq);
     markAnswered(db, nudge.seq);
     expect(replayFor(db, sk).map((r) => r.seq)).not.toContain(nudge.seq);
+    closeInbox(db);
+  });
+});
+
+describe("pruneAnsweredRows — #13 retention", () => {
+  function answered(db: ReturnType<typeof openInbox>, sk: string, msgId: string) {
+    const r = record(db, sk, msgId);
+    markDelivered(db, r.seq);
+    markAnswered(db, r.seq); // answered_at = Date.now()
+    return r;
+  }
+
+  test("deletes answered rows older than the cutoff; keeps pending + recent", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:p";
+    answered(db, sk, "old-answered");
+    record(db, sk, "still-pending"); // never answered
+
+    // cutoff in the future → the answered row's answered_at is < cutoff → deleted.
+    const deleted = pruneAnsweredRows(db, Date.now() + 60_000);
+    expect(deleted).toBe(1);
+    expect(getRowByMsgId(db, "old-answered")).toBeNull();
+    expect(getRowByMsgId(db, "still-pending")).not.toBeNull();
+    closeInbox(db);
+  });
+
+  test("keeps a recently-answered row when the cutoff is in the past", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:q";
+    answered(db, sk, "recent");
+    expect(pruneAnsweredRows(db, Date.now() - 60_000)).toBe(0);
+    expect(getRowByMsgId(db, "recent")).not.toBeNull();
     closeInbox(db);
   });
 });
