@@ -732,6 +732,11 @@ export async function start(args: string[] = []) {
     const sockPath = brokerSockPath();
     const supervisor = createSessionSupervisor({
       sockPath,
+      // Run lanes at the daemon's configured model/effort (e.g. opus / max). Without
+      // these the lane silently ran claude's DEFAULT model+effort while the metered
+      // path got opus/max — broker lanes were quietly weaker.
+      model: currentSettings.model,
+      effort: currentSettings.effort,
       // Reap a lane after N min idle (config: discord.idleReapMinutes; 0 = off).
       // Default OFF: the current idle-reap doesn't bump lastActivityAt during a
       // running turn, so a non-zero default would SIGKILL a lane mid-long-turn

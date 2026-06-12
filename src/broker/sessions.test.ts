@@ -105,6 +105,31 @@ describe("session supervisor (stubbed spawn)", () => {
     return { sup, calls, live };
   }
 
+  test("lane spawns with the configured --model and --effort (not claude's default)", async () => {
+    const { sup, calls } = makeSup({ model: "opus", effort: "max" });
+    await sup.ensureSession("workspace:m", "/tmp/p");
+    const joined = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(joined).toContain("--model opus");
+    expect(joined).toContain("--effort max");
+    await sup.shutdown();
+  });
+
+  test("lane omits --model for glm (routes via a separate API) and when unset", async () => {
+    const glm = makeSup({ model: "glm", effort: "high" });
+    await glm.sup.ensureSession("workspace:g", "/tmp/p");
+    const gj = (glm.calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(gj).not.toContain("--model");
+    expect(gj).toContain("--effort high");
+    await glm.sup.shutdown();
+
+    const none = makeSup(); // no model/effort configured
+    await none.sup.ensureSession("workspace:n", "/tmp/p");
+    const nj = (none.calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(nj).not.toContain("--model");
+    expect(nj).not.toContain("--effort");
+    await none.sup.shutdown();
+  });
+
   test("ensureSession spawns the interactive claude --channels argv with broker env", async () => {
     const { sup, calls } = makeSup();
     await sup.ensureSession("workspace:abc123", "/tmp/projA");

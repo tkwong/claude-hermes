@@ -147,6 +147,14 @@ export interface SessionSupervisorOptions {
    */
   claudeBin?: string;
   /**
+   * Model + effort the lane spawns at (from settings). Without these a lane ran
+   * claude's DEFAULT model/effort, NOT the daemon's configured opus/max — broker
+   * lanes were silently weaker than the metered `claude -p` path. Empty = omit
+   * the flag (claude default). "glm" model is omitted (routes via a separate API).
+   */
+  model?: string;
+  effort?: string;
+  /**
    * Allowlisted channel plugin id the lane launches as `--channels plugin:<id>`.
    * Its server.ts is masqueraded to our channel-shim by installChannelShim().
    * Default "discord@claude-plugins-official". Using an allowlisted name avoids
@@ -354,6 +362,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const tmuxBin = opts.tmuxBin ?? DEFAULT_TMUX_BIN;
   const claudeBin = opts.claudeBin ?? "claude";
   const channelPlugin = opts.channelPlugin ?? "discord@claude-plugins-official";
+  // Model/effort the lane runs at. Without these a lane silently ran claude's
+  // DEFAULT model + effort instead of the daemon's configured opus/max — the
+  // metered path passes them (runner.ts) but the lane never did, so broker lanes
+  // were quietly dumber than `claude -p`. glm routes via a separate API, so (like
+  // the metered path) we don't pass --model for it.
+  const laneModel = opts.model?.trim() && opts.model.trim() !== "glm" ? opts.model.trim() : "";
+  const laneEffort = opts.effort?.trim() ?? "";
   const spawn = opts.spawn ?? realSpawn;
   const now = opts.now ?? (() => Date.now());
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
@@ -546,6 +561,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "--channels",
       `plugin:${channelPlugin}`,
       ...resumeArgs,
+      ...(laneModel ? ["--model", laneModel] : []),
+      ...(laneEffort ? ["--effort", laneEffort] : []),
       "--settings",
       enableSettings,
       "--disallowed-tools",
