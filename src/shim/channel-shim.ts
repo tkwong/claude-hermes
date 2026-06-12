@@ -176,10 +176,63 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
+    {
+      name: "workflow_watch",
+      description:
+        "Relay a multi-agent Workflow's live progress to the chat. Call this RIGHT AFTER you launch " +
+        "a Workflow (ultracode) — the Workflow tool returns a 'Transcript dir' immediately while the " +
+        "agents run; pass that dir as `run_dir` plus the `chat_id` you're replying to. The channel " +
+        "will then show a live-updating 'N/M agents done · elapsed' status line so the user sees " +
+        "progress instead of silence while the Workflow runs. Fire-and-forget: it returns at once " +
+        "(the broker does the tailing) — just keep awaiting the Workflow as usual; your final `reply` " +
+        "clears the status. Optionally pass `label` (the workflow's name) for the status line.",
+      inputSchema: {
+        type: "object",
+        required: ["run_dir", "chat_id"],
+        properties: {
+          run_dir: {
+            type: "string",
+            description: "The Workflow result's 'Transcript dir' (under ~/.claude/projects)",
+          },
+          chat_id: {
+            type: "string",
+            description: "Discord channel/thread id to show the live status in (from meta.chat_id)",
+          },
+          label: {
+            type: "string",
+            description: "Optional workflow name for the status line (e.g. 'deploy review')",
+          },
+        },
+      },
+    },
   ],
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  if (req.params.name === "workflow_watch") {
+    const a = req.params.arguments as { run_dir: string; chat_id: string; label?: string };
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "workflow_watch requires broker mode" }] };
+    }
+    const runDir = (a.run_dir ?? "").trim();
+    const chatId = (a.chat_id ?? "").trim();
+    if (!runDir || !chatId) {
+      return { isError: true, content: [{ type: "text", text: "run_dir and chat_id are required" }] };
+    }
+    const label = typeof a.label === "string" ? a.label.trim() || undefined : undefined;
+    const ack = await rpcWorkflowWatch({ run_dir: runDir, chat_id: chatId, label });
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "workflow_watch failed" }] };
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text: "watching — the channel will now show live 'N/M agents done' progress for this workflow. Keep awaiting it; your final reply clears the status.",
+        },
+      ],
+    };
+  }
   if (req.params.name === "recall_memory") {
     const a = req.params.arguments as { query: string; limit?: number };
     if (!BROKER_MODE) {
@@ -436,6 +489,12 @@ interface RecallMemoryAck {
 }
 const pendingRecall = new Map<string, (ack: RecallMemoryAck) => void>();
 
+interface WorkflowWatchAck {
+  ok: boolean;
+  error?: string;
+}
+const pendingWorkflowWatch = new Map<string, (ack: WorkflowWatchAck) => void>();
+
 /**
  * Render recall hits as readable tool-result text, newest-first (the broker
  * already returns them newest-first). One line per hit: `[ts] (role) snippet`.
@@ -614,6 +673,32 @@ function rpcRecallMemory(args: { query: string; limit: number }): Promise<Recall
   });
 }
 
+function rpcWorkflowWatch(args: {
+  run_dir: string;
+  chat_id: string;
+  label?: string;
+}): Promise<WorkflowWatchAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<WorkflowWatchAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingWorkflowWatch, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    writeFrame({
+      type: "workflow_watch",
+      sessionKey: SESSION_KEY,
+      rpcId,
+      run_dir: args.run_dir,
+      chat_id: args.chat_id,
+      label: args.label,
+    });
+  });
+}
+
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
@@ -713,6 +798,18 @@ function handleFrame(msg: Record<string, unknown>): void {
       }
       break;
     }
+    case "workflow_watch_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingWorkflowWatch.get(rpcId);
+      if (resolve) {
+        pendingWorkflowWatch.delete(rpcId);
+        resolve({
+          ok: msg.ok === true,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
     case "ping": {
       const ts = typeof msg.ts === "number" ? msg.ts : Date.now();
       writeFrame({ type: "pong", sessionKey: SESSION_KEY, ts });
@@ -756,6 +853,10 @@ function failAllPending(reason: string): void {
   for (const [rpcId, resolve] of pendingRecall) {
     pendingRecall.delete(rpcId);
     resolve({ ok: false, results: [], error: reason });
+  }
+  for (const [rpcId, resolve] of pendingWorkflowWatch) {
+    pendingWorkflowWatch.delete(rpcId);
+    resolve({ ok: false, error: reason });
   }
 }
 

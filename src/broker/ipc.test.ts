@@ -577,6 +577,108 @@ describe("broker ipc (fake shim)", () => {
     shim.close();
   });
 
+  // workflow_watch lets a lane ask the broker to relay its Workflow status to the
+  // chat. Fire-and-ack: the broker invokes onWorkflowWatch and acks ok:true
+  // immediately (the actual tail runs in start.ts), passing the AUTHED sessionKey
+  // + run_dir + chat_id + label through verbatim.
+  test("workflow_watch round-trips an ack and passes args through", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-wf-"));
+    const sock2 = join(dir2, "broker.sock");
+    const watchCalls: Array<{ sessionKey: string; chatId: string; runDir: string; label?: string }> = [];
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      onWorkflowWatch: (sessionKey, chatId, runDir, label) => {
+        watchCalls.push({ sessionKey, chatId, runDir, label });
+      },
+    });
+    const shim = new FakeShim(sock2);
+    await shim.hello("wf1", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    shim.send({
+      type: "workflow_watch",
+      sessionKey: "wf1",
+      rpcId: "w1",
+      run_dir: "/Users/x/.claude/projects/p/uuid/subagents/workflows/wf_1",
+      chat_id: "chan-A",
+      label: "deploy",
+    });
+    const ack = await shim.waitFor((m) => m.type === "workflow_watch_ack" && m.rpcId === "w1");
+    expect(ack.ok).toBe(true);
+    // The handler must pass the AUTHED sessionKey (c.sessionKey), not a frame key.
+    expect(watchCalls).toHaveLength(1);
+    expect(watchCalls[0]).toEqual({
+      sessionKey: "wf1",
+      chatId: "chan-A",
+      runDir: "/Users/x/.claude/projects/p/uuid/subagents/workflows/wf_1",
+      label: "deploy",
+    });
+
+    shim.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // The lane may only ever watch under its OWN authenticated sessionKey — the
+  // handler reads c.sessionKey, never the frame body. An unauthenticated socket
+  // (no hello) cannot invoke workflow_watch at all.
+  test("SECURITY: unauthenticated socket cannot workflow_watch", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-wf-sec-"));
+    const sock2 = join(dir2, "broker.sock");
+    let called = false;
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      onWorkflowWatch: () => {
+        called = true;
+      },
+    });
+    const attacker = new FakeShim(sock2);
+    await attacker.connected;
+    // Forge a workflow_watch for a victim WITHOUT ever sending hello.
+    attacker.send({
+      type: "workflow_watch",
+      sessionKey: "victim",
+      rpcId: "x",
+      run_dir: "/etc",
+      chat_id: "chan-A",
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(called).toBe(false); // handler never invoked for an unauthed socket
+
+    attacker.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // When the daemon doesn't wire onWorkflowWatch the tool must still ack
+  // (ok:false) rather than hang the lane's turn waiting for an ack.
+  test("workflow_watch acks ok:false when onWorkflowWatch is not wired", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("wf2", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    shim.send({
+      type: "workflow_watch",
+      sessionKey: "wf2",
+      rpcId: "w2",
+      run_dir: "/Users/x/.claude/projects/p",
+      chat_id: "chan-A",
+    });
+    const ack = await shim.waitFor((m) => m.type === "workflow_watch_ack" && m.rpcId === "w2");
+    expect(ack.ok).toBe(false);
+    expect(typeof ack.error).toBe("string");
+    shim.close();
+  });
+
   test("binds over a stale socket file when no live owner answers", async () => {
     const stalePath = join(dir, "stale.sock");
     writeFileSync(stalePath, ""); // leftover file from a crashed daemon, no listener

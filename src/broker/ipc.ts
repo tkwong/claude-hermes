@@ -233,6 +233,16 @@ export interface BrokerIpcOptions {
     query: string,
     limit: number,
   ) => Promise<Array<{ ts: string; role: string; text: string }>>;
+  /**
+   * Starts a live relay of a lane's Workflow status to its chat for the shim's
+   * `workflow_watch` tool. Fire-and-forget: the broker acks immediately (the
+   * relay runs in the background in start.ts, tailing the Workflow journal). The
+   * lane can ONLY ever watch under its AUTHED sessionKey (the broker passes
+   * c.sessionKey, never a frame-body key); the runDir is validated start.ts-side
+   * (must be a real transcript dir) and the chat egress goes through the same
+   * gated progress path. Optional — when absent the shim's tool acks ok:false.
+   */
+  onWorkflowWatch?: (sessionKey: string, chatId: string, runDir: string, label?: string) => void;
   /** Lazily spawns the tmux+claude+shim lane for a sessionKey (supervisor). */
   ensureSession: (sessionKey: string, cwd: string) => Promise<void>;
   /** Kills + respawns ONE lane (per-session isolation; never touches others). */
@@ -848,6 +858,62 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     await run.catch(() => undefined);
   }
 
+  // ---- workflow_watch: relay a lane's Workflow status to its chat ----
+  // Fire-and-ack: the lane calls this RIGHT AFTER launching a multi-agent
+  // Workflow, the broker kicks off a background tail (in start.ts) and acks
+  // IMMEDIATELY (ok:true = "watching") so the lane's tool call returns at once
+  // and it can go back to awaiting the workflow. Same auth gate as the other
+  // handlers (we read c.sessionKey, NEVER a key carried in the frame body); the
+  // runDir is validated + the chat egress gated in start.ts (same progress path).
+  function handleWorkflowWatch(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`workflow_watch from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    const runDir = asString(msg.run_dir);
+    const chatId = asString(msg.chat_id);
+    const label = asString(msg.label) ?? undefined;
+    if (rpcId === null) {
+      logErr(`workflow_watch from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    if (!opts.onWorkflowWatch) {
+      safeWrite(c, {
+        type: "workflow_watch_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: "workflow_watch not supported",
+      });
+      return;
+    }
+    if (runDir === null || chatId === null) {
+      safeWrite(c, {
+        type: "workflow_watch_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: "run_dir and chat_id are required",
+      });
+      return;
+    }
+    try {
+      opts.onWorkflowWatch(sessionKey, chatId, runDir, label);
+      safeWrite(c, { type: "workflow_watch_ack", sessionKey, rpcId, ok: true });
+    } catch (e) {
+      logErr(`onWorkflowWatch for ${sessionKey} failed: ${String(e)}`);
+      safeWrite(c, {
+        type: "workflow_watch_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: `workflow_watch failed: ${String(e)}`,
+      });
+    }
+  }
+
   // ---- pong: heartbeat liveness ----
   function handlePong(c: Conn, msg: Record<string, unknown>): void {
     void msg;
@@ -918,6 +984,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
               break;
             case "recall_memory":
               void handleRecallMemory(conn, msg);
+              break;
+            case "workflow_watch":
+              // fire-and-forget ack; the background relay lives in start.ts.
+              handleWorkflowWatch(conn, msg);
               break;
             case "pong":
               handlePong(conn, msg);

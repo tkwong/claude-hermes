@@ -544,7 +544,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "spam) and is auto-removed when you send your final `reply`. " +
       "MEMORY: you have a `recall_memory` tool that searches your durable memory + past conversation " +
       "in this project/channel. When you lack context about the user, prior decisions, or earlier " +
-      "work here, call it FIRST instead of answering from a blank slate.";
+      "work here, call it FIRST instead of answering from a blank slate. " +
+      "WORKFLOWS: when you launch a multi-agent Workflow, IMMEDIATELY call `workflow_watch` with its " +
+      "Transcript dir and this chat's id so the user sees live 'N/M agents done' progress while it runs.";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the

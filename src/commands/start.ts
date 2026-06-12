@@ -33,6 +33,7 @@ import { syncActiveSkills } from "../skills/bridge";
 import { getSharedDb } from "../state/shared-db";
 import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
+import { watchWorkflow, type WorkflowWatcher } from "./workflow-progress";
 import { getDayAndMinuteAtOffset } from "../timezone";
 import {
   detectFirstRun,
@@ -700,6 +701,16 @@ export async function start(args: string[] = []) {
     const typingTimers = new Map<string, ReturnType<typeof setInterval>>();
     const typingDeadline = new Map<string, number>();
     const TYPING_MAX_MS = 5 * 60_000;
+
+    // Live Workflow-status relays, keyed by chatId. A lane calls `workflow_watch`
+    // right after launching a multi-agent Workflow; the broker tails its journal
+    // and edits the chat's status line with "N/M agents done". One relay per chat
+    // — a new watch supersedes the old one (stops it first) so a second workflow
+    // in the same channel doesn't fight over the status message. All stopped on
+    // broker shutdown. (Only Discord egress exists on this branch; postProgress is
+    // a single function so a platform router can be slotted in later without
+    // touching the watcher.)
+    const workflowWatchers = new Map<string, WorkflowWatcher>();
     function startTyping(chatId: string): void {
       typingDeadline.set(chatId, Date.now() + TYPING_MAX_MS);
       void brokerSendTyping(chatId);
@@ -813,6 +824,32 @@ export async function start(args: string[] = []) {
           return [];
         }
       },
+      // workflow_watch tool: relay a lane's multi-agent Workflow status to its
+      // chat as a live status line. The lane fires this once (right after the
+      // Workflow launches, non-blocking) and keeps awaiting the workflow; the
+      // BROKER does the relay — the lane can't tail a file while blocked on the
+      // workflow notification, and the broker is the long-running daemon that
+      // already owns the editable status egress. watchWorkflow validates the
+      // runDir (must be a real transcript dir under ~/.claude/projects) and posts
+      // through the same gated brokerProgress path the `progress` tool uses, so
+      // the lane can't write arbitrary text into an arbitrary channel.
+      onWorkflowWatch: (sessionKey, chatId, runDir, label) => {
+        // One relay per chat: supersede any prior watch for this channel.
+        workflowWatchers.get(chatId)?.stop();
+        const watcher = watchWorkflow({
+          sessionKey,
+          chatId,
+          runDir,
+          label,
+          // Single egress fn → a platform router can replace this later without
+          // touching the watcher. Only Discord exists on this branch.
+          postProgress: (cid, text) => {
+            void brokerProgress(sessionKey, cid, text).catch(() => {});
+          },
+          clearStatus: clearBrokerStatus,
+        });
+        workflowWatchers.set(chatId, watcher);
+      },
       ensureSession: (sessionKey, cwd) => supervisor.ensureSession(sessionKey, cwd),
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),
       verifyToken: (sessionKey, token) => supervisor.verifyToken(sessionKey, token),
@@ -831,6 +868,10 @@ export async function start(args: string[] = []) {
       for (const t of typingTimers.values()) clearInterval(t);
       typingTimers.clear();
       typingDeadline.clear();
+      // Stop every live Workflow-status relay so a restart doesn't leave a
+      // background journal-tail running against a killed lane.
+      for (const w of workflowWatchers.values()) w.stop();
+      workflowWatchers.clear();
       // Delete any live "⏳ …" status messages so a restart that kills in-flight
       // lanes doesn't leave them stranded (the killed lane can't clear its own).
       await clearAllBrokerStatus().catch(() => {});
