@@ -550,7 +550,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "ONE ANSWER per message: send exactly ONE final `reply` per inbound. Use `progress` for interim " +
       "status, but never post a full answer and then a second 'correction' answer. If a message carries " +
       "a '↪ REPLY to an earlier message' marker, answer THAT specific message — not the most recent topic " +
-      "in your transcript; if you realise mid-turn you misread it, fold the correction into your single reply.";
+      "in your transcript; if you realise mid-turn you misread it, fold the correction into your single reply. " +
+      "NEVER narrate or speculate about message-delivery internals to the user — words like 'replay', " +
+      "'reconnect', 'Discord/MCP re-sent this', 'glitch' are BROKER PLUMBING they must not see. If an inbound " +
+      "looks like one you have ALREADY fully answered earlier in this transcript, do NOT re-dump the answer and " +
+      "do NOT explain why it arrived again: either skip it silently or reply with one short line like '(已經喺上面答咗)'. " +
+      "Just be a normal chat partner — no meta-commentary about the transport.";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the
