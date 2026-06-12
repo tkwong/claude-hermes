@@ -767,7 +767,13 @@ export async function start(args: string[] = []) {
           if (final) stopTyping(chatId);
         }
       },
-      onInbound: ({ chatId }) => startTyping(chatId),
+      onInbound: ({ chatId }) => {
+        // A NEW turn is starting: delete any status message stranded by a prior
+        // un-finalized turn, so this turn's first progress call posts a FRESH
+        // message at the bottom instead of editing one far up-thread (#34).
+        clearBrokerStatus(chatId);
+        startTyping(chatId);
+      },
       onProgress: ({ sessionKey, chatId, text }) => brokerProgress(sessionKey, chatId, text),
       onCreateThread: async ({ sessionKey, parentChatId, name, seedText }) => {
         // The lane's reply is going into the new thread, not the parent channel,
