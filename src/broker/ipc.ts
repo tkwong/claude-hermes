@@ -219,6 +219,20 @@ export interface BrokerIpcOptions {
     name: string;
     seedText?: string;
   }) => Promise<{ threadId: string; parentId: string }>;
+  /**
+   * Searches the lane's OWN durable memory + past conversation for the shim's
+   * `recall_memory` tool, returning newest-first hits. The lane can only ever
+   * search under the AUTHED sessionKey (the broker passes c.sessionKey, never a
+   * frame-body key); start.ts resolves the cwd from that key, so the search is
+   * implicitly scoped to this project's history. Optional — when absent the
+   * shim's tool acks an error. Best-effort: the implementation never throws into
+   * the lane (any error → []).
+   */
+  onRecallMemory?: (
+    sessionKey: string,
+    query: string,
+    limit: number,
+  ) => Promise<Array<{ ts: string; role: string; text: string }>>;
   /** Lazily spawns the tmux+claude+shim lane for a sessionKey (supervisor). */
   ensureSession: (sessionKey: string, cwd: string) => Promise<void>;
   /** Kills + respawns ONE lane (per-session isolation; never touches others). */
@@ -774,6 +788,66 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     await run.catch(() => undefined);
   }
 
+  // ---- recall_memory: search the lane's OWN durable memory + past convo ----
+  // Same auth gate as the other handlers (hello-bound socket only) and the same
+  // per-session serialization, so a recall can't race the lane's replies out of
+  // order. The lane can ONLY ever search under its authenticated sessionKey
+  // (we read c.sessionKey, NEVER a key carried in the frame body) — start.ts
+  // resolves the cwd from that key, so the search is implicitly scoped to this
+  // project's history. Read-only: no DB writes, no Discord egress.
+  async function handleRecallMemory(c: Conn, msg: Record<string, unknown>): Promise<void> {
+    if (c.sessionKey === null) {
+      logErr(`recall_memory from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    const query = asString(msg.query) ?? "";
+    // Clamp the limit defensively (the shim already clamps 1..20, but never trust
+    // the frame body); default 8 when absent/invalid.
+    const rawLimit = asNumber(msg.limit);
+    const limit = rawLimit === null ? 8 : Math.max(1, Math.min(20, Math.trunc(rawLimit)));
+    if (rpcId === null) {
+      logErr(`recall_memory from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    if (!opts.onRecallMemory) {
+      safeWrite(c, {
+        type: "recall_memory_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: "recall not supported",
+      });
+      return;
+    }
+    const prev = replyChains.get(sessionKey) ?? Promise.resolve();
+    const run = prev.then(async () => {
+      try {
+        const results = await withTimeout(
+          opts.onRecallMemory!(sessionKey, query, limit),
+          egressTimeoutMs,
+          `onRecallMemory(${sessionKey})`,
+        );
+        safeWrite(c, { type: "recall_memory_ack", sessionKey, rpcId, ok: true, results });
+      } catch (e) {
+        logErr(`onRecallMemory for ${sessionKey} failed: ${String(e)}`);
+        safeWrite(c, {
+          type: "recall_memory_ack",
+          sessionKey,
+          rpcId,
+          ok: false,
+          error: `recall failed: ${String(e)}`,
+        });
+      }
+    });
+    replyChains.set(
+      sessionKey,
+      run.catch(() => undefined),
+    );
+    await run.catch(() => undefined);
+  }
+
   // ---- pong: heartbeat liveness ----
   function handlePong(c: Conn, msg: Record<string, unknown>): void {
     void msg;
@@ -841,6 +915,9 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
               break;
             case "progress":
               void handleProgress(conn, msg);
+              break;
+            case "recall_memory":
+              void handleRecallMemory(conn, msg);
               break;
             case "pong":
               handlePong(conn, msg);

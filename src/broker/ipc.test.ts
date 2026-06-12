@@ -490,6 +490,93 @@ describe("broker ipc (fake shim)", () => {
     rmSync(dir2, { recursive: true, force: true });
   });
 
+  // recall_memory lets a lane search its own durable memory + past conversation
+  // (the metered path injects a memory digest per turn; broker lanes get nothing).
+  // A wired onRecallMemory's hits must round-trip back in the ack.
+  test("recall_memory round-trips wired hits in the ack", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-recall-"));
+    const sock2 = join(dir2, "broker.sock");
+    const recallCalls: Array<{ sessionKey: string; query: string; limit: number }> = [];
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      onRecallMemory: async (sessionKey, query, limit) => {
+        recallCalls.push({ sessionKey, query, limit });
+        return [
+          { ts: "2026-06-10T00:00:00.000Z", role: "memory", text: "durable digest" },
+          { ts: "2026-06-09T00:00:00.000Z", role: "user", text: "earlier question" },
+        ];
+      },
+    });
+    const shim = new FakeShim(sock2);
+    await shim.hello("rm1", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    shim.send({ type: "recall_memory", sessionKey: "rm1", rpcId: "q1", query: "deploy", limit: 5 });
+    const ack = await shim.waitFor((m) => m.type === "recall_memory_ack" && m.rpcId === "q1");
+    expect(ack.ok).toBe(true);
+    expect(Array.isArray(ack.results)).toBe(true);
+    const results = ack.results as Array<{ ts: string; role: string; text: string }>;
+    expect(results).toHaveLength(2);
+    expect(results[0].text).toBe("durable digest");
+    expect(results[1].role).toBe("user");
+    // The handler must pass the AUTHED sessionKey + query + limit through verbatim.
+    expect(recallCalls).toHaveLength(1);
+    expect(recallCalls[0]).toEqual({ sessionKey: "rm1", query: "deploy", limit: 5 });
+
+    shim.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // The lane may only ever search under its OWN authenticated sessionKey — the
+  // handler reads c.sessionKey, never the frame body. An unauthenticated socket
+  // (no hello) cannot invoke recall at all.
+  test("SECURITY: unauthenticated socket cannot recall_memory", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-recall-sec-"));
+    const sock2 = join(dir2, "broker.sock");
+    let called = false;
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      onRecallMemory: async () => {
+        called = true;
+        return [];
+      },
+    });
+    const attacker = new FakeShim(sock2);
+    await attacker.connected;
+    // Forge a recall for a victim WITHOUT ever sending hello.
+    attacker.send({ type: "recall_memory", sessionKey: "victim", rpcId: "x", query: "secrets" });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(called).toBe(false); // handler never invoked for an unauthed socket
+
+    attacker.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // When the daemon doesn't wire onRecallMemory the tool must still ack (ok:false)
+  // rather than hang the lane's turn waiting for an ack that never comes.
+  test("recall_memory acks ok:false when onRecallMemory is not wired", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("rm2", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    shim.send({ type: "recall_memory", sessionKey: "rm2", rpcId: "q2", query: "anything" });
+    const ack = await shim.waitFor((m) => m.type === "recall_memory_ack" && m.rpcId === "q2");
+    expect(ack.ok).toBe(false);
+    expect(typeof ack.error).toBe("string");
+    shim.close();
+  });
+
   test("binds over a stale socket file when no live owner answers", async () => {
     const stalePath = join(dir, "stale.sock");
     writeFileSync(stalePath, ""); // leftover file from a crashed daemon, no listener

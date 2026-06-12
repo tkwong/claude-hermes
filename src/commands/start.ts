@@ -31,6 +31,8 @@ import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
 import { syncActiveSkills } from "../skills/bridge";
 import { getSharedDb } from "../state/shared-db";
+import { search as searchMessages } from "../state/repos/messages";
+import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
 import { getDayAndMinuteAtOffset } from "../timezone";
 import {
   detectFirstRun,
@@ -787,6 +789,29 @@ export async function start(args: string[] = []) {
         // just leaves an expiring 10s indicator, which is acceptable.
         stopTyping(parentChatId);
         return brokerCreateThread(sessionKey, parentChatId, name, seedText);
+      },
+      // recall_memory tool: search the lane's OWN durable memory + past
+      // conversation. Broker lanes don't get the per-turn memory digest the
+      // metered path injects, so without this a lane answers from a blank slate
+      // (the resume-survival reason it's a TOOL, not a system prompt). Scoped to
+      // the lane's cwd's state.db — resolved from the AUTHED sessionKey here, so a
+      // lane can only ever search its own project history. Read-only, best-effort.
+      onRecallMemory: async (sessionKey, query, limit) => {
+        try {
+          const cwd = supervisor.get(sessionKey)?.cwd ?? process.cwd();
+          const memDb = await getSharedDb(cwd);
+          const out: Array<{ ts: string; role: string; text: string }> = [];
+          // Prepend the durable-memory digest the metered path injects per turn.
+          const digest = buildRuntimeMemoryDigest(memDb).trim();
+          if (digest) out.push({ ts: new Date().toISOString(), role: "memory", text: digest });
+          for (const hit of searchMessages(memDb, query, { limit })) {
+            out.push({ ts: hit.ts, role: hit.role, text: hit.snippet });
+          }
+          return out;
+        } catch (err) {
+          console.error(`[${ts()}] recall_memory failed for ${sessionKey}: ${String(err)}`);
+          return [];
+        }
       },
       ensureSession: (sessionKey, cwd) => supervisor.ensureSession(sessionKey, cwd),
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),

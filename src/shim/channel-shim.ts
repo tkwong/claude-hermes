@@ -144,10 +144,59 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
+    {
+      name: "recall_memory",
+      // This description is LOAD-BEARING: it is the ONLY thing that tells this lane
+      // it HAS a memory and when to use it. A lane is respawned/--resume'd
+      // constantly, and --append-system-prompt does NOT survive --resume — but a
+      // tool's description is always present, so this is how the lane stays aware
+      // of (and reaches) its own memory across resumes.
+      description:
+        "Search YOUR OWN durable memory and your past conversations in THIS project/channel — " +
+        "facts you've recorded and earlier messages across previous sessions here, not just the " +
+        "current transcript. You have persistent memory; this is how you read it. " +
+        "Call this at the START of a turn whenever you lack context — when the user refers to a " +
+        "person, project, decision, preference, or earlier work you don't see in the current " +
+        "conversation, or asks something like 'what did we decide', 'remember when', 'who is X', " +
+        "'continue that'. Search FIRST instead of answering from a blank slate or claiming you " +
+        "don't know. Returns the most relevant hits newest-first (each: timestamp, role, snippet) " +
+        "plus any durable-memory digest. Pass a focused `query` (keywords from the user's message).",
+      inputSchema: {
+        type: "object",
+        required: ["query"],
+        properties: {
+          query: {
+            type: "string",
+            description: "Keywords to search your memory + past conversation for (e.g. a name, topic, or decision)",
+          },
+          limit: {
+            type: "number",
+            description: "Max hits to return (default 8, clamped 1..20)",
+          },
+        },
+      },
+    },
   ],
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  if (req.params.name === "recall_memory") {
+    const a = req.params.arguments as { query: string; limit?: number };
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "recall_memory requires broker mode" }] };
+    }
+    const query = (a.query ?? "").trim();
+    if (!query) {
+      return { isError: true, content: [{ type: "text", text: "query is required" }] };
+    }
+    // Clamp 1..20, default 8 (matches the broker-side defensive clamp).
+    const limit = Number.isFinite(a.limit) ? Math.max(1, Math.min(20, Math.trunc(a.limit as number))) : 8;
+    const ack = await rpcRecallMemory({ query, limit });
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "recall failed" }] };
+    }
+    return { content: [{ type: "text", text: renderRecallResults(ack.results) }] };
+  }
   if (req.params.name === "progress") {
     const a = req.params.arguments as { chat_id: string; text: string };
     if (!BROKER_MODE) {
@@ -375,6 +424,30 @@ interface ProgressAck {
 }
 const pendingProgress = new Map<string, (ack: ProgressAck) => void>();
 
+interface RecallHit {
+  ts: string;
+  role: string;
+  text: string;
+}
+interface RecallMemoryAck {
+  ok: boolean;
+  results: RecallHit[];
+  error?: string;
+}
+const pendingRecall = new Map<string, (ack: RecallMemoryAck) => void>();
+
+/**
+ * Render recall hits as readable tool-result text, newest-first (the broker
+ * already returns them newest-first). One line per hit: `[ts] (role) snippet`.
+ * An explicit "no matches" marker keeps a blank result from reading as an error.
+ */
+function renderRecallResults(results: RecallHit[]): string {
+  if (!results || results.length === 0) {
+    return "no matches in memory or past conversation for that query";
+  }
+  return results.map((h) => `[${h.ts}] (${h.role}) ${h.text}`).join("\n");
+}
+
 /** Append an inbound seq to a chat's unanswered FIFO (newest at the tail). */
 function trackInboundSeqFor(chatId: string, seq: number): void {
   const q = unansweredSeqsByChat.get(chatId);
@@ -519,6 +592,28 @@ function rpcProgress(args: { chat_id: string; text: string }): Promise<ProgressA
   });
 }
 
+function rpcRecallMemory(args: { query: string; limit: number }): Promise<RecallMemoryAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<RecallMemoryAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, results: [], error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingRecall, rpcId, resolve, {
+      ok: false,
+      results: [],
+      error: "broker ack timeout",
+    });
+    writeFrame({
+      type: "recall_memory",
+      sessionKey: SESSION_KEY,
+      rpcId,
+      query: args.query,
+      limit: args.limit,
+    });
+  });
+}
+
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
@@ -596,6 +691,28 @@ function handleFrame(msg: Record<string, unknown>): void {
       }
       break;
     }
+    case "recall_memory_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingRecall.get(rpcId);
+      if (resolve) {
+        pendingRecall.delete(rpcId);
+        const results = Array.isArray(msg.results)
+          ? (msg.results as unknown[])
+              .filter((r): r is Record<string, unknown> => !!r && typeof r === "object")
+              .map((r) => ({
+                ts: typeof r.ts === "string" ? r.ts : "",
+                role: typeof r.role === "string" ? r.role : "",
+                text: typeof r.text === "string" ? r.text : "",
+              }))
+          : [];
+        resolve({
+          ok: msg.ok === true,
+          results,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
     case "ping": {
       const ts = typeof msg.ts === "number" ? msg.ts : Date.now();
       writeFrame({ type: "pong", sessionKey: SESSION_KEY, ts });
@@ -635,6 +752,10 @@ function failAllPending(reason: string): void {
   for (const [rpcId, resolve] of pendingProgress) {
     pendingProgress.delete(rpcId);
     resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingRecall) {
+    pendingRecall.delete(rpcId);
+    resolve({ ok: false, results: [], error: reason });
   }
 }
 

@@ -541,7 +541,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "a few seconds (reading files, running commands, investigating), call the `progress` tool " +
       "FIRST with a short status line (e.g. progress('🔍 睇緊 memory…')) and update it as you move " +
       "to each new step, so the user can see what you're doing. It edits one status message (no " +
-      "spam) and is auto-removed when you send your final `reply`.";
+      "spam) and is auto-removed when you send your final `reply`. " +
+      "MEMORY: you have a `recall_memory` tool that searches your durable memory + past conversation " +
+      "in this project/channel. When you lack context about the user, prior decisions, or earlier " +
+      "work here, call it FIRST instead of answering from a blank slate.";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the
