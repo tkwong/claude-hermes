@@ -1386,13 +1386,20 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
 
     // Build prompt (same pattern as Telegram)
     const promptParts = [`[Discord from ${label}]`];
-    // If this message is a native reply to ANOTHER message, quote what it replied
-    // to — otherwise a bare "呢個" / "this one" pointing at an earlier message is
-    // unresolvable to Claude (it only sees the new message, not the reply target).
+    // If this message is a native reply to ANOTHER message, surface what it
+    // replied to PROMINENTLY and as a directive — not a quiet parenthetical. A
+    // resumed lane carries its whole transcript's momentum, which otherwise
+    // overrides a buried "(in reply to…)" hint: the user quote-replies an old
+    // message and the lane answers the wrong (most-recent) topic instead.
     const ref = message.referenced_message;
     if (ref && (ref.content ?? "").trim()) {
       const refAuthor = ref.author?.username ?? "someone";
-      promptParts.push(`(In reply to ${refAuthor}: "${ref.content.trim().slice(0, 1500)}")`);
+      promptParts.push(
+        `↪ IMPORTANT: this is a native Discord REPLY to an earlier message from ${refAuthor}:\n` +
+          `   «${ref.content.trim().slice(0, 1500)}»\n` +
+          `   The user's message below responds to THAT specific message — answer in that context, ` +
+          `NOT whatever the conversation was most recently about.`,
+      );
     }
     if (skillContext) {
       const args = cleanContent.trim().slice(command!.length).trim();

@@ -546,7 +546,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "in this project/channel. When you lack context about the user, prior decisions, or earlier " +
       "work here, call it FIRST instead of answering from a blank slate. " +
       "WORKFLOWS: when you launch a multi-agent Workflow, IMMEDIATELY call `workflow_watch` with its " +
-      "Transcript dir and this chat's id so the user sees live 'N/M agents done' progress while it runs.";
+      "Transcript dir and this chat's id so the user sees live 'N/M agents done' progress while it runs. " +
+      "ONE ANSWER per message: send exactly ONE final `reply` per inbound. Use `progress` for interim " +
+      "status, but never post a full answer and then a second 'correction' answer. If a message carries " +
+      "a '↪ REPLY to an earlier message' marker, answer THAT specific message — not the most recent topic " +
+      "in your transcript; if you realise mid-turn you misread it, fold the correction into your single reply.";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the
