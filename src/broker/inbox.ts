@@ -188,17 +188,37 @@ export function markAnswered(db: Database, seq: number): void {
 }
 
 /**
+ * discord_msg_id prefix for broker-injected workflow-completion nudges (the
+ * "your background Workflow finished — synthesize + reply" inbound the broker
+ * injects when a lane's Workflow completes). Shared with start.ts so the dedup
+ * key and the replay exclusion below can't drift apart.
+ */
+export const WORKFLOW_COMPLETE_MSG_PREFIX = "wf-complete:";
+
+/**
  * Ordered replay set for a reconnecting shim: every pending OR
  * delivered-not-answered row for the session, by seq ascending.
+ *
+ * EXCEPTION — workflow-completion nudges are ONE-SHOT: a `wf-complete:` row that
+ * has already been DELIVERED is excluded, so it is never re-served on a later
+ * hello/recycle/restart. A normal user message is at-least-once (replayed until
+ * answered) so a lane that recycles mid-turn doesn't drop it; but a completion
+ * nudge that was delivered yet never answered (the lane chose not to reply, errored
+ * mid-turn, or replied into a different chat so no seq closed the row) must NOT
+ * keep re-nagging the channel on every reconnect — that is the forever-replay bug.
+ * A still-PENDING nudge (the lane was dead at injection) DOES replay once so a
+ * cold-started replacement lane still gets it. The result file is durable, so a
+ * lost nudge is recoverable by a re-armed watcher rather than replayed forever.
  */
 export function replayFor(db: Database, sessionKey: string): InboxRow[] {
   const rows = db
     .query(
       `SELECT * FROM inbox
        WHERE session_key = ? AND state IN ('pending','delivered')
+         AND NOT (state = 'delivered' AND discord_msg_id LIKE ?)
        ORDER BY seq ASC`,
     )
-    .all(sessionKey) as RawInboxRow[];
+    .all(sessionKey, `${WORKFLOW_COMPLETE_MSG_PREFIX}%`) as RawInboxRow[];
   return rows.map(toRow);
 }
 

@@ -26,6 +26,8 @@ import {
   setBrokerIpc,
 } from "../runner";
 import type { BrokerIpc } from "../broker/ipc";
+import type { InboxMeta } from "../broker/inbox";
+import { WORKFLOW_COMPLETE_MSG_PREFIX } from "../broker/inbox";
 import { type StateData, writeState } from "../statusline";
 import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
@@ -836,6 +838,10 @@ export async function start(args: string[] = []) {
       onWorkflowWatch: (sessionKey, chatId, runDir, label) => {
         // One relay per chat: supersede any prior watch for this channel.
         workflowWatchers.get(chatId)?.stop();
+        // Capture the lane's cwd NOW (the lane is alive at workflow_watch time);
+        // the completion injection below needs it to (re)spawn the lane if it was
+        // reaped/killed before the workflow finished.
+        const laneCwd = supervisor.get(sessionKey)?.cwd ?? process.cwd();
         const watcher = watchWorkflow({
           sessionKey,
           chatId,
@@ -847,6 +853,47 @@ export async function start(args: string[] = []) {
             void brokerProgress(sessionKey, cid, text).catch(() => {});
           },
           clearStatus: clearBrokerStatus,
+          // On GENUINE completion, inject a durable synthetic inbound so the LANE
+          // (which has the `reply` tool — the forked background session that
+          // actually RAN the workflow does NOT) wakes through its normal
+          // hello/replay path and posts the final answer. Robust to the lane
+          // being reaped/dead: sendInbound persists the row and ensureSession
+          // cold-starts a replacement that replays it. The deterministic
+          // message_id (keyed on the RESOLVED run dir) makes any re-fire across a
+          // restart or a superseded watcher a no-op (recordInbound DO-NOTHING).
+          onComplete: ({ done, runDir: doneDir, resultFile }) => {
+            // Prefer the aggregated result file (clean structured `.result`) over
+            // the raw 100s-of-KB per-agent journal as the synthesis source.
+            const source = resultFile ?? `${doneDir}/journal.jsonl`;
+            const sourceHint = resultFile
+              ? `its top-level ".result" field holds the workflow's structured answer and ".summary" a one-line description`
+              : `each "result" line holds one agent's output`;
+            const prompt =
+              `[automated · workflow complete] Your background Workflow "${label ?? "workflow"}" ` +
+              `finished (${done} agents). Read its output from ${source} (${sourceHint}), plus any ` +
+              `files it wrote in your project (e.g. a PLAN.md), then send the user EXACTLY ONE final ` +
+              `reply via the reply tool with the synthesized answer. If you have ALREADY delivered ` +
+              `these results to the user, do NOT re-dump them — but still send ONE short closing reply ` +
+              `(e.g. "(already shared above)") so this turn closes out. If ${source} is missing or ` +
+              `unreadable, reply that the workflow finished but its output couldn't be read. ` +
+              `ALWAYS end with exactly one reply.`;
+            // message_id is NAMESPACED by the authenticated sessionKey so one lane's
+            // completion can never dedup-collide another lane's; deterministic on the
+            // result path so a re-fire (restart / superseded watcher) is a no-op.
+            const meta: InboxMeta = {
+              chat_id: chatId,
+              message_id: `${WORKFLOW_COMPLETE_MSG_PREFIX}${sessionKey}:${resultFile ?? doneDir}`,
+              user: "",
+              user_id: "",
+              ts: new Date().toISOString(),
+              cwd: laneCwd,
+            };
+            void brokerIpc?.sendInbound(sessionKey, prompt, meta).catch((e) => {
+              console.error(
+                `[${ts()}] workflow completion inject failed for ${sessionKey}: ${String(e)}`,
+              );
+            });
+          },
         });
         workflowWatchers.set(chatId, watcher);
       },

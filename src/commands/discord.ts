@@ -344,6 +344,20 @@ function safeSplitPos(str: string, start: number, maxLen: number): number {
   return pos;
 }
 
+/**
+ * Discord rejects a reply `message_reference` that points at a SYSTEM message
+ * (e.g. the "X started a thread" notice) with 400 / code 50035 /
+ * REPLIES_CANNOT_REPLY_TO_SYSTEM_MESSAGE. Unlike a DELETED target (handled by
+ * `fail_if_not_exists: false`), the message is real, so the only recovery is to
+ * resend WITHOUT the reference. Without this, the lane's reply 400s forever — the
+ * inbox row never gets answered and replays on every reconnect (the wedge the
+ * live monitor caught for a thread-root / thread-create reply).
+ */
+function isSystemMessageReplyError(err: unknown): boolean {
+  const m = err instanceof Error ? err.message : String(err);
+  return m.includes("REPLIES_CANNOT_REPLY_TO_SYSTEM_MESSAGE");
+}
+
 async function sendMessage(
   token: string,
   channelId: string,
@@ -370,7 +384,18 @@ async function sendMessage(
     if (replyToMessageId && i === 0) {
       body.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
     }
-    await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
+    try {
+      await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
+    } catch (err) {
+      // Reply reference to a system message → drop it and resend so the text
+      // still lands (just not as a native quote-reply). See isSystemMessageReplyError.
+      if (body.message_reference && isSystemMessageReplyError(err)) {
+        delete body.message_reference;
+        await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
+      } else {
+        throw err;
+      }
+    }
     i = splitAt;
   }
 }

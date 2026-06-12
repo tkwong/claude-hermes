@@ -58,6 +58,75 @@ describe("discord sendReaction — PL-2", () => {
   });
 });
 
+// Regression (2026-06-12): a reply whose message_reference points at a SYSTEM
+// message (e.g. the "X started a thread" notice for a thread-root) 400s forever
+// (code 50035 / REPLIES_CANNOT_REPLY_TO_SYSTEM_MESSAGE) — the live monitor caught
+// it wedging a lane's egress. sendMessage must drop the reference and resend.
+describe("sendMessage — reply to a system message (50035)", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const SYSTEM_MSG_400 = JSON.stringify({
+    message: "Invalid Form Body",
+    code: 50035,
+    errors: {
+      message_reference: {
+        _errors: [
+          { code: "REPLIES_CANNOT_REPLY_TO_SYSTEM_MESSAGE", message: "Cannot reply to a system message" },
+        ],
+      },
+    },
+  });
+
+  test("drops the reply reference and resends when rejected as a system message", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      bodies.push(body);
+      if ("message_reference" in body) {
+        return Promise.resolve(
+          new Response(SYSTEM_MSG_400, { status: 400, headers: { "Content-Type": "application/json" } }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ id: "m1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    await sendMessage("tok", "chan1", "hello", undefined, "system-msg-id");
+
+    expect(bodies.length).toBe(2); // first quotes, retry drops the reference
+    expect("message_reference" in bodies[0]).toBe(true);
+    expect("message_reference" in bodies[1]).toBe(false);
+    expect(bodies[1].content).toBe("hello");
+  });
+
+  test("does NOT retry on an unrelated 400 (re-throws once)", async () => {
+    let calls = 0;
+    globalThis.fetch = (() => {
+      calls++;
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            message: "Invalid Form Body",
+            code: 50035,
+            errors: { content: { _errors: [{ code: "BASE_TYPE_MAX_LENGTH" }] } },
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    await expect(sendMessage("tok", "chan1", "hello", undefined, "msg-id")).rejects.toThrow();
+    expect(calls).toBe(1); // a non-reference 400 must not trigger the drop-and-resend
+  });
+});
+
 // Regression (2026-06-10): broker egress dropped every DM reply. The lane
 // answered ("而家上番綫未？" → lane workspace:cd582b66cbda replied in 20s) but
 // brokerReply threw `chat_id not allowlisted` because the allowlist union was
