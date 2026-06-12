@@ -1087,6 +1087,20 @@ function guildTriggerReason(message: DiscordMessage): string | null {
 
 // --- Attachment handling ---
 
+/**
+ * Every attachment to process for a message: its own, PLUS a forwarded message's
+ * attachments (carried under `message_snapshots[0].message`, same DiscordAttachment
+ * shape). Folding the forwarded ones in routes them through the same download
+ * pipeline so Claude can actually see a forwarded image/file (#41).
+ */
+export function allInboundAttachments(message: {
+  attachments: DiscordAttachment[];
+  message_snapshots?: DiscordMessageSnapshot[];
+}): DiscordAttachment[] {
+  const forwarded = message.message_snapshots?.[0]?.message?.attachments ?? [];
+  return [...message.attachments, ...forwarded];
+}
+
 function isImageAttachment(a: DiscordAttachment): boolean {
   return Boolean(a.content_type?.startsWith("image/"));
 }
@@ -1276,9 +1290,13 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   // transcribe); everything else is a generic file we download + hand Claude the
   // path. A forward / poll / sticker carries no `content` but is still a real
   // inbound, so each keeps the message alive past the empty-content guard.
-  const imageAttachments = message.attachments.filter(isImageAttachment);
-  const voiceAttachments = message.attachments.filter(isVoiceAttachment);
-  const fileAttachments = message.attachments.filter(
+  // Forwarded messages carry their attachments under message_snapshots[0].message;
+  // fold them in so a forwarded image/voice/file flows through the SAME download
+  // pipeline as a direct one — otherwise Claude only sees the filename (#41).
+  const allAttachments = allInboundAttachments(message);
+  const imageAttachments = allAttachments.filter(isImageAttachment);
+  const voiceAttachments = allAttachments.filter(isVoiceAttachment);
+  const fileAttachments = allAttachments.filter(
     (a) => !isImageAttachment(a) && !isVoiceAttachment(a),
   );
   const hasImage = imageAttachments.length > 0;
@@ -1530,14 +1548,16 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       const snap = message.message_snapshots?.[0]?.message;
       const fwd: string[] = [];
       if (snap?.content?.trim()) fwd.push(snap.content.trim());
-      if (snap?.attachments?.length) {
-        fwd.push(`[${snap.attachments.length} attachment(s): ${snap.attachments.map((a) => a.filename).join(", ")}]`);
-      }
       if (snap?.poll?.question?.text) fwd.push(`[forwarded poll: ${snap.poll.question.text}]`);
+      // Forwarded attachments are downloaded + handed to Claude via the image/file
+      // path lines above (#41), so we don't re-list them by name here.
+      const hasForwardedAttachments = (snap?.attachments?.length ?? 0) > 0;
       promptParts.push(
         fwd.length > 0
           ? `Forwarded message:\n${fwd.join("\n")}`
-          : "The user forwarded a message, but Hermes couldn't read its contents — tell them you see a forward but can't read it.",
+          : hasForwardedAttachments
+            ? "The user forwarded a message whose attachment(s) are provided above."
+            : "The user forwarded a message, but Hermes couldn't read its contents — tell them you see a forward but can't read it.",
       );
     }
     if (hasPoll) {

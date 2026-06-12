@@ -470,3 +470,66 @@ describe("gatewayBackoffMs — #21", () => {
     expect(gatewayBackoffMs(-3, { rng: () => 0, baseMs: 1000 })).toBe(1000);
   });
 });
+
+// #44 (2026-06-12): a network error / 5xx on a non-idempotent POST (create
+// message/thread) must NOT be retried — the request may have landed with only the
+// response lost, so a retry double-posts. Idempotent methods + 429 still retry.
+describe("discordApi — #44 non-idempotent POST not retried", () => {
+  afterEach(() => resetRestWatchdog());
+
+  test("POST network error is NOT retried (one fetch, throws)", async () => {
+    const { fetch, recorded } = makeFakeFetch([new Error("timeout"), jsonResponse(200, { id: "x" })]);
+    await expect(
+      discordApi("tok", "POST", "/channels/1/messages", { content: "hi" }, {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 3,
+      }),
+    ).rejects.toThrow();
+    expect(recorded.fetchCalls.length).toBe(1);
+  });
+
+  test("GET network error IS retried", async () => {
+    const { fetch, recorded } = makeFakeFetch([new Error("timeout"), jsonResponse(200, { id: "x" })]);
+    await discordApi("tok", "GET", "/channels/1", undefined, {
+      fetch,
+      sleep: makeFakeSleep(recorded),
+      maxRetries: 3,
+    });
+    expect(recorded.fetchCalls.length).toBe(2);
+  });
+
+  test("POST 5xx IS still retried (a server response, not the lost-response window)", async () => {
+    const { fetch, recorded } = makeFakeFetch([emptyResponse(503), jsonResponse(200, { id: "x" })]);
+    await discordApi("tok", "POST", "/channels/1/messages", { content: "hi" }, {
+      fetch,
+      sleep: makeFakeSleep(recorded),
+      maxRetries: 3,
+    });
+    expect(recorded.fetchCalls.length).toBe(2);
+  });
+
+  test("POST 429 IS still retried (rate-limit = not processed server-side)", async () => {
+    const { fetch, recorded } = makeFakeFetch([
+      jsonResponse(429, { retry_after: 0.001 }),
+      jsonResponse(200, { id: "x" }),
+    ]);
+    await discordApi("tok", "POST", "/channels/1/messages", { content: "hi" }, {
+      fetch,
+      sleep: makeFakeSleep(recorded),
+      maxRetries: 3,
+    });
+    expect(recorded.fetchCalls.length).toBe(2);
+  });
+
+  test("idempotent:true forces a POST to retry a network error", async () => {
+    const { fetch, recorded } = makeFakeFetch([new Error("timeout"), jsonResponse(200, { id: "x" })]);
+    await discordApi("tok", "POST", "/x", { a: 1 }, {
+      fetch,
+      sleep: makeFakeSleep(recorded),
+      maxRetries: 3,
+      idempotent: true,
+    });
+    expect(recorded.fetchCalls.length).toBe(2);
+  });
+});

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { reloadSettings, resetSettingsCacheForTest } from "../config";
 import { workspaceKey } from "../router/session-key";
 import {
+  allInboundAttachments,
   brokerCreateThread,
   brokerProgress,
   brokerReply,
@@ -665,5 +666,35 @@ describe("thread redirect — channel message threaded mid-turn", () => {
     await brokerReply(sessionKey, PARENT, "fresh turn", "NEW-MSG");
     const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
     expect(post!.url).toContain(`/channels/${PARENT}/messages`); // channel, not OLD-MSG thread
+  });
+});
+
+// #41 (2026-06-12): forwarded-message attachments (under message_snapshots) were
+// only listed by filename, never downloaded — Claude couldn't see a forwarded
+// image/file. allInboundAttachments folds them in for the download pipeline.
+describe("allInboundAttachments — #41 forwarded attachments", () => {
+  const att = (id: string, ct: string) =>
+    ({ id, filename: `${id}.bin`, url: `https://cdn/${id}`, content_type: ct, size: 10 }) as never;
+
+  test("merges direct attachments with a forwarded snapshot's attachments", () => {
+    const message = {
+      attachments: [att("direct1", "image/png")],
+      message_snapshots: [{ message: { attachments: [att("fwd1", "image/jpeg"), att("fwd2", "application/pdf")] } }],
+    } as never;
+    const all = allInboundAttachments(message);
+    expect(all.map((a) => a.id)).toEqual(["direct1", "fwd1", "fwd2"]);
+  });
+
+  test("no forward → just the direct attachments", () => {
+    const all = allInboundAttachments({ attachments: [att("d", "image/png")] } as never);
+    expect(all.map((a) => a.id)).toEqual(["d"]);
+  });
+
+  test("forward with no attachments → empty merge tail", () => {
+    const all = allInboundAttachments({
+      attachments: [],
+      message_snapshots: [{ message: { content: "just text" } }],
+    } as never);
+    expect(all).toEqual([]);
   });
 });
