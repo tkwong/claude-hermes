@@ -688,6 +688,7 @@ export async function start(args: string[] = []) {
       clearBrokerStatus,
       clearAllBrokerStatus,
       sendMessageToUser,
+      setBrokerSupervisor,
     } = await import("./discord");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
@@ -768,8 +769,14 @@ export async function start(args: string[] = []) {
       },
       onInbound: ({ chatId }) => startTyping(chatId),
       onProgress: ({ sessionKey, chatId, text }) => brokerProgress(sessionKey, chatId, text),
-      onCreateThread: ({ sessionKey, parentChatId, name, seedText }) =>
-        brokerCreateThread(sessionKey, parentChatId, name, seedText),
+      onCreateThread: async ({ sessionKey, parentChatId, name, seedText }) => {
+        // The lane's reply is going into the new thread, not the parent channel,
+        // so the parent's "typing…" indicator should stop now (the thread itself
+        // has no in-flight typing context to clear). Best-effort: a failed stop
+        // just leaves an expiring 10s indicator, which is acceptable.
+        stopTyping(parentChatId);
+        return brokerCreateThread(sessionKey, parentChatId, name, seedText);
+      },
       ensureSession: (sessionKey, cwd) => supervisor.ensureSession(sessionKey, cwd),
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),
       verifyToken: (sessionKey, token) => supervisor.verifyToken(sessionKey, token),
@@ -779,8 +786,12 @@ export async function start(args: string[] = []) {
 
     brokerIpc = ipc;
     setBrokerIpc(ipc);
+    // Inject the supervisor into discord.ts so /reset, /recycle, /status can
+    // use it. Mirrors the setBrokerIpc pattern — breaks the cycle at bring-up.
+    setBrokerSupervisor(supervisor);
     brokerShutdown = async () => {
       setBrokerIpc(null);
+      setBrokerSupervisor(null);
       for (const t of typingTimers.values()) clearInterval(t);
       typingTimers.clear();
       typingDeadline.clear();

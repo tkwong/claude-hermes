@@ -745,3 +745,94 @@ describe("status label — user message must not leak", () => {
     expect(payload.label).not.toContain("private-user-secret-abc123");
   });
 });
+
+// --- Broker lane hard-failure feedback (#5) ---
+// When the broker path throws (e.g. sendInbound/awaitDelivered errors), the
+// runner must return a non-empty stdout so discord.ts bypasses the ack-only
+// sentinel guard and shows the user a feedback message instead of silence.
+describe("broker lane hard-failure returns user-visible feedback (#5)", () => {
+  let origSettings: unknown;
+
+  beforeAll(async () => {
+    // Save the settings file, inject broker mode, reload.
+    const { writeFile, readFile } = await import("node:fs/promises");
+    const { settingsFile } = await import("./paths");
+    origSettings = await readFile(settingsFile(), "utf8");
+    const base = config.getSettings();
+    await writeFile(
+      settingsFile(),
+      JSON.stringify({
+        ...base,
+        discord: { ...base.discord, useBrokerSessions: true },
+      })
+    );
+    await config.reloadSettings();
+  });
+
+  afterAll(async () => {
+    // Restore original settings.
+    runner.setBrokerIpc(null);
+    const { writeFile } = await import("node:fs/promises");
+    const { settingsFile } = await import("./paths");
+    if (typeof origSettings === "string") {
+      await writeFile(settingsFile(), origSettings, "utf8");
+    }
+    await config.reloadSettings();
+  });
+
+  afterEach(() => {
+    runner.setBrokerIpc(null);
+  });
+
+  test("sendInbound failure → non-empty stdout with recovery message", async () => {
+    const mockIpc = {
+      sendInbound: async () => {
+        throw new Error("DB exploded");
+      },
+      awaitDelivered: async () => {},
+      close: async () => {},
+      sockPath: "/tmp/fake.sock",
+    };
+    runner.setBrokerIpc(mockIpc as any);
+
+    const r = await runner.runUserMessage("discord-test", "hello", undefined, undefined, "discord");
+    expect(r.exitCode).toBe(0);
+    // Must NOT be the ack-only empty sentinel.
+    expect(r.stdout).not.toBe("");
+    // Must contain the recovery message so the user is not left with silence.
+    expect(r.stdout).toContain("session recovers");
+  });
+
+  test("awaitDelivered failure → non-empty stdout with recovery message", async () => {
+    const mockIpc = {
+      sendInbound: async () => ({ seq: 1, inserted: true }),
+      awaitDelivered: async () => {
+        throw new Error("timeout");
+      },
+      close: async () => {},
+      sockPath: "/tmp/fake.sock",
+    };
+    runner.setBrokerIpc(mockIpc as any);
+
+    const r = await runner.runUserMessage("discord-test2", "hello2", undefined, undefined, "discord");
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).not.toBe("");
+    expect(r.stdout).toContain("session recovers");
+  });
+
+  test("normal broker path (inserted=true, awaitDelivered ok) → empty-stdout sentinel", async () => {
+    const mockIpc = {
+      sendInbound: async () => ({ seq: 1, inserted: true }),
+      awaitDelivered: async () => {},
+      close: async () => {},
+      sockPath: "/tmp/fake.sock",
+    };
+    runner.setBrokerIpc(mockIpc as any);
+
+    const r = await runner.runUserMessage("discord-test3", "hello3", undefined, undefined, "discord");
+    expect(r.exitCode).toBe(0);
+    // Normal path: broker owns egress, sentinel is empty stdout.
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toBe("");
+  });
+});

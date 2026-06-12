@@ -51,6 +51,11 @@ export const HARDCODED_COMMANDS: SlashCommandSpec[] = [
     description: "Show context window usage",
     type: 1,
   },
+  {
+    name: "recycle",
+    description: "Manually recycle the broker lane for this channel (clears circuit breaker)",
+    type: 1,
+  },
 ];
 
 function slugifyCommandName(raw: string): string {

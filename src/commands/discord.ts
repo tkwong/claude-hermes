@@ -1,8 +1,8 @@
-import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession } from "../runner";
+import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession, type DiscordRunContext } from "../runner";
 import { getSettings, loadSettings } from "../config";
 import { resetSession, peekSession } from "../sessions";
 import { listThreadSessions, removeThreadSession, peekThreadSession } from "../sessionManager";
-import { readFile } from "node:fs/promises";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { transcribeAudioToText } from "../whisper";
@@ -10,7 +10,7 @@ import { resolveSkillPrompt } from "../skills";
 import { discoverSkills } from "../skills/discovery";
 import { mkdir } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
-import { discordInboxDir } from "../paths";
+import { discordInboxDir, hermesDir } from "../paths";
 import { projectSlugFromCwd } from "../runtime/claude-paths";
 import { extractSessionAndResultFromText } from "../runtime/claude-output";
 import { createDiscordStatusSink, type DiscordTransport } from "../status/sinks/discord";
@@ -18,6 +18,7 @@ import { DISCORD_API, discordApi, gatewayBackoffMs, normalizeGatewayUrl } from "
 import { buildSlashCommandList } from "./slash-commands";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
+import type { SessionSupervisor } from "../broker/sessions";
 
 // --- Discord API constants ---
 
@@ -206,10 +207,47 @@ export function registerTriggeredChannel(channelId: string): void {
   triggeredChannels.add(channelId);
 }
 
+/**
+ * Broker session supervisor singleton. Injected by start.ts after
+ * createSessionSupervisor() — mirrors the setBrokerIpc pattern in runner.ts.
+ * Null on the metered-only path (useBrokerSessions=false).
+ * Used by `/reset` (resetLane), `/recycle` (recycleSession manual), and
+ * `/status` (list lane states). Never imported from broker at module scope to
+ * keep the runner↔broker cycle broken; start.ts wires it in at bring-up.
+ */
+let brokerSupervisor: SessionSupervisor | null = null;
+
+export function setBrokerSupervisor(s: SessionSupervisor | null): void {
+  brokerSupervisor = s;
+}
+
 // Broker live-progress: chatId -> the message id of the current turn's editable
 // "status" message (e.g. "🔍 睇緊 memory…"). brokerProgress posts it once then
 // edits it in place; the turn-final reply deletes it via clearBrokerStatus.
 const brokerStatusMsg = new Map<string, string>();
+
+/** Persist path for broker status message ids (swept on gateway boot). */
+function brokerStatusPersistPath(): string {
+  return join(hermesDir(), "broker-status-msgs.json");
+}
+
+/**
+ * Atomically persist the current `brokerStatusMsg` map so a non-graceful daemon
+ * exit (SIGKILL, OOM) doesn't strand "⏳ …" messages in Discord forever (#30).
+ * Called whenever the map changes; best-effort (errors are logged, not thrown).
+ */
+function persistBrokerStatusMap(): void {
+  const path = brokerStatusPersistPath();
+  const entries = Object.fromEntries(brokerStatusMsg.entries());
+  const body = JSON.stringify(entries);
+  const tmp = `${path}.tmp.${process.pid}`;
+  writeFile(tmp, body, "utf8")
+    .then(() => rename(tmp, path))
+    .catch((err) => {
+      debugLog(`brokerStatus persist failed: ${err instanceof Error ? err.message : err}`);
+      unlink(tmp).catch(() => {});
+    });
+}
 
 /**
  * Resolve the project working directory (cwd) for a Discord channel.
@@ -658,11 +696,14 @@ export async function brokerProgress(sessionKey: string, chatId: string, text: s
         content: clean,
       });
       brokerStatusMsg.set(chatId, res.id);
+      // Persist so a non-graceful exit can sweep these on next boot (#30).
+      persistBrokerStatusMap();
     }
   } catch (err) {
     // Lost the status message (deleted / perms) — forget it so the next progress
     // call posts a fresh one instead of looping on a dead edit.
     brokerStatusMsg.delete(chatId);
+    persistBrokerStatusMap();
     debugLog(`brokerProgress edit failed for ${chatId}: ${err instanceof Error ? err.message : err}`);
   }
 }
@@ -675,6 +716,7 @@ export async function brokerProgress(sessionKey: string, chatId: string, text: s
 export function clearBrokerStatus(chatId: string): void {
   const id = brokerStatusMsg.get(chatId);
   brokerStatusMsg.delete(chatId);
+  if (id) persistBrokerStatusMap();
   if (!id) return;
   const token = getSettings().discord.token;
   if (token) {
@@ -691,6 +733,7 @@ export function clearBrokerStatus(chatId: string): void {
 export async function clearAllBrokerStatus(): Promise<void> {
   const entries = [...brokerStatusMsg.entries()];
   brokerStatusMsg.clear();
+  persistBrokerStatusMap(); // clear the file too
   const token = getSettings().discord.token;
   if (!token || entries.length === 0) return;
   await Promise.all(
@@ -698,6 +741,40 @@ export async function clearAllBrokerStatus(): Promise<void> {
       discordApi(token, "DELETE", `/channels/${chatId}/messages/${id}`).catch(() => {}),
     ),
   );
+}
+
+/**
+ * On gateway READY: sweep any status messages persisted from the prior daemon
+ * instance that exited non-gracefully (SIGKILL / OOM) before clearing them (#30).
+ * Runs best-effort (errors are swallowed). Called from handleDispatch READY.
+ */
+async function sweepStrandedBrokerStatus(token: string): Promise<void> {
+  const path = brokerStatusPersistPath();
+  let persisted: Record<string, string>;
+  try {
+    const raw = await readFile(path, "utf8");
+    persisted = JSON.parse(raw);
+  } catch {
+    return; // no file or parse error — nothing to sweep
+  }
+  // Merge with in-memory map (current instance may have already posted some).
+  // Delete entries that are NOT in the in-memory map (those are from the prior
+  // dead instance). Entries already in-memory are live — leave them alone.
+  const toDelete: [string, string][] = [];
+  for (const [chatId, msgId] of Object.entries(persisted)) {
+    if (!brokerStatusMsg.has(chatId)) {
+      toDelete.push([chatId, msgId]);
+    }
+  }
+  if (toDelete.length === 0) return;
+  console.log(`[Discord] sweeping ${toDelete.length} stranded broker status message(s) from prior daemon`);
+  await Promise.all(
+    toDelete.map(([chatId, msgId]) =>
+      discordApi(token, "DELETE", `/channels/${chatId}/messages/${msgId}`).catch(() => {}),
+    ),
+  );
+  // Rewrite the persist file with only the current in-memory entries.
+  persistBrokerStatusMap();
 }
 
 /**
@@ -1062,7 +1139,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   const triggerReason = isGuild ? guildTriggerReason(message) : "direct_message";
   if (isGuild && !triggerReason) {
     const threadInfo = knownThreads.get(channelId);
-    console.log(`[Discord][DIAG] SKIP channel=${channelId} guild=${message.guild_id} inKnown=${knownThreads.has(channelId)} threadInfo=${JSON.stringify(threadInfo)} knownSize=${knownThreads.size} listenCh=${JSON.stringify(config.listenChannels)} text="${content.slice(0, 40)}"`);
+    debugLog(`DIAG SKIP channel=${channelId} guild=${message.guild_id} inKnown=${knownThreads.has(channelId)} threadInfo=${JSON.stringify(threadInfo)} knownSize=${knownThreads.size} listenCh=${JSON.stringify(config.listenChannels)} text="${content.slice(0, 40)}"`);
     return;
   }
   debugLog(
@@ -1448,10 +1525,53 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
     }
 
     if (interaction.data.name === "reset") {
-      await resetSession(interaction.channel_id ? resolveChannelCwd(interaction.channel_id) : process.cwd());
-      await respondToInteraction(interaction, {
-        content: "Global session reset. Next message starts fresh.",
-      });
+      const resetCwd = interaction.channel_id ? resolveChannelCwd(interaction.channel_id) : process.cwd();
+      // Broker mode: reset the lane transcript so the next turn starts a clean
+      // conversation. Also reset the metered session store in case both paths
+      // have accumulated state.
+      if (brokerSupervisor && config.useBrokerSessions) {
+        const channelId = interaction.channel_id;
+        const sessionKey = channelId && knownThreads.has(channelId)
+          ? threadKey("discord", channelId)
+          : workspaceKey(resetCwd);
+        await brokerSupervisor.resetLane(sessionKey);
+        await respondToInteraction(interaction, {
+          content: "🔄 Broker lane reset — next turn starts a fresh conversation.",
+        });
+      } else {
+        await resetSession(resetCwd);
+        await respondToInteraction(interaction, {
+          content: "Global session reset. Next message starts fresh.",
+        });
+      }
+      return;
+    }
+
+    if (interaction.data.name === "recycle") {
+      // Manual recycle: clear the circuit breaker and respawn the lane. Only
+      // meaningful in broker mode; no-op on the metered path with a note.
+      if (brokerSupervisor && config.useBrokerSessions) {
+        const channelId = interaction.channel_id;
+        const recycleCwd = channelId ? resolveChannelCwd(channelId) : process.cwd();
+        const sessionKey = channelId && knownThreads.has(channelId)
+          ? threadKey("discord", channelId)
+          : workspaceKey(recycleCwd);
+        const entry = brokerSupervisor.get(sessionKey);
+        if (!entry) {
+          await respondToInteraction(interaction, {
+            content: `♻️ No active lane for this channel (session key \`${sessionKey.slice(0, 12)}\`).`,
+          });
+          return;
+        }
+        await brokerSupervisor.recycleSession(sessionKey, "operator /recycle", true);
+        await respondToInteraction(interaction, {
+          content: `♻️ Lane recycled — breaker cleared, fresh session starting.`,
+        });
+      } else {
+        await respondToInteraction(interaction, {
+          content: "ℹ️ /recycle only applies in broker mode (useBrokerSessions=true).",
+        });
+      }
       return;
     }
 
@@ -1485,32 +1605,52 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
     }
 
     if (interaction.data.name === "status") {
-      const session = await peekSession(interaction.channel_id ? resolveChannelCwd(interaction.channel_id) : process.cwd());
+      const statusCwd = interaction.channel_id ? resolveChannelCwd(interaction.channel_id) : process.cwd();
+      const session = await peekSession(statusCwd);
       const settings = getSettings();
-      if (!session) {
-        await respondToInteraction(interaction, { content: "📊 No active session." });
-        return;
-      }
-      const threadSessions = await listThreadSessions();
-      const lines = [
-        "📊 **Session Status**",
-        `Session: \`${session.sessionId.slice(0, 8)}\``,
-        `Turns: ${(session as any).turnCount ?? 0}`,
-        `Model: ${settings.model || "default"}`,
-        `Security: ${settings.security.level}`,
-        `Created: ${session.createdAt}`,
-        `Last used: ${session.lastUsedAt}`,
-        `Compact warned: ${(session as any).compactWarned ? "yes" : "no"}`,
-      ];
-      if (threadSessions.length > 0) {
-        lines.push("", `**Thread Sessions:** ${threadSessions.length}`);
-        for (const ts of threadSessions.slice(0, 5)) {
-          lines.push(`  Thread \`${ts.threadId.slice(0, 8)}\` → Session \`${ts.sessionId.slice(0, 8)}\` (${ts.turnCount} turns)`);
+      const lines = ["📊 **Session Status**"];
+
+      if (session) {
+        lines.push(
+          `Session: \`${session.sessionId.slice(0, 8)}\``,
+          `Turns: ${(session as any).turnCount ?? 0}`,
+          `Model: ${settings.model || "default"}`,
+          `Security: ${settings.security.level}`,
+          `Created: ${session.createdAt}`,
+          `Last used: ${session.lastUsedAt}`,
+          `Compact warned: ${(session as any).compactWarned ? "yes" : "no"}`,
+        );
+        const threadSessions = await listThreadSessions();
+        if (threadSessions.length > 0) {
+          lines.push("", `**Thread Sessions:** ${threadSessions.length}`);
+          for (const ts of threadSessions.slice(0, 5)) {
+            lines.push(`  Thread \`${ts.threadId.slice(0, 8)}\` → Session \`${ts.sessionId.slice(0, 8)}\` (${ts.turnCount} turns)`);
+          }
+          if (threadSessions.length > 5) {
+            lines.push(`  ... and ${threadSessions.length - 5} more`);
+          }
         }
-        if (threadSessions.length > 5) {
-          lines.push(`  ... and ${threadSessions.length - 5} more`);
+      } else {
+        lines.push("No active metered session.");
+      }
+
+      // Broker lane states (#33).
+      if (brokerSupervisor && config.useBrokerSessions) {
+        const lanes = brokerSupervisor.list();
+        if (lanes.length > 0) {
+          lines.push("", `**Broker Lanes:** ${lanes.length}`);
+          for (const lane of lanes.slice(0, 8)) {
+            const age = Math.round((Date.now() - lane.lastPongAt) / 1000);
+            lines.push(`  \`${lane.sessionKey.slice(0, 20)}\` → **${lane.state}** (pong ${age}s ago, failures: ${lane.failures})`);
+          }
+          if (lanes.length > 8) {
+            lines.push(`  ... and ${lanes.length - 8} more`);
+          }
+        } else {
+          lines.push("", "**Broker Lanes:** none active");
         }
       }
+
       await respondToInteraction(interaction, { content: lines.join("\n") });
       return;
     }
@@ -1618,6 +1758,12 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
             })
           : undefined;
 
+        // Provide discordCtx so the broker lane uses channelId as chat_id
+        // instead of falling back to the cwd path (#32).
+        const slashCtx: DiscordRunContext | undefined = channelId
+          ? { channelId, messageId: `slash:${interaction.id}` }
+          : undefined;
+
         const result = await runUserMessage(
           "discord-slash",
           prefixedPrompt,
@@ -1625,7 +1771,24 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           statusSink,
           "discord",
           channelId ? resolveChannelCwd(channelId) : process.cwd(),
+          slashCtx,
         );
+
+        // In broker mode the lane sends the reply via shim→broker→brokerReply,
+        // so we just silently delete the "⏳ Running…" acknowledgement. On error
+        // (non-empty stdout from the failure sentinel) or metered mode, patch it.
+        if (result.exitCode === 0 && result.stdout === "" && config.useBrokerSessions) {
+          // Broker lane ack-only: delete the "⏳…" deferred reply so the channel
+          // isn't cluttered with a stale acknowledgement after the real reply lands.
+          await fetch(
+            `${DISCORD_API}/webhooks/${applicationId}/${interaction.token}/messages/@original`,
+            {
+              method: "DELETE",
+              signal: AbortSignal.timeout(30_000),
+            },
+          ).catch(() => {});
+          return;
+        }
 
         const body =
           result.exitCode === 0
@@ -1871,6 +2034,10 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       registerSlashCommands(token).catch((err) =>
         console.error(`[Discord] Failed to register slash commands: ${err}`),
       );
+      // Sweep status messages stranded by a prior non-graceful daemon exit (#30).
+      sweepStrandedBrokerStatus(token).catch((err) =>
+        debugLog(`sweep stranded broker status failed: ${err instanceof Error ? err.message : err}`),
+      );
       // Periodically catch threads created mid-session by any path (incl. a lane
       // bulk-creating them via REST) and subscribe this connection to them.
       if (threadReconcileTimer) clearInterval(threadReconcileTimer);
@@ -1891,7 +2058,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       break;
 
     case "MESSAGE_CREATE":
-      console.log(`[Discord][GW] MESSAGE_CREATE ch=${data.channel_id} author=${data.author?.username} guild=${data.guild_id || 'DM'}`);
+      debugLog(`MESSAGE_CREATE ch=${data.channel_id} author=${data.author?.username} guild=${data.guild_id || 'DM'}`);
       handleMessageCreate(token, data).catch((err) =>
         console.error(`[Discord] MESSAGE_CREATE unhandled:`, err),
       );
@@ -1906,13 +2073,13 @@ function handleDispatch(token: string, eventName: string, data: any): void {
     case "GUILD_CREATE":
       // Cache active threads for multi-session support
       if (data.threads) {
-        console.log(`[Discord] GUILD_CREATE: ${data.threads.length} active threads in guild ${data.id}`);
+        debugLog(`GUILD_CREATE: ${data.threads.length} active threads in guild ${data.id}`);
         for (const thread of data.threads) {
           knownThreads.set(thread.id, { parentId: thread.parent_id });
-          console.log(`[Discord]   thread: ${thread.id} name="${thread.name}" parent=${thread.parent_id}`);
+          debugLog(`  thread: ${thread.id} name="${thread.name}" parent=${thread.parent_id}`);
         }
       } else {
-        console.log(`[Discord] GUILD_CREATE: no active threads in guild ${data.id}`);
+        debugLog(`GUILD_CREATE: no active threads in guild ${data.id}`);
       }
       // Rejoin all known threads from sessions.json so gateway sends MESSAGE_CREATE
       rejoinThreads(token).catch((err) =>

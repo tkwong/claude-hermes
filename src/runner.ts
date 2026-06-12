@@ -808,6 +808,13 @@ async function execClaude(
     } catch (e) {
       // Per-session isolation + log-and-keep-serving: never throw out of the lane.
       console.error(`[${new Date().toLocaleTimeString()}] broker lane error for ${sessionKey}:`, e);
+      // Return a non-empty stdout so discord.ts bypasses the ack-only sentinel guard
+      // and sends the feedback message to the user (typing-then-silence otherwise).
+      return {
+        stdout: "⚠️ Message saved — will answer when the session recovers.",
+        stderr: "",
+        exitCode: 0,
+      };
     }
     // Ack-only sentinel: broker owns egress, so discord.ts must NOT also send
     // (companion guard at discord.ts:611 skips sendMessage on empty stdout).
