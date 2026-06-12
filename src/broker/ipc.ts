@@ -243,6 +243,8 @@ export interface BrokerIpcOptions {
   helloDeadlineMs?: number;
   /** Upper bound on a single egress callback; a stuck one can't jam the lane. */
   egressTimeoutMs?: number;
+  /** Clock injection for deterministic suspend-gap/heartbeat tests. Defaults to Date.now. */
+  now?: () => number;
 }
 
 export interface BrokerIpc {
@@ -336,6 +338,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   const maxMissedPongs = opts.maxMissedPongs ?? MAX_MISSED_PONGS;
   const helloDeadlineMs = opts.helloDeadlineMs ?? HELLO_DEADLINE_MS;
   const egressTimeoutMs = opts.egressTimeoutMs ?? EGRESS_TIMEOUT_MS;
+  const now = opts.now ?? (() => Date.now());
   const db = opts.inboxDb;
 
   // Global error boundary — log-and-keep-serving (stability §4). Installed once
@@ -501,7 +504,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     }
     conn.sessionKey = sessionKey;
     conn.alive = true;
-    conn.lastPongAt = Date.now();
+    conn.lastPongAt = now();
     conn.missedPongs = 0;
     conn.replaying = true; // gate live pushes until the replay loop drains
     conn.sentSeqs = new Set();
@@ -775,7 +778,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   function handlePong(c: Conn, msg: Record<string, unknown>): void {
     void msg;
     if (c.sessionKey === null) return; // unauthenticated socket: ignore
-    c.lastPongAt = Date.now();
+    c.lastPongAt = now();
     c.missedPongs = 0;
     // Keep the supervisor's durable registry liveness view in sync.
     try {
@@ -792,7 +795,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       sessionKey: null,
       shimPid: null,
       missedPongs: 0,
-      lastPongAt: Date.now(),
+      lastPongAt: now(),
       alive: true,
       replaying: false,
       sentSeqs: new Set(),
@@ -918,11 +921,26 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   // tick — the §4 restart-as-control-flow failure). We ping first, then recycle
   // any lane that has been silent longer than maxMissedPongs * pingIntervalMs.
   const wedgeThresholdMs = maxMissedPongs * pingIntervalMs;
+  let lastBeatAt = now();
   const heartbeat = setInterval(() => {
-    const now = Date.now();
+    const beatNow = now();
+    // Suspend grace: a beat that arrives far later than the cadence means the
+    // MACHINE slept — every lane's pong timestamp is frozen, not evidence of a
+    // wedge. Bump them all and judge from the next beat (2026-06-12 incident:
+    // laptop sleep mass-recycled all 10 lanes and opened every breaker).
+    const sinceLastBeat = beatNow - lastBeatAt;
+    lastBeatAt = beatNow;
+    if (sinceLastBeat > pingIntervalMs * 3) {
+      logErr(
+        `suspend gap detected (${Math.round(sinceLastBeat / 1000)}s since last heartbeat); granting pong grace to ${conns.size} lane(s)`,
+      );
+      for (const conn of conns.values()) {
+        conn.lastPongAt = beatNow;
+      }
+    }
     for (const [sessionKey, conn] of conns) {
       if (!conn.alive || conn.socket.destroyed) continue;
-      const silentMs = now - conn.lastPongAt;
+      const silentMs = beatNow - conn.lastPongAt;
       if (silentMs > wedgeThresholdMs) {
         logErr(
           `lane ${sessionKey} silent ${Math.round(silentMs / 1000)}s (> ~${Math.round(
@@ -949,7 +967,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           .catch((e) => logErr(`recycleSession(${sessionKey}) failed: ${String(e)}`));
         continue;
       }
-      safeWrite(conn, { type: "ping", sessionKey, ts: now });
+      safeWrite(conn, { type: "ping", sessionKey, ts: beatNow });
     }
   }, pingIntervalMs);
   heartbeat.unref();

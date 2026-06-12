@@ -297,6 +297,47 @@ describe("broker ipc (fake shim)", () => {
     shim.close();
   });
 
+  // 2026-06-12 live incident: laptop sleep froze every conn's lastPongAt; on wake
+  // the heartbeat judged ALL lanes wedged at once and mass-recycled them. A beat
+  // arriving far later than the ping cadence means the machine slept — grant pong
+  // grace instead of recycling; real wedges (silence across NORMAL beats) still recycle.
+  test("heartbeat grants pong grace after a suspend gap; real wedge still recycles", async () => {
+    let clock = 1_000_000;
+    const sock2 = join(dir, "suspend.sock");
+    const recycled2: string[] = [];
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async (sk) => {
+        recycled2.push(sk);
+      },
+      verifyToken: (_sk, t) => t === token,
+      pingIntervalMs: 200,
+      maxMissedPongs: 2, // wedge threshold = 400 fake-ms of silence
+      now: () => clock,
+    });
+    const shim = new FakeShim(sock2);
+    await shim.hello("zz", token, 77);
+    await shim.waitFor((m) => m.type === "hello_ack"); // lastPongAt = 1,000,000
+
+    // Simulate a 20-minute sleep: the next real beat sees a huge fake-clock gap.
+    clock += 1_200_000;
+    await new Promise((r) => setTimeout(r, 450)); // ≥2 real beats at the new clock
+    expect(recycled2).toHaveLength(0); // grace, not a mass recycle
+
+    // Now a REAL wedge: stop answering pings while the clock advances at normal
+    // beat-sized steps (gap per beat ≈ cadence → no grace).
+    for (let i = 0; i < 5; i++) {
+      clock += 200;
+      await new Promise((r) => setTimeout(r, 220));
+    }
+    expect(recycled2).toContain("zz"); // silent past threshold across normal beats
+    shim.close();
+    await ipc2.close();
+  });
+
   // create_thread answers the parent inbound: a lane that responds by spinning up
   // a thread (instead of a plain reply) must mark the triggering row answered, or
   // it replays on every reconnect/recycle and re-creates the thread forever.

@@ -68,6 +68,15 @@ export interface SessionEntry {
    * (history lost) so a resume-crash can't brick the lane forever.
    */
   freshSessionId?: string;
+  /**
+   * What kind of failure last tripped recordFailure. "boot" = the lane never came
+   * up (connect timeout / spawn died) — the transcript is SUSPECT (resume-crash),
+   * so a half-open retry abandons it via freshSessionId. "runtime" = the lane was
+   * up and wedged/died later — the transcript is healthy and MUST be resumed
+   * (2026-06-12: sleep/wake mass-wedges minted fresh sessions and abandoned
+   * perfectly good transcripts because this distinction didn't exist).
+   */
+  lastFailureKind?: "boot" | "runtime";
 }
 
 /**
@@ -370,6 +379,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // daemon-registry.ts. Cross-process races are out of scope (one broker owns it).
   let writeChain: Promise<void> = Promise.resolve();
   let shuttingDown = false;
+  // Wall-clock of the previous sweep — drives the suspend-gap detection.
+  let lastSweepAt = now();
 
   function log(msg: string): void {
     console.error(`[${new Date().toLocaleTimeString()}] [broker/sessions] ${msg}`);
@@ -650,6 +661,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   function recordFailure(entry: SessionEntry, reason: string): void {
     entry.failures += 1;
+    // Classify: a lane that never said hello (or whose spawn died) failed to BOOT
+    // — its transcript is suspect. Anything else wedged/died at runtime — the
+    // transcript is healthy. Drives the half-open fresh-vs-resume decision.
+    entry.lastFailureKind = /connect timeout|no hello|spawn died|spawn failed/i.test(reason)
+      ? "boot"
+      : "runtime";
     log(`lane spawn failed (#${entry.failures}) ${entry.sessionKey}: ${reason}`);
     if (entry.failures >= breakerThreshold) {
       entry.state = "breaker-open";
@@ -714,8 +731,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         // Abandon a possibly-poisoned transcript: start the half-open retry on a
         // FRESH session id (history lost) so a --resume that crashes claude can't
         // brick the lane forever. Minted once; later respawns --resume the new id.
-        entry.freshSessionId ??= randomSessionUuid();
-        log(`breaker half-open for ${sessionKey}: cooldown elapsed, one auto-retry on a fresh session`);
+        // Abandon the transcript ONLY for a boot failure (resume-crash signature):
+        // the lane never came up, so the transcript is suspect. A runtime wedge
+        // (heartbeat silence, tmux died mid-run) has a HEALTHY transcript — resume
+        // it; minting fresh here would throw away the conversation (2026-06-12
+        // sleep/wake incident abandoned 5 healthy lanes this way).
+        if (entry.lastFailureKind === "boot") {
+          entry.freshSessionId ??= randomSessionUuid();
+          log(`breaker half-open for ${sessionKey}: cooldown elapsed, one auto-retry on a fresh session`);
+        } else {
+          log(`breaker half-open for ${sessionKey}: cooldown elapsed, one auto-retry (resuming transcript)`);
+        }
         entry.failures = Math.max(0, breakerThreshold - 1);
         entry.nextBackoffMs = backoffBaseMs;
         entry.state = "spawning";
@@ -914,6 +940,22 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    */
   async function sweepOnce(): Promise<void> {
     if (shuttingDown) return;
+    // Suspend grace: if far more wall-clock passed since the last sweep than the
+    // sweep cadence, the MACHINE slept — every pong timestamp is frozen, not
+    // evidence of a wedge. Bump them all and judge liveness from the next sweep
+    // onward. Without this, a laptop sleep mass-recycled every lane at once and
+    // stacked failures until ALL breakers opened (2026-06-12 incident).
+    const sinceLastSweep = now() - lastSweepAt;
+    lastSweepAt = now();
+    if (sweepIntervalMs > 0 && sinceLastSweep > sweepIntervalMs * 3) {
+      log(
+        `sweep: suspend gap detected (${Math.round(sinceLastSweep / 1000)}s since last sweep); granting pong grace to all lanes`,
+      );
+      for (const entry of registry.values()) {
+        entry.lastPongAt = now();
+      }
+      return;
+    }
     const pending: Promise<void>[] = [];
     for (const entry of registry.values()) {
       // Idle-reap first: a lane with no user activity for idleReapMs is killed

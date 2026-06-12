@@ -247,7 +247,8 @@ describe("session supervisor (stubbed spawn)", () => {
     const firstSpawn = calls.find((c) => c.args[0] === "new-session");
     expect(firstSpawn?.args.join(" ")).toContain("--resume"); // normally resumes
     sup.markPong("workspace:rc");
-    await sup.recycleSession("workspace:rc", "resume crash"); // threshold=1 → breaker-open
+    // A BOOT failure (claude crashed before hello — the resume-crash signature).
+    await sup.recycleSession("workspace:rc", "connect timeout (no hello)"); // threshold=1 → breaker-open
 
     clock += 61_000;
     const before = calls.filter((c) => c.args[0] === "new-session").length;
@@ -257,6 +258,67 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(joined).toContain("--session-id"); // fresh session
     expect(joined).not.toContain("--resume"); // NOT the poisoned transcript
     expect(joined).not.toContain(deterministicId); // a brand-new id
+    await sup.shutdown();
+  });
+
+  // 2026-06-12 live incident: laptop sleep/wake froze pong timestamps → every lane
+  // was judged wedged at once → mass recycles stacked failures → ALL lanes hit
+  // breaker-open, and the half-open retry minted fresh sessions, ABANDONING healthy
+  // transcripts. Two guards: (1) half-open only abandons the transcript after a
+  // BOOT failure (transcript suspected poisoned); a runtime wedge resumes it.
+  // (2) the sweep detects a suspend gap and grants pong grace instead of recycling.
+  test("breaker half-open after RUNTIME wedge failures RESUMES the deterministic transcript", async () => {
+    let clock = 1_000_000;
+    const deterministicId = sessionUuidFor("workspace:rw");
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      breakerThreshold: 1,
+      breakerCooldownMs: 60_000,
+      claudeSessionExists: (_cwd, uuid) => uuid === deterministicId, // healthy transcript on disk
+    });
+    await sup.ensureSession("workspace:rw", "/tmp/p");
+    sup.markPong("workspace:rw");
+    // Runtime wedge (the sleep/wake mass-recycle signature) — NOT a boot failure.
+    await sup.recycleSession("workspace:rw", "silent 283s (>= 3 missed pongs)"); // → breaker-open
+    expect(sup.get("workspace:rw")?.state).toBe("breaker-open");
+
+    clock += 61_000;
+    const before = calls.filter((c) => c.args[0] === "new-session").length;
+    await sup.ensureSession("workspace:rw", "/tmp/p"); // half-open auto-retry
+    const halfOpen = calls.filter((c) => c.args[0] === "new-session").slice(before)[0];
+    const joined = halfOpen?.args.join(" ") ?? "";
+    expect(joined).toContain("--resume"); // transcript is healthy — keep it
+    expect(joined).toContain(deterministicId);
+    expect(sup.get("workspace:rw")?.freshSessionId).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  test("sweep grants pong grace after a suspend gap instead of mass-recycling", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000, // gap detection threshold = 3x this
+      staleLanePongMs: 90_000,
+    });
+    await sup.ensureSession("workspace:zz", "/tmp/p");
+    sup.markPong("workspace:zz"); // live, pong at t=1,000,000
+    await sup.sweep(); // baseline sweep at t=1,000,000
+
+    // Laptop sleeps 20 minutes: the clock jumps far past staleLanePongMs in one go.
+    clock += 1_200_000;
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    await sup.sweep();
+    // Suspend gap detected → pong grace, NOT a wedge recycle.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    expect(sup.get("workspace:zz")?.state).toBe("live");
+
+    // A REAL wedge afterwards (silence accumulating across NORMAL sweep cadence)
+    // is still caught: advance in sweep-sized steps with no pong.
+    for (let i = 0; i < 5; i++) {
+      clock += 30_000; // 5 × 30s = 150s silent, each gap ≈ the sweep interval
+      await sup.sweep();
+    }
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
     await sup.shutdown();
   });
 
