@@ -691,6 +691,7 @@ export async function start(args: string[] = []) {
       brokerSendTyping,
       brokerProgress,
       clearBrokerStatus,
+      clearChatRedirect,
       clearAllBrokerStatus,
       sendMessageToUser,
       setBrokerSupervisor,
@@ -783,8 +784,12 @@ export async function start(args: string[] = []) {
         try {
           await brokerReply(sessionKey, chatId, text, replyTo, files);
         } finally {
-          // Turn done → drop the typing indicator (progress replies keep it on).
-          if (final) stopTyping(chatId);
+          // Turn done → drop the typing indicator (progress replies keep it on) and
+          // retire any mid-turn thread redirect so the NEXT message routes normally.
+          if (final) {
+            stopTyping(chatId);
+            clearChatRedirect(chatId);
+          }
         }
       },
       onInbound: ({ chatId }) => {

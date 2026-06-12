@@ -165,6 +165,62 @@ let readyGuildIds: Set<string> | null = null;
 // Track known thread channel IDs and their parent channel IDs for multi-session support
 const knownThreads = new Map<string, { parentId: string }>();
 
+// The most recent message id a watched channel's workspace lane was handed
+// (channelId → messageId). Set when a non-thread guild message triggers the lane,
+// cleared on the turn-final reply. Used to detect when the message being answered
+// spawns a thread (see chatRedirect). NOTE: a second message in the same channel
+// OVERWRITES this (and clears any redirect — see noteChannelTurn), so the redirect
+// is best-effort: correct for the normal one-at-a-time case, and on a concurrent
+// burst it simply falls back to plain channel egress — it never misroutes the
+// other turn into the wrong thread.
+const channelTurnMsg = new Map<string, string>();
+
+// Egress redirect: sourceChannelId → targetThreadId. When a message a channel's
+// workspace lane is mid-answering spawns a thread (Discord makes the thread id ===
+// the root message id), the user has moved the conversation into that thread — so
+// the lane's in-flight progress/reply for THAT turn should land in the thread, not
+// keep posting into the parent channel (the "progress went to the channel" bug).
+// Set in the THREAD_CREATE handler (only when the threaded message === the channel's
+// current turn), applied in brokerReply/brokerProgress, cleared on the final reply.
+const chatRedirect = new Map<string, string>();
+
+/** Record the message a channel's workspace lane is now answering (for redirect). */
+export function noteChannelTurn(channelId: string, messageId: string): void {
+  // A NEW turn for this channel retires any redirect left over from a prior turn
+  // that never sent its final reply (e.g. the lane errored after THREAD_CREATE) —
+  // without this, the stale redirect would misroute this fresh turn into the old
+  // thread.
+  chatRedirect.delete(channelId);
+  channelTurnMsg.set(channelId, messageId);
+}
+
+/**
+ * On THREAD_CREATE: if the new thread's id (=== its root message id) is the exact
+ * message the parent channel's lane is mid-answering, redirect that lane's egress
+ * into the thread and clear the stray channel status. The exact-id guard is what
+ * keeps threading an OLD message from hijacking an unrelated in-flight turn.
+ * Returns true iff a redirect was installed.
+ */
+export function maybeRedirectThreadedTurn(parentId: string, threadId: string): boolean {
+  if (channelTurnMsg.get(parentId) !== threadId) return false;
+  // Clear the stray PARENT-channel status FIRST (before the redirect is installed,
+  // so clearBrokerStatus resolves to the parent, not the thread), then redirect.
+  clearBrokerStatus(parentId);
+  chatRedirect.set(parentId, threadId);
+  return true;
+}
+
+/** Drop a channel's egress redirect + in-flight turn marker (turn-final reply). */
+export function clearChatRedirect(chatId: string): void {
+  chatRedirect.delete(chatId);
+  channelTurnMsg.delete(chatId);
+}
+
+/** Resolve where egress for `chatId` should actually go (thread, if redirected). */
+function redirectTarget(chatId: string): string {
+  return chatRedirect.get(chatId) ?? chatId;
+}
+
 // Threads whose MESSAGE_CREATE we've subscribed THIS gateway connection to via
 // PUT /thread-members/@me. A bot gets NO THREAD_CREATE gateway event for threads
 // it creates itself (the REST POST returns the thread but is not echoed), so a
@@ -654,22 +710,28 @@ export async function brokerReply(
   // we skip it (the text/files still go out). This mirrors the metered path, which
   // reacts to the triggering message.
   const { cleanedText, reactionEmoji } = extractReactionDirective(text);
+  // Reactions stay on the TRIGGERING message in its original channel (chatId).
   if (reactionEmoji && replyTo) {
     await sendReaction(config.token, chatId, replyTo, reactionEmoji).catch((err) =>
       console.error(`[Discord] broker reaction failed: ${err instanceof Error ? err.message : err}`),
     );
   }
+  // If the answered message spawned a thread mid-turn, the answer lands in the
+  // thread, not the parent channel. The native reply reference points at a
+  // parent-channel message, which is invalid inside the thread → drop it.
+  const target = redirectTarget(chatId);
+  const replyRef = target === chatId ? replyTo : undefined;
   // Outbound files (multipart). On partial failure, tell the user which were dropped.
   if (files && files.length > 0) {
     try {
-      const { skipped } = await sendFilesToChannel(config.token, chatId, cleanedText, files, replyTo);
+      const { skipped } = await sendFilesToChannel(config.token, target, cleanedText, files, replyRef);
       if (skipped.length > 0) {
         await sendMessage(
           config.token,
-          chatId,
+          target,
           `⚠️ Couldn't attach: ${skipped.join(", ")}`,
           undefined,
-          replyTo,
+          replyRef,
         );
       }
       return;
@@ -681,14 +743,14 @@ export async function brokerReply(
         `[Discord] broker file upload failed, falling back to text reply: ${err instanceof Error ? err.message : err}`,
       );
       if (cleanedText.trim()) {
-        await sendMessage(config.token, chatId, cleanedText, undefined, replyTo);
+        await sendMessage(config.token, target, cleanedText, undefined, replyRef);
       }
-      await sendMessage(config.token, chatId, "⚠️ Couldn't attach the file(s).", undefined, replyTo);
+      await sendMessage(config.token, target, "⚠️ Couldn't attach the file(s).", undefined, replyRef);
       return;
     }
   }
   // `reply_to` → native Discord reply reference (a quote of that message).
-  await sendMessage(config.token, chatId, cleanedText, undefined, replyTo);
+  await sendMessage(config.token, target, cleanedText, undefined, replyRef);
 }
 
 /**
@@ -709,27 +771,30 @@ export async function brokerProgress(sessionKey: string, chatId: string, text: s
   const token = config.token;
   if (!token) return;
   await assertBrokerEgressAllowed("brokerProgress", sessionKey, chatId, config);
+  // If the answered message spawned a thread mid-turn, the status line follows the
+  // conversation into the thread (tracked under the thread id, not the channel).
+  const target = redirectTarget(chatId);
   const clean = text.replace(/\[react:[^\]\r\n]+\]/gi, "").trim().slice(0, 2000) || "⏳ …";
-  const existing = brokerStatusMsg.get(chatId);
+  const existing = brokerStatusMsg.get(target);
   try {
     if (existing) {
-      await discordApi(token, "PATCH", `/channels/${chatId}/messages/${existing}`, {
+      await discordApi(token, "PATCH", `/channels/${target}/messages/${existing}`, {
         content: clean,
       });
     } else {
-      const res = await discordApi<{ id: string }>(token, "POST", `/channels/${chatId}/messages`, {
+      const res = await discordApi<{ id: string }>(token, "POST", `/channels/${target}/messages`, {
         content: clean,
       });
-      brokerStatusMsg.set(chatId, res.id);
+      brokerStatusMsg.set(target, res.id);
       // Persist so a non-graceful exit can sweep these on next boot (#30).
       persistBrokerStatusMap();
     }
   } catch (err) {
     // Lost the status message (deleted / perms) — forget it so the next progress
     // call posts a fresh one instead of looping on a dead edit.
-    brokerStatusMsg.delete(chatId);
+    brokerStatusMsg.delete(target);
     persistBrokerStatusMap();
-    debugLog(`brokerProgress edit failed for ${chatId}: ${err instanceof Error ? err.message : err}`);
+    debugLog(`brokerProgress edit failed for ${target}: ${err instanceof Error ? err.message : err}`);
   }
 }
 
@@ -739,13 +804,16 @@ export async function brokerProgress(sessionKey: string, chatId: string, text: s
  * un-finalized prior turn can't linger). Best-effort.
  */
 export function clearBrokerStatus(chatId: string): void {
-  const id = brokerStatusMsg.get(chatId);
-  brokerStatusMsg.delete(chatId);
+  // Follow an active redirect: a mid-turn-threaded conversation's status line was
+  // posted into the thread (target), so that's where it must be cleared.
+  const target = redirectTarget(chatId);
+  const id = brokerStatusMsg.get(target);
+  brokerStatusMsg.delete(target);
   if (id) persistBrokerStatusMap();
   if (!id) return;
   const token = getSettings().discord.token;
   if (token) {
-    void discordApi(token, "DELETE", `/channels/${chatId}/messages/${id}`).catch(() => {});
+    void discordApi(token, "DELETE", `/channels/${target}/messages/${id}`).catch(() => {});
   }
 }
 
@@ -1499,6 +1567,13 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     const prefixedPrompt = promptParts.join("\n");
     // Use thread-specific session if message is in a known thread
     const threadId = knownThreads.has(channelId) ? channelId : undefined;
+    // Non-thread guild message → a workspace lane answers it in this channel.
+    // Remember which message that lane is mid-answering, so if it spawns a thread
+    // (Discord: thread id === root message id) we can redirect the lane's egress
+    // into the thread instead of the channel. Cleared on this turn's final reply.
+    if (threadId === undefined && isGuild) {
+      noteChannelTurn(channelId, message.id);
+    }
     const statusSink = createDiscordStatusSink({
       transport: discordStatusTransport(config.token),
       channelId,
@@ -2136,6 +2211,14 @@ function handleDispatch(token: string, eventName: string, data: any): void {
           Boolean(cfg.channelDirectories?.[data.parent_id]);
         if (watched) {
           void joinThreadForGateway(token, data.id);
+          // The thread id === the root message id. If that message is the one the
+          // parent channel's lane is CURRENTLY answering, the user moved the
+          // conversation into the thread — redirect the lane's in-flight egress
+          // there (exact-id guarded so threading an OLD message can't hijack an
+          // unrelated turn).
+          if (maybeRedirectThreadedTurn(data.parent_id, data.id)) {
+            debugLog(`Redirect ${data.parent_id} → thread ${data.id} (root message threaded mid-turn)`);
+          }
         }
       }
       break;

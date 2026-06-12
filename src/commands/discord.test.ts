@@ -9,6 +9,9 @@ import {
   brokerCreateThread,
   brokerProgress,
   brokerReply,
+  clearChatRedirect,
+  maybeRedirectThreadedTurn,
+  noteChannelTurn,
   registerTriggeredChannel,
   sendMessage,
   sendReaction,
@@ -552,5 +555,115 @@ describe("brokerReply files — #29 caption overflow / #36 10-file batching", ()
       })
       .join("");
     expect(allText).toContain("x".repeat(500));
+  });
+});
+
+// #2 (2026-06-12): a message posted in a watched channel that then becomes a
+// thread ROOT (Discord makes thread id === root message id) triggered the parent
+// channel's workspace lane, so its progress/reply landed in the channel while the
+// user was looking at the thread. Fix: when the message being answered spawns a
+// thread mid-turn, redirect the lane's egress into the thread.
+describe("thread redirect — channel message threaded mid-turn", () => {
+  const originalFetch = globalThis.fetch;
+  const originalCwd = process.cwd();
+  let tempDir: string;
+  let sessionKey: string;
+  const PARENT = "555"; // a listenChannel → passes the egress allowlist
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-redirect-"));
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    await Bun.write(
+      join(tempDir, ".claude", "hermes", "settings.json"),
+      JSON.stringify({
+        discord: {
+          token: "fake-token",
+          allowedUserIds: [111222333],
+          listenChannels: [PARENT],
+          channelDirectories: {},
+        },
+      }),
+    );
+    process.chdir(tempDir);
+    await reloadSettings();
+    sessionKey = workspaceKey(process.cwd());
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    resetSettingsCacheForTest();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearChatRedirect(PARENT);
+  });
+
+  function captureFetch() {
+    const calls: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        method: init?.method ?? "GET",
+        url: input.toString(),
+        body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+      });
+      return new Response(JSON.stringify({ id: "m1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+    return calls;
+  }
+
+  test("maybeRedirectThreadedTurn redirects ONLY on the exact in-flight message", () => {
+    noteChannelTurn(PARENT, "ROOT-MSG");
+    // Threading a DIFFERENT (old) message must not hijack the current turn.
+    expect(maybeRedirectThreadedTurn(PARENT, "SOME-OTHER-ID")).toBe(false);
+    // The message the lane is actually answering → redirect installed.
+    expect(maybeRedirectThreadedTurn(PARENT, "ROOT-MSG")).toBe(true);
+  });
+
+  test("brokerReply redirects the answer into the thread and drops the reply reference", async () => {
+    noteChannelTurn(PARENT, "ROOT-MSG");
+    maybeRedirectThreadedTurn(PARENT, "ROOT-MSG"); // thread id === ROOT-MSG
+    const calls = captureFetch();
+    await brokerReply(sessionKey, PARENT, "the answer", "ROOT-MSG");
+    const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
+    expect(post).toBeDefined();
+    expect(post!.url).toContain("/channels/ROOT-MSG/messages"); // the thread, not PARENT
+    expect("message_reference" in post!.body).toBe(false); // cross-channel ref dropped
+    expect(String(post!.body.content)).toContain("the answer");
+  });
+
+  test("without a redirect, brokerReply posts to the channel and keeps the reply reference", async () => {
+    clearChatRedirect(PARENT);
+    const calls = captureFetch();
+    await brokerReply(sessionKey, PARENT, "channel answer", "ROOT-MSG");
+    const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
+    expect(post!.url).toContain(`/channels/${PARENT}/messages`);
+    expect((post!.body.message_reference as { message_id?: string })?.message_id).toBe("ROOT-MSG");
+  });
+
+  test("clearChatRedirect restores normal channel routing for the next turn", async () => {
+    noteChannelTurn(PARENT, "ROOT-MSG");
+    maybeRedirectThreadedTurn(PARENT, "ROOT-MSG");
+    clearChatRedirect(PARENT);
+    const calls = captureFetch();
+    await brokerReply(sessionKey, PARENT, "after clear", "ROOT-MSG");
+    const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
+    expect(post!.url).toContain(`/channels/${PARENT}/messages`);
+  });
+
+  test("a new turn retires a stale redirect left by a prior turn that never replied", async () => {
+    // Turn 1 set a redirect but (lane errored) never sent its final reply → stale.
+    noteChannelTurn(PARENT, "OLD-MSG");
+    maybeRedirectThreadedTurn(PARENT, "OLD-MSG");
+    // Turn 2 begins for a different message — must NOT inherit the old thread.
+    noteChannelTurn(PARENT, "NEW-MSG");
+    const calls = captureFetch();
+    await brokerReply(sessionKey, PARENT, "fresh turn", "NEW-MSG");
+    const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
+    expect(post!.url).toContain(`/channels/${PARENT}/messages`); // channel, not OLD-MSG thread
   });
 });
