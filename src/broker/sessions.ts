@@ -554,8 +554,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "NEVER narrate or speculate about message-delivery internals to the user — words like 'replay', " +
       "'reconnect', 'Discord/MCP re-sent this', 'glitch' are BROKER PLUMBING they must not see. If an inbound " +
       "looks like one you have ALREADY fully answered earlier in this transcript, do NOT re-dump the answer and " +
-      "do NOT explain why it arrived again: either skip it silently or reply with one short line like '(已經喺上面答咗)'. " +
-      "Just be a normal chat partner — no meta-commentary about the transport.";
+      "do NOT explain why it arrived again: reply with ONE short line like '(已經喺上面答咗)' so the turn still " +
+      "closes (never leave an inbound with no reply). Just be a normal chat partner — no meta-commentary about " +
+      "the transport.";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the

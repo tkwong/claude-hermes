@@ -10,6 +10,9 @@ import {
   pruneAnsweredRows,
   recordInbound,
   replayFor,
+  saveWorkflowWatch,
+  deleteWorkflowWatch,
+  loadWorkflowWatches,
   WORKFLOW_COMPLETE_MSG_PREFIX,
   type InboxMeta,
 } from "./inbox";
@@ -124,6 +127,42 @@ describe("backlogSessions — restart drain", () => {
     expect(backlogSessions(db, Date.now() - 60_000).map((s) => s.sessionKey)).toEqual([
       "thread:discord:1",
     ]); // cutoff in past → included
+    closeInbox(db);
+  });
+});
+
+describe("workflow_watches table — #55 (replaces the JSON watch store)", () => {
+  const watch = (chatId: string, startedAt: number) => ({
+    sessionKey: "thread:discord:1",
+    chatId,
+    runDir: "/Users/x/.claude/projects/-p/s/subagents/workflows/wf_1",
+    label: "research",
+    laneCwd: "/Users/x/proj",
+    startedAt,
+  });
+
+  test("save → load round-trips; upsert by chatId; delete removes", () => {
+    const db = openInbox(":memory:");
+    saveWorkflowWatch(db, watch("a", 1000));
+    saveWorkflowWatch(db, watch("b", 2000));
+    saveWorkflowWatch(db, { ...watch("a", 1500), label: undefined }); // upsert a
+    let got = loadWorkflowWatches(db, 0);
+    expect(got.map((w) => [w.chatId, w.startedAt]).sort()).toEqual([["a", 1500], ["b", 2000]]);
+    expect(got.find((w) => w.chatId === "a")?.label).toBeUndefined();
+    deleteWorkflowWatch(db, "a");
+    got = loadWorkflowWatches(db, 0);
+    expect(got.map((w) => w.chatId)).toEqual(["b"]);
+    closeInbox(db);
+  });
+
+  test("load drops watches older than the cutoff (true launch age)", () => {
+    const db = openInbox(":memory:");
+    saveWorkflowWatch(db, watch("old", 1000));
+    saveWorkflowWatch(db, watch("fresh", 90_000));
+    const got = loadWorkflowWatches(db, 50_000);
+    expect(got.map((w) => w.chatId)).toEqual(["fresh"]);
+    // the old row was deleted, not just filtered
+    expect(loadWorkflowWatches(db, 0).map((w) => w.chatId)).toEqual(["fresh"]);
     closeInbox(db);
   });
 });

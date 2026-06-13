@@ -53,17 +53,6 @@ export interface DiscordApiDeps {
    * network error and consumes the same retry budget.
    */
   timeoutMs?: number;
-  /**
-   * Whether re-sending this request is safe after a NETWORK error (fetch throw /
-   * timeout). Defaults to `method !== "POST"`: a POST that creates a message or
-   * thread may have LANDED with only the response lost (the AbortSignal.timeout
-   * firing mid-flight is the realistic case on a flaky link), so retrying would
-   * double-post (#44). GET/PUT/DELETE/PATCH are idempotent and retried. 429 (rate-
-   * limit) and 5xx are server RESPONSES and still retried for all methods. A
-   * genuinely-dropped POST is recovered at a higher layer (the broker's
-   * at-least-once inbox replay). Pass `true` to force-retry an idempotent POST.
-   */
-  idempotent?: boolean;
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -132,8 +121,12 @@ export async function discordApi<T>(
   const rng = deps.rng ?? Math.random;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
   // Non-idempotent (POST create) requests must not be re-sent on a NETWORK error
-  // — the request may have landed and only the response was lost (#44).
-  const idempotent = deps.idempotent ?? method.toUpperCase() !== "POST";
+  // (fetch throw / timeout): the request may have LANDED with only the response
+  // lost, so a retry double-posts a message / duplicate-creates a thread (#44).
+  // 429/5xx are server RESPONSES (the request demonstrably reached Discord's edge
+  // and was rejected) and stay retryable for all methods. A genuinely-dropped POST
+  // is recovered by the broker's at-least-once inbox replay.
+  const idempotent = method.toUpperCase() !== "POST";
 
   const backoffWithJitter = (att: number): number => {
     const raw = baseBackoff * 2 ** att;

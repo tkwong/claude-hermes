@@ -72,6 +72,14 @@ CREATE TABLE IF NOT EXISTS inbox (
   answered_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_replay ON inbox (session_key, state, seq);
+CREATE TABLE IF NOT EXISTS workflow_watches (
+  chat_id     TEXT    PRIMARY KEY,
+  session_key TEXT    NOT NULL,
+  run_dir     TEXT    NOT NULL,
+  label       TEXT,
+  lane_cwd    TEXT    NOT NULL,
+  started_at  INTEGER NOT NULL
+);
 `;
 
 /**
@@ -185,6 +193,56 @@ export function markAnswered(db: Database, seq: number): void {
      WHERE seq = ? AND state IN ('pending','delivered')`,
     [Date.now(), seq],
   );
+}
+
+// --- workflow-completion watches (#55) ---
+//
+// Active workflow watches live in the same broker DB as the inbox (one storage,
+// one format): a row per chat, written through on arm and deleted on genuine
+// completion, so a daemon restart mid-workflow can re-arm from here. started_at
+// is the ORIGINAL launch time and survives re-arms — the load cutoff measures
+// true workflow age, not per-boot age.
+
+export interface WorkflowWatchRow {
+  sessionKey: string;
+  chatId: string;
+  runDir: string;
+  label?: string;
+  laneCwd: string;
+  startedAt: number;
+}
+
+export function saveWorkflowWatch(db: Database, w: WorkflowWatchRow): void {
+  db.run(
+    `INSERT OR REPLACE INTO workflow_watches (chat_id, session_key, run_dir, label, lane_cwd, started_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [w.chatId, w.sessionKey, w.runDir, w.label ?? null, w.laneCwd, w.startedAt],
+  );
+}
+
+export function deleteWorkflowWatch(db: Database, chatId: string): void {
+  db.run(`DELETE FROM workflow_watches WHERE chat_id = ?`, [chatId]);
+}
+
+/** Watches younger than the cutoff (true launch age). Older rows are dropped (dead). */
+export function loadWorkflowWatches(db: Database, sinceMs: number): WorkflowWatchRow[] {
+  db.run(`DELETE FROM workflow_watches WHERE started_at < ?`, [sinceMs]);
+  const rows = db.query(`SELECT * FROM workflow_watches`).all() as Array<{
+    chat_id: string;
+    session_key: string;
+    run_dir: string;
+    label: string | null;
+    lane_cwd: string;
+    started_at: number;
+  }>;
+  return rows.map((r) => ({
+    sessionKey: r.session_key,
+    chatId: r.chat_id,
+    runDir: r.run_dir,
+    label: r.label ?? undefined,
+    laneCwd: r.lane_cwd,
+    startedAt: r.started_at,
+  }));
 }
 
 /**

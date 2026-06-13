@@ -522,14 +522,4 @@ describe("discordApi — #44 non-idempotent POST not retried", () => {
     expect(recorded.fetchCalls.length).toBe(2);
   });
 
-  test("idempotent:true forces a POST to retry a network error", async () => {
-    const { fetch, recorded } = makeFakeFetch([new Error("timeout"), jsonResponse(200, { id: "x" })]);
-    await discordApi("tok", "POST", "/x", { a: 1 }, {
-      fetch,
-      sleep: makeFakeSleep(recorded),
-      maxRetries: 3,
-      idempotent: true,
-    });
-    expect(recorded.fetchCalls.length).toBe(2);
-  });
 });

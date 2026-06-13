@@ -167,12 +167,10 @@ describe("watchWorkflow", () => {
 
     const c = collector();
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "deploy",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       now,
       pollMs: POLL,
       graceMs: 1000,
@@ -201,22 +199,17 @@ describe("watchWorkflow", () => {
     expect(c.posts.length).toBeGreaterThan(afterSecond);
   });
 
-  test("posts a ✅ final line on completion and stops (does not clearStatus)", async () => {
+  test("posts a ✅ final line on completion and stops", async () => {
     writeFileSync(journal, "");
     append("started", "a1");
     append("started", "a2");
 
-    let cleared = 0;
     const c = collector();
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "build",
       postProgress: c.postProgress,
-      clearStatus: () => {
-        cleared++;
-      },
       now,
       pollMs: POLL,
       graceMs: 1000,
@@ -235,8 +228,6 @@ describe("watchWorkflow", () => {
     const finals = c.texts().filter((t) => t.startsWith("✅ build"));
     expect(finals.length).toBe(1);
     expect(finals[0]).toContain("2 agents done");
-    // The lane's final reply clears the status, NOT the watcher.
-    expect(cleared).toBe(0);
 
     // After completion the watcher is stopped: further journal writes don't post.
     const postCount = c.posts.length;
@@ -252,12 +243,10 @@ describe("watchWorkflow", () => {
     const c = collector();
     clock = 0;
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "x",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       now,
       pollMs: POLL,
       graceMs: 1000,
@@ -274,12 +263,10 @@ describe("watchWorkflow", () => {
 
     const c = collector();
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir: badDir,
       label: "evil",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       now,
       pollMs: POLL,
       graceMs: 1000,
@@ -299,12 +286,10 @@ describe("watchWorkflow", () => {
     const c = collector();
     clock = 0;
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir, // exists, but no journal.jsonl written
       label: "ghost",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       now: () => clock,
       pollMs: POLL,
       graceMs: 50,
@@ -321,14 +306,12 @@ describe("watchWorkflow", () => {
     append("started", "a2");
 
     const c = collector();
-    const completions: Array<{ done: number; runDir: string; resultFile: string | null }> = [];
+    const completions: Array<{ done: number; runDir: string; resultFile: string }> = [];
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "build",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       onComplete: (info) => completions.push(info),
       now,
       pollMs: POLL,
@@ -364,14 +347,12 @@ describe("watchWorkflow", () => {
     append("result", "a1"); // 1/2 — and no result file ever written
 
     const c = collector();
-    const completions: Array<{ done: number; runDir: string; resultFile: string | null }> = [];
+    const completions: Array<{ done: number; runDir: string; resultFile: string }> = [];
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "slow",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       onComplete: (info) => completions.push(info),
       now,
       pollMs: POLL,
@@ -392,15 +373,13 @@ describe("watchWorkflow", () => {
     append("result", "a1");
     complete(); // result file already there
 
-    const completions: Array<{ done: number; runDir: string; resultFile: string | null }> = [];
+    const completions: Array<{ done: number; runDir: string; resultFile: string }> = [];
     const c = collector();
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "long",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       onComplete: (info) => completions.push(info),
       now,
       pollMs: POLL,
@@ -419,14 +398,12 @@ describe("watchWorkflow", () => {
     append("started", "a1");
 
     const c = collector();
-    const completions: Array<{ done: number; runDir: string; resultFile: string | null }> = [];
+    const completions: Array<{ done: number; runDir: string; resultFile: string }> = [];
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "x",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       onComplete: (info) => completions.push(info),
       now,
       pollMs: POLL,
@@ -448,12 +425,10 @@ describe("watchWorkflow", () => {
     const completions: Array<{ done: number }> = [];
     const c = collector();
     watcher = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir,
       label: "torn",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       onComplete: (info) => completions.push(info),
       now,
       pollMs: POLL,
@@ -470,37 +445,6 @@ describe("watchWorkflow", () => {
     complete();
     await ticks(POLL, 3);
     expect(completions.length).toBe(1);
-  });
-
-  test("FALLBACK: completes on done===launched stable when the result file can't be derived", async () => {
-    // A non-standard run dir (no .../subagents/workflows/<wfId>) → resultFileFor
-    // returns null → the watcher falls back to the done===launched heuristic.
-    const oddRun = join(proj, "oddRunDir");
-    mkdirSync(oddRun, { recursive: true });
-    const oddJournal = join(oddRun, "journal.jsonl");
-    writeFileSync(oddJournal, "");
-    appendFileSync(oddJournal, `${JSON.stringify({ type: "started", agentId: "a1" })}\n`);
-
-    const completions: Array<{ done: number; resultFile: string | null }> = [];
-    const c = collector();
-    watcher = watchWorkflow({
-      sessionKey: "wf",
-      chatId: "chan-A",
-      runDir: oddRun,
-      label: "odd",
-      postProgress: c.postProgress,
-      clearStatus: () => {},
-      onComplete: (info) => completions.push(info),
-      now,
-      pollMs: POLL,
-      graceMs: 1000,
-    });
-
-    await ticks(POLL); // 0/1
-    appendFileSync(oddJournal, `${JSON.stringify({ type: "result", agentId: "a1" })}\n`);
-    await ticks(POLL, 5); // changed poll + 2 stable polls → fallback completion
-    expect(completions.length).toBe(1);
-    expect(completions[0].resultFile).toBeNull();
   });
 
   test("watches the journal under a FORKED sibling session dir (phantom runDir passed)", async () => {
@@ -520,14 +464,12 @@ describe("watchWorkflow", () => {
     appendFileSync(forkJournal, `${JSON.stringify({ type: "started", agentId: "a1" })}\n`);
 
     const c = collector();
-    const completions: Array<{ done: number; runDir: string; resultFile: string | null }> = [];
+    const completions: Array<{ done: number; runDir: string; resultFile: string }> = [];
     const w = watchWorkflow({
-      sessionKey: "wf",
       chatId: "chan-A",
       runDir: laneDir, // phantom
       label: "forked",
       postProgress: c.postProgress,
-      clearStatus: () => {},
       onComplete: (info) => completions.push(info),
       now,
       pollMs: POLL,

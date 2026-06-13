@@ -165,33 +165,20 @@ let readyGuildIds: Set<string> | null = null;
 // Track known thread channel IDs and their parent channel IDs for multi-session support
 const knownThreads = new Map<string, { parentId: string }>();
 
-// The most recent message id a watched channel's workspace lane was handed
-// (channelId → messageId). Set when a non-thread guild message triggers the lane,
-// cleared on the turn-final reply. Used to detect when the message being answered
-// spawns a thread (see chatRedirect). NOTE: a second message in the same channel
-// OVERWRITES this (and clears any redirect — see noteChannelTurn), so the redirect
-// is best-effort: correct for the normal one-at-a-time case, and on a concurrent
-// burst it simply falls back to plain channel egress — it never misroutes the
-// other turn into the wrong thread.
-const channelTurnMsg = new Map<string, string>();
-
-// Egress redirect: sourceChannelId → targetThreadId. When a message a channel's
-// workspace lane is mid-answering spawns a thread (Discord makes the thread id ===
-// the root message id), the user has moved the conversation into that thread — so
-// the lane's in-flight progress/reply for THAT turn should land in the thread, not
-// keep posting into the parent channel (the "progress went to the channel" bug).
-// Set in the THREAD_CREATE handler (only when the threaded message === the channel's
-// current turn), applied in brokerReply/brokerProgress, cleared on the final reply.
-const chatRedirect = new Map<string, string>();
+// The turn a watched channel's workspace lane is currently answering: the message
+// id, plus (once that exact message becomes a thread root mid-turn) the thread the
+// egress should follow the user into. One entry per channel, replaced wholesale at
+// each new turn — so a stale redirect can't leak across turns BY CONSTRUCTION, and
+// on a concurrent same-channel burst the later message simply wins (the redirect is
+// best-effort: it falls back to plain channel egress, never misroutes into a wrong
+// thread). Why redirect at all: Discord makes a thread's id === its root message
+// id; when the message being answered spawns a thread, the user has moved there,
+// so the in-flight progress/reply should land in the thread, not the channel.
+const channelTurn = new Map<string, { msgId: string; thread?: string }>();
 
 /** Record the message a channel's workspace lane is now answering (for redirect). */
 export function noteChannelTurn(channelId: string, messageId: string): void {
-  // A NEW turn for this channel retires any redirect left over from a prior turn
-  // that never sent its final reply (e.g. the lane errored after THREAD_CREATE) —
-  // without this, the stale redirect would misroute this fresh turn into the old
-  // thread.
-  chatRedirect.delete(channelId);
-  channelTurnMsg.set(channelId, messageId);
+  channelTurn.set(channelId, { msgId: messageId });
 }
 
 /**
@@ -202,23 +189,23 @@ export function noteChannelTurn(channelId: string, messageId: string): void {
  * Returns true iff a redirect was installed.
  */
 export function maybeRedirectThreadedTurn(parentId: string, threadId: string): boolean {
-  if (channelTurnMsg.get(parentId) !== threadId) return false;
+  const turn = channelTurn.get(parentId);
+  if (turn?.msgId !== threadId) return false;
   // Clear the stray PARENT-channel status FIRST (before the redirect is installed,
   // so clearBrokerStatus resolves to the parent, not the thread), then redirect.
   clearBrokerStatus(parentId);
-  chatRedirect.set(parentId, threadId);
+  turn.thread = threadId;
   return true;
 }
 
-/** Drop a channel's egress redirect + in-flight turn marker (turn-final reply). */
+/** Drop a channel's turn marker + any redirect (turn-final reply). */
 export function clearChatRedirect(chatId: string): void {
-  chatRedirect.delete(chatId);
-  channelTurnMsg.delete(chatId);
+  channelTurn.delete(chatId);
 }
 
 /** Resolve where egress for `chatId` should actually go (thread, if redirected). */
 function redirectTarget(chatId: string): string {
-  return chatRedirect.get(chatId) ?? chatId;
+  return channelTurn.get(chatId)?.thread ?? chatId;
 }
 
 // Threads whose MESSAGE_CREATE we've subscribed THIS gateway connection to via
@@ -649,23 +636,6 @@ async function verifyDmChannel(
 }
 
 /**
- * Shared egress gate for every broker→Discord text path (`reply`, `progress`).
- * Throws an `allowlist`-tagged error (ipc.ts regex-matches /allowlist/i for the
- * ack) unless `chatId` is a destination this lane may write to:
- *
- *   1. Allowlist: union of `channelDirectories` keys + `listenChannels` + any
- *      known thread channel + any verified DM channel (see knownDMs above).
- *   2. Ownership: the replying `sessionKey` must own `chatId` — a thread accepts
- *      its own lane (threadKey) OR its parent channel's workspace lane (so a
- *      channel session that just created a thread can post into it); a plain
- *      channel or DM is owned only by its workspace lane.
- *
- * Every broker egress callback MUST run this before touching the Discord API —
- * a lane is an interactive Claude session fed untrusted content, so an ungated
- * path is an exfiltration primitive (the worst a gated lane can reach is a DM
- * with an already-allowlisted user).
- */
-/**
  * Pure allowlist + ownership decision for broker egress (the async DM check is
  * layered on separately by assertBrokerEgressAllowed). Extracted so the
  * security-critical logic is unit-testable.
@@ -700,6 +670,14 @@ export function egressDecision(args: {
   return { allowedNonDm, ownerKeys };
 }
 
+/**
+ * Shared egress gate for every broker→Discord text path (`reply`, `progress`):
+ * egressDecision's allowlist+ownership, plus the async verified-DM check. Throws
+ * an `allowlist`-tagged error (ipc.ts regex-matches /allowlist/i for the ack).
+ * Every broker egress callback MUST run this before touching the Discord API —
+ * a lane is an interactive Claude session fed untrusted content, so an ungated
+ * path is an exfiltration primitive.
+ */
 async function assertBrokerEgressAllowed(
   caller: string,
   sessionKey: string,
@@ -756,18 +734,13 @@ export async function brokerReply(
   // parent-channel message, which is invalid inside the thread → drop it.
   const target = redirectTarget(chatId);
   const replyRef = target === chatId ? replyTo : undefined;
+  const send = (text2: string) => sendMessage(config.token, target, text2, undefined, replyRef);
   // Outbound files (multipart). On partial failure, tell the user which were dropped.
   if (files && files.length > 0) {
     try {
       const { skipped } = await sendFilesToChannel(config.token, target, cleanedText, files, replyRef);
       if (skipped.length > 0) {
-        await sendMessage(
-          config.token,
-          target,
-          `⚠️ Couldn't attach: ${skipped.join(", ")}`,
-          undefined,
-          replyRef,
-        );
+        await send(`⚠️ Couldn't attach: ${skipped.join(", ")}`);
       }
       return;
     } catch (err) {
@@ -777,15 +750,13 @@ export async function brokerReply(
       console.error(
         `[Discord] broker file upload failed, falling back to text reply: ${err instanceof Error ? err.message : err}`,
       );
-      if (cleanedText.trim()) {
-        await sendMessage(config.token, target, cleanedText, undefined, replyRef);
-      }
-      await sendMessage(config.token, target, "⚠️ Couldn't attach the file(s).", undefined, replyRef);
+      if (cleanedText.trim()) await send(cleanedText);
+      await send("⚠️ Couldn't attach the file(s).");
       return;
     }
   }
   // `reply_to` → native Discord reply reference (a quote of that message).
-  await sendMessage(config.token, target, cleanedText, undefined, replyRef);
+  await send(cleanedText);
 }
 
 /**
@@ -1141,7 +1112,7 @@ export function allInboundAttachments(message: {
  * fetched from Discord pile up in the inbox dir forever otherwise (#13). Best-
  * effort: a missing dir or a racing unlink is ignored. Returns the count removed.
  */
-export async function pruneOldAttachments(maxAgeMs: number, now: number = Date.now()): Promise<number> {
+export async function pruneOldAttachments(maxAgeMs: number): Promise<number> {
   const dir = discordInboxDir();
   let entries: string[];
   try {
@@ -1149,6 +1120,7 @@ export async function pruneOldAttachments(maxAgeMs: number, now: number = Date.n
   } catch {
     return 0; // dir not created yet
   }
+  const now = Date.now();
   let removed = 0;
   for (const name of entries) {
     const p = join(dir, name);

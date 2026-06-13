@@ -23,7 +23,7 @@
  * arbitrary files. `watchWorkflow` refuses any runDir that doesn't resolve to an
  * absolute path UNDER ~/.claude/projects (a real Workflow transcript dir).
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 
@@ -58,20 +58,27 @@ export function isAllowedRunDir(runDir: string): boolean {
  * dir (a child of projectsRoot), so it can't escape the sandbox; callers still
  * gate the PASSED dir via isAllowedRunDir before calling this.
  */
+/** Split an absolute run dir `<sessionDir>/subagents/workflows/<wfId>` into its parts. */
+function splitRunDir(abs: string): { sessionDir: string; wfId: string } | null {
+  const marker = `${sep}subagents${sep}workflows${sep}`;
+  const idx = abs.indexOf(marker);
+  if (idx < 0) return null;
+  const sessionDir = abs.slice(0, idx);
+  const wfId = abs.slice(idx + marker.length).split(sep)[0];
+  return wfId ? { sessionDir, wfId } : null;
+}
+
 export function resolveRunDir(runDir: string): string {
   const abs = resolve(runDir);
   if (existsSync(join(abs, "journal.jsonl"))) return abs;
-  const marker = `${sep}subagents${sep}workflows${sep}`;
-  const idx = abs.indexOf(marker);
-  if (idx < 0) return abs;
-  const sessionDir = abs.slice(0, idx); // <projectsRoot>/<project>/<sessionId>
-  const wfId = abs.slice(idx + marker.length).split(sep)[0]; // <wfId>
-  const projectDir = dirname(sessionDir); // <projectsRoot>/<project>
+  const parts = splitRunDir(abs);
+  if (!parts) return abs;
+  const projectDir = dirname(parts.sessionDir); // <projectsRoot>/<project>
   // Guard: projectDir must be a real project dir strictly under projectsRoot.
-  if (!wfId || !projectDir.startsWith(projectsRoot() + sep)) return abs;
+  if (!projectDir.startsWith(projectsRoot() + sep)) return abs;
   try {
     for (const entry of readdirSync(projectDir)) {
-      const cand = join(projectDir, entry, "subagents", "workflows", wfId);
+      const cand = join(projectDir, entry, "subagents", "workflows", parts.wfId);
       if (existsSync(join(cand, "journal.jsonl"))) return cand;
     }
   } catch {
@@ -94,37 +101,22 @@ export function resolveRunDir(runDir: string): string {
  * the result file is `<sessionDir>/workflows/<wfId>.json`.
  */
 export function resultFileFor(resolvedRunDir: string): string | null {
-  const abs = resolve(resolvedRunDir);
-  const marker = `${sep}subagents${sep}workflows${sep}`;
-  const idx = abs.indexOf(marker);
-  if (idx < 0) return null;
-  const sessionDir = abs.slice(0, idx);
-  const wfId = abs.slice(idx + marker.length).split(sep)[0];
-  if (!wfId) return null;
-  return join(sessionDir, "workflows", `${wfId}.json`);
+  const parts = splitRunDir(resolve(resolvedRunDir));
+  return parts ? join(parts.sessionDir, "workflows", `${parts.wfId}.json`) : null;
 }
 
 /**
- * True iff the aggregated result file is fully written and parseable — the
- * runtime appends it live, so a poll can catch it half-written (size>0 but torn
- * JSON). Requiring a successful JSON.parse with a `status`/`result` key means we
- * only declare completion once the file is whole, so the lane never reads garbage.
- * A torn read just returns false and we re-poll.
+ * True iff the aggregated result file is fully written and parseable — a poll can
+ * catch it half-written (torn JSON). A successful JSON.parse with a
+ * `status`/`result` key means the file is whole; a torn read returns false and we
+ * re-poll, so the lane never gets pointed at garbage.
  */
-function resultFileReady(path: string | null): boolean {
-  if (!path) return false;
-  let raw: string;
+function resultFileReady(path: string): boolean {
   try {
-    if (statSync(path).size === 0) return false;
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return false;
-  }
-  try {
-    const obj = JSON.parse(raw) as Record<string, unknown>;
+    const obj = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
     return !!obj && typeof obj === "object" && ("result" in obj || "status" in obj);
   } catch {
-    return false; // half-written / torn — re-poll
+    return false; // missing / half-written — re-poll
   }
 }
 
@@ -177,7 +169,6 @@ export function formatElapsed(ms: number): string {
 }
 
 export interface WatchWorkflowOptions {
-  sessionKey: string;
   chatId: string;
   /** The Workflow "Transcript dir" — MUST be under ~/.claude/projects. */
   runDir: string;
@@ -185,18 +176,21 @@ export interface WatchWorkflowOptions {
   label?: string;
   /** Post/edit the chat's live status line (the broker's editable egress). */
   postProgress: (chatId: string, text: string) => void | Promise<void>;
-  /** Clear the chat's status line (unused on normal completion — see below). */
-  clearStatus: (chatId: string) => void;
   /**
    * Fired EXACTLY ONCE on GENUINE completion — keyed on the runtime writing the
    * `<sessionDir>/workflows/<wfId>.json` result file (a definitive terminal
    * signal). NOT fired on the hard cap or a vanished journal: those are ambiguous
    * and firing would inject a premature "synthesize your result" prompt before
    * the result exists. `runDir` is the RESOLVED dir holding the journal;
-   * `resultFile` is the aggregated result file (its `.result` is the synthesis
-   * source) — null only if the run dir had an unexpected shape.
+   * `resultFile` is the aggregated result file (its `.result` is the synthesis source).
    */
-  onComplete?: (info: { done: number; runDir: string; resultFile: string | null }) => void;
+  onComplete?: (info: { done: number; runDir: string; resultFile: string }) => void;
+  /**
+   * When the workflow was originally launched (epoch ms). A boot RE-ARM passes the
+   * persisted original so the hard cap + elapsed display measure TRUE workflow age
+   * across restarts, not per-boot age. Defaults to now.
+   */
+  startedAt?: number;
   /** Injectable clock (tests). */
   now?: () => number;
   /** Poll cadence; default ~4s. */
@@ -224,32 +218,28 @@ const DEFAULT_HARD_CAP_MS = 4 * 60 * 60_000;
 /**
  * Tail `<runDir>/journal.jsonl` and relay "N/K agents done · elapsed" to the
  * chat's live status line. De-dupes (only posts when the numbers change). Stops
- * — leaving a final ✅ line — when the workflow completes (done===launched>0,
- * stable for one extra poll), the hard cap elapses, or the file disappears.
+ * — leaving a final ✅ line — when the result file appears, or quietly on the
+ * hard cap / a vanished journal.
  *
- * It does NOT clearStatus on completion: the lane's own final `reply` clears the
- * status via the existing egress path, and the ✅ line is a useful last frame
- * until then. Returns a stop() handle (e.g. for broker shutdown / supersede).
+ * It does NOT clear the chat status line on completion: the lane's own final
+ * `reply` clears it via the existing egress path, and the ✅ line is a useful
+ * last frame until then. Returns a stop() handle (broker shutdown / supersede).
  */
 export function watchWorkflow(opts: WatchWorkflowOptions): WorkflowWatcher {
   const {
-    sessionKey,
     chatId,
     runDir,
     label,
     postProgress,
-    clearStatus,
     onComplete,
     now = () => Date.now(),
     pollMs = DEFAULT_POLL_MS,
     graceMs = DEFAULT_GRACE_MS,
     hardCapMs = DEFAULT_HARD_CAP_MS,
   } = opts;
-  void clearStatus; // intentionally not called on completion (see doc above)
-  void sessionKey; // carried for log context / future platform routing
 
   const name = (label ?? "Workflow").trim() || "Workflow";
-  const startedAt = now();
+  const startedAt = opts.startedAt ?? now();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -273,12 +263,6 @@ export function watchWorkflow(opts: WatchWorkflowOptions): WorkflowWatcher {
   // De-dupe state: only post when (done, launched) changes.
   let lastDone = -1;
   let lastLaunched = -1;
-  // FALLBACK completion counter, used ONLY when resultFile can't be derived (a
-  // non-standard run-dir shape): without the terminal result-file signal we fall
-  // back to the old "done===launched stable for 2 polls" heuristic so a real-but-
-  // odd workflow still completes instead of never firing.
-  let stableCompletePolls = 0;
-  const FALLBACK_STABLE_POLLS = 2;
 
   function elapsed(): string {
     return formatElapsed(now() - startedAt);
@@ -298,28 +282,16 @@ export function watchWorkflow(opts: WatchWorkflowOptions): WorkflowWatcher {
    * onComplete EXACTLY once (stop() below blocks re-entry; the broker also dedups
    * on a deterministic id), stop.
    */
-  function finishComplete(done: number): void {
+  function finishComplete(done: number, readyResultFile: string): void {
     if (stopped) return;
     void Promise.resolve(postProgress(chatId, `✅ ${name} · ${done} agents done · ${elapsed()}`)).catch(
       () => {},
     );
     try {
-      onComplete?.({ done, runDir: resolvedRunDir, resultFile });
+      onComplete?.({ done, runDir: resolvedRunDir, resultFile: readyResultFile });
     } catch {
       // A throwing completion callback must not tear down the watcher.
     }
-    stop();
-  }
-
-  /**
-   * AMBIGUOUS stop (hard cap / vanished journal): stop watching, optionally post a
-   * note, but NEVER signal completion — the workflow may still be running, and an
-   * injected synthesis prompt now would be premature AND would dedup-block the
-   * real completion.
-   */
-  function capStop(note?: string): void {
-    if (stopped) return;
-    if (note) void Promise.resolve(postProgress(chatId, note)).catch(() => {});
     stop();
   }
 
@@ -342,8 +314,8 @@ export function watchWorkflow(opts: WatchWorkflowOptions): WorkflowWatcher {
     // workflow script returns — a definitive terminal signal, immune to the
     // between-phases `done===launched` false-positive. Check it FIRST (even past
     // the hard cap) so a long-but-finished workflow still injects its result.
-    if (resultFileReady(resultFile)) {
-      finishComplete(readCounts(journalPath)?.done ?? Math.max(lastDone, 0));
+    if (resultFile !== null && resultFileReady(resultFile)) {
+      finishComplete(readCounts(journalPath)?.done ?? Math.max(lastDone, 0), resultFile);
       return;
     }
 
@@ -359,34 +331,26 @@ export function watchWorkflow(opts: WatchWorkflowOptions): WorkflowWatcher {
     }
 
     // Hard cap: a runaway / never-completing workflow can't pin a watcher forever.
-    // Stop live updates but DO NOT signal completion (ambiguous — see capStop).
+    // Stop live updates but NEVER signal completion here — the workflow may still
+    // be running, and a premature synthesis injection would dedup-block the real
+    // completion. The result-file check above still wins if it finished.
     if (now() - startedAt >= hardCapMs) {
-      capStop(`⌛ ${name} · still running after ${elapsed()} (stopped live updates)`);
+      void Promise.resolve(
+        postProgress(chatId, `⌛ ${name} · still running after ${elapsed()} (stopped live updates)`),
+      ).catch(() => {});
+      stop();
       return;
     }
 
     // Live progress from the journal (the result file isn't there yet). Only post
     // when the (done, launched) counts change, so unchanged polls don't spam.
     const counts = readCounts(journalPath);
-    if (counts) {
-      const { done, launched } = counts;
-      if (done !== lastDone || launched !== lastLaunched) {
-        lastDone = done;
-        lastLaunched = launched;
-        stableCompletePolls = 0; // any change resets the fallback stability counter
-        void Promise.resolve(
-          postProgress(chatId, `🔬 ${name} · ${done}/${launched} agents done · ${elapsed()}`),
-        ).catch(() => {});
-      } else if (resultFile === null && launched > 0 && done === launched) {
-        // FALLBACK only (no derivable result file): require done===launched stable
-        // for a couple of polls before completing, so an inter-phase lull isn't
-        // mistaken for the end. Standard workflows never reach here (resultFile set).
-        stableCompletePolls++;
-        if (stableCompletePolls >= FALLBACK_STABLE_POLLS) {
-          finishComplete(done);
-          return;
-        }
-      }
+    if (counts && (counts.done !== lastDone || counts.launched !== lastLaunched)) {
+      lastDone = counts.done;
+      lastLaunched = counts.launched;
+      void Promise.resolve(
+        postProgress(chatId, `🔬 ${name} · ${counts.done}/${counts.launched} agents done · ${elapsed()}`),
+      ).catch(() => {});
     }
     arm();
   }
