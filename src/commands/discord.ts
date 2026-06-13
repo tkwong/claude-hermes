@@ -1068,10 +1068,17 @@ function extractReactionDirective(text: string): { cleanedText: string; reaction
 async function joinThreadForGateway(token: string, threadId: string): Promise<void> {
   if (joinedThreads.has(threadId)) return;
   try {
-    await discordApi(token, "PUT", `/channels/${threadId}/thread-members/@me`);
+    // maxRetries:0 — the /thread-members route is tightly rate-limited; a workspace
+    // with dozens of threads will 429 some joins. Retrying amplifies the storm
+    // (4x per join) and floods the logs. A 429 is NOT an error here: the 120s
+    // reconcile retries it once the bucket clears. Only log the unexpected.
+    await discordApi(token, "PUT", `/channels/${threadId}/thread-members/@me`, undefined, {
+      maxRetries: 0,
+    });
     joinedThreads.add(threadId);
   } catch (err) {
-    console.error(`[Discord] Failed to self-join thread ${threadId} for gateway delivery: ${err}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes("429")) console.error(`[Discord] Failed to self-join thread ${threadId}: ${msg}`);
   }
 }
 
@@ -1141,26 +1148,28 @@ async function rejoinThreads(token: string): Promise<void> {
   let n = 0;
   let first = true;
   for (const threadId of ids) {
-    // Already subscribed on THIS connection (e.g. a RESUME kept the session, or a
-    // prior reconcile already joined it) — don't re-PUT.
     if (joinedThreads.has(threadId)) continue;
-    // Pace the PUT burst: a workspace with dozens of threads would fire 40+
-    // /thread-members/@me PUTs back-to-back and trip Discord's per-route rate
-    // limit (429), so some threads failed to subscribe and went deaf. ~5/s keeps
-    // the whole rejoin well under the bucket. (reconcileGuildThreads mops up any
-    // that still fail on the next 120s sweep.)
+    // Pace the burst so the whole rejoin stays under Discord's tight per-route
+    // bucket; joinThreadForGateway itself skips (no retry, no log) on a 429, and
+    // the 120s reconcile mops up any that still fail. ~5/s.
     if (!first) await new Promise((r) => setTimeout(r, 200));
     first = false;
-    try {
-      await discordApi(token, "PUT", `/channels/${threadId}/thread-members/@me`);
-      joinedThreads.add(threadId);
-      if (!knownThreads.has(threadId)) {
-        const ch = await discordApi<{ parent_id?: string }>(token, "GET", `/channels/${threadId}`);
+    await joinThreadForGateway(token, threadId);
+    if (!joinedThreads.has(threadId)) continue; // 429'd — reconcile retries later
+    n++;
+    if (!knownThreads.has(threadId)) {
+      try {
+        const ch = await discordApi<{ parent_id?: string }>(
+          token,
+          "GET",
+          `/channels/${threadId}`,
+          undefined,
+          { maxRetries: 0 },
+        );
         if (ch.parent_id) knownThreads.set(threadId, { parentId: ch.parent_id });
+      } catch {
+        /* best-effort parent backfill */
       }
-      n++;
-    } catch (err) {
-      console.error(`[Discord] Failed to rejoin thread ${threadId}: ${err}`);
     }
   }
   if (n > 0) console.log(`[Discord] Rejoined ${n} thread(s) (persisted + knownThreads)`);
