@@ -17,6 +17,7 @@ import {
   registerTriggeredChannel,
   sendMessage,
   sendReaction,
+  snowflakeAt,
 } from "./discord";
 
 // PL-2: sendReaction should route through discordApi() so that a Discord 429
@@ -759,5 +760,25 @@ describe("egressDecision — #28 thread ownership", () => {
     });
     expect(d.allowedNonDm).toBe(true);
     expect(d.ownerKeys).toEqual(["workspace:mapped"]);
+  });
+});
+
+// #18: snowflakeAt builds an `after=` cursor whose embedded timestamp is epochMs.
+describe("snowflakeAt — #18 backfill cursor", () => {
+  const DISCORD_EPOCH = 1420070400000n;
+  const tsOf = (snowflake: string) => Number((BigInt(snowflake) >> 22n) + DISCORD_EPOCH);
+
+  test("round-trips a timestamp through the snowflake encoding", () => {
+    const ms = 1781245321161; // an arbitrary real epoch-ms
+    expect(tsOf(snowflakeAt(ms))).toBe(ms);
+  });
+
+  test("clamps pre-Discord-epoch timestamps to zero (never negative)", () => {
+    expect(snowflakeAt(0)).toBe("0");
+    expect(BigInt(snowflakeAt(1)) >= 0n).toBe(true);
+  });
+
+  test("orders correctly: a later timestamp yields a larger snowflake", () => {
+    expect(BigInt(snowflakeAt(2_000_000_000_000)) > BigInt(snowflakeAt(1_999_999_999_999))).toBe(true);
   });
 });

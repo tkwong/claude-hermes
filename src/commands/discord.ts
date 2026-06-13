@@ -221,6 +221,95 @@ const joinedThreads = new Set<string>();
 let threadReconcileTimer: ReturnType<typeof setInterval> | null = null;
 const THREAD_RECONCILE_INTERVAL_MS = 120_000;
 
+// --- Gateway-gap backfill (#18) ---
+//
+// Messages sent while the daemon is DOWN (deploy restart, crash) or during a
+// non-resumable gateway gap never reach MESSAGE_CREATE — without a REST sweep
+// they are lost forever. The recovery is deliberately simple: a heartbeat-driven
+// "last alive" timestamp on disk, and on the first GUILD_CREATE of a FRESH
+// IDENTIFY (a resume replays missed events by itself) one GET
+// /channels/{id}/messages?after=<snowflake(lastAlive)> per watched channel/thread,
+// feeding any allowlisted-author messages through the normal handleMessageCreate
+// path. The inbox's discord_msg_id dedup makes boundary overlaps a no-op.
+// DM channels can't be enumerated via REST, so DM messages during a gap stay
+// lost — acceptable for a personal single-server deployment.
+let needsGatewayBackfill = false;
+const BACKFILL_MAX_WINDOW_MS = 2 * 60 * 60_000; // don't reply to ancient messages
+const BACKFILL_SKEW_MS = 60_000; // heartbeat granularity overlap
+
+function gatewayAlivePath(): string {
+  return join(hermesDir(), "gateway-last-alive.json");
+}
+
+/** Best-effort heartbeat-cadence record of "the gateway was alive at ts". */
+function recordGatewayAlive(): void {
+  void writeFile(gatewayAlivePath(), JSON.stringify({ ts: Date.now() }), "utf8").catch(() => {});
+}
+
+async function readGatewayAlive(): Promise<number | null> {
+  try {
+    const { ts } = JSON.parse(await readFile(gatewayAlivePath(), "utf8")) as { ts?: number };
+    return typeof ts === "number" ? ts : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Discord snowflake whose timestamp is `epochMs` — for `after=` queries. */
+export function snowflakeAt(epochMs: number): string {
+  const DISCORD_EPOCH = 1420070400000n;
+  const ms = BigInt(Math.max(epochMs, 1420070400000));
+  return ((ms - DISCORD_EPOCH) << 22n).toString();
+}
+
+/**
+ * One-shot REST sweep for messages missed during a gateway gap. Runs on the first
+ * GUILD_CREATE after a fresh IDENTIFY (knownThreads is populated by then).
+ */
+async function backfillMissedMessages(token: string): Promise<void> {
+  const lastAlive = await readGatewayAlive();
+  if (lastAlive === null) return; // first boot — nothing to recover
+  const from = Math.max(lastAlive - BACKFILL_SKEW_MS, Date.now() - BACKFILL_MAX_WINDOW_MS);
+  const after = snowflakeAt(from);
+  const cfg = getSettings().discord;
+
+  // Watched channels + threads under watched parents (populated by GUILD_CREATE).
+  const channels = new Set<string>([
+    ...cfg.listenChannels,
+    ...Object.keys(cfg.channelDirectories ?? {}),
+  ]);
+  for (const [id, info] of knownThreads) {
+    if (channels.has(info.parentId)) channels.add(id);
+  }
+
+  let found = 0;
+  for (const channelId of channels) {
+    let msgs: DiscordMessage[];
+    try {
+      msgs = await discordApi<DiscordMessage[]>(
+        token,
+        "GET",
+        `/channels/${channelId}/messages?after=${after}&limit=50`,
+      );
+    } catch {
+      continue; // channel gone / no permission — skip quietly
+    }
+    const missed = msgs
+      .filter((m) => !m.author?.bot && cfg.allowedUserIds.includes(m.author?.id ?? ""))
+      .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+    for (const m of missed) {
+      found++;
+      // The normal inbound path; the inbox dedup makes already-seen ids a no-op.
+      await handleMessageCreate(token, m).catch((err) =>
+        console.error(
+          `[Discord] backfill handle failed for ${m.id}: ${err instanceof Error ? err.message : err}`,
+        ),
+      );
+    }
+  }
+  if (found > 0) console.log(`[Discord] gateway-gap backfill: recovered ${found} missed message(s)`);
+}
+
 // DM channels VERIFIED this boot. A DM channel id never appears in
 // channelDirectories / listenChannels, so broker egress needs its own record of
 // which chat_ids are DMs we may reply to. Populated only by verifyDmChannel
@@ -2048,6 +2137,9 @@ function sendWs(data: unknown): void {
 function sendHeartbeat(): void {
   sendWs({ op: GatewayOp.HEARTBEAT, d: lastSequence });
   heartbeatAcked = false;
+  // Heartbeat-cadence "gateway alive" marker — the backfill window starts here
+  // after a restart (#18).
+  recordGatewayAlive();
 }
 
 function startHeartbeat(): void {
@@ -2150,6 +2242,9 @@ function sendIdentify(token: string): void {
   // otherwise threads go deaf after a full reconnect. (RESUME keeps subscriptions
   // and goes through sendResume, not here, so it's not cleared on resume.)
   joinedThreads.clear();
+  // Fresh IDENTIFY = the gateway did NOT replay missed events (a resume would) —
+  // sweep for messages sent during the gap once GUILD_CREATE fills knownThreads.
+  needsGatewayBackfill = true;
   sendWs({
     op: GatewayOp.IDENTIFY,
     d: {
@@ -2251,6 +2346,14 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       handleGuildCreate(token, data).catch((err) =>
         console.error(`[Discord] GUILD_CREATE unhandled: ${err}`),
       );
+      // Recover messages sent during the gateway gap (#18) — once per fresh
+      // IDENTIFY, after knownThreads has this guild's active threads.
+      if (needsGatewayBackfill) {
+        needsGatewayBackfill = false;
+        backfillMissedMessages(token).catch((err) =>
+          console.error(`[Discord] gateway-gap backfill failed: ${err instanceof Error ? err.message : err}`),
+        );
+      }
       break;
 
     case "THREAD_CREATE":
