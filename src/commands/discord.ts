@@ -176,6 +176,19 @@ const knownThreads = new Map<string, { parentId: string }>();
 // so the in-flight progress/reply should land in the thread, not the channel.
 const channelTurn = new Map<string, { msgId: string; thread?: string }>();
 
+/**
+ * Drop the per-boot authorization caches (verified DMs, triggered channels).
+ * Called by the settings hot-reload when `discord.allowedUserIds` changes —
+ * without this, a revoked user's DM channel and every channel they triggered
+ * stay writable by lanes until the daemon restarts (#26). Entries rebuild
+ * naturally on the next authorized inbound / channel lookup.
+ */
+export function clearDiscordAuthCaches(): void {
+  knownDMs.clear();
+  rejectedDMs.clear();
+  triggeredChannels.clear();
+}
+
 /** Record the message a channel's workspace lane is now answering (for redirect). */
 export function noteChannelTurn(channelId: string, messageId: string): void {
   channelTurn.set(channelId, { msgId: messageId });

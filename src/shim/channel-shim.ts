@@ -358,7 +358,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 const CHANNEL_READY_GRACE_MS = Number(process.env.HERMES_CHANNEL_READY_GRACE_MS ?? "4000");
 const CHANNEL_READY_FALLBACK_MS = Number(process.env.HERMES_CHANNEL_READY_FALLBACK_MS ?? "20000");
 let channelReady = false;
-const pendingEmissions: Array<{ content: string; meta: Record<string, unknown> }> = [];
+// `seq` rides along so the broker ack can be DEFERRED until the emission is
+// actually flushed to claude (#11): a buffered-only inbound must NOT be acked —
+// if this process dies before claude is ready, the row stays `pending` and the
+// broker's hello replay redelivers it to the next shim instead of stranding.
+const pendingEmissions: Array<{ content: string; meta: Record<string, unknown>; seq?: number }> = [];
 
 function doEmit(content: string, meta: Record<string, unknown>): void {
   // Inbound -> the ONE parent Claude session. Fire-and-forget per channels-reference.
@@ -376,7 +380,11 @@ function markChannelReady(why: string): void {
     );
   }
   const drained = pendingEmissions.splice(0, pendingEmissions.length);
-  for (const e of drained) doEmit(e.content, e.meta);
+  for (const e of drained) {
+    doEmit(e.content, e.meta);
+    // Flushed to claude → NOW it's truthfully delivered (#11).
+    if (e.seq !== undefined) writeFrame({ type: "inbound_ack", sessionKey: SESSION_KEY, seq: e.seq });
+  }
 }
 
 // Claude finished the MCP initialize handshake → it has registered the channel
@@ -723,15 +731,22 @@ function handleFrame(msg: Record<string, unknown>): void {
       const chatId = typeof meta.chat_id === "string" ? meta.chat_id : undefined;
       // Dedup broker->session emission by high-water mark: a row delivered live
       // and then replayed (e.g. shim dropped before acking, reconnected) must
-      // NOT be shown to Claude twice. We still ack so the broker can mark it
-      // delivered + resolve awaitDelivered (the ack is idempotent).
+      // NOT be shown to Claude twice.
       const alreadyEmitted = seq !== undefined && seq <= maxEmittedSeq;
       if (!alreadyEmitted) {
         if (chatId !== undefined && seq !== undefined) trackInboundSeqFor(chatId, seq);
         if (seq !== undefined) maxEmittedSeq = seq;
+        if (!channelReady) {
+          // Claude hasn't registered the channel listener yet — buffer, and DEFER
+          // the ack until the flush actually emits it (#11). Acking a buffered-only
+          // inbound would mark the row delivered while claude may never see it.
+          pendingEmissions.push({ content, meta, seq });
+          break;
+        }
         emitInbound(content, meta);
       }
-      // Ack delivery so the broker marks the row delivered and resolves awaitDelivered.
+      // Emitted now (or a replay of one already emitted) → ack so the broker marks
+      // the row delivered and resolves awaitDelivered (idempotent on a re-ack).
       if (seq !== undefined) {
         writeFrame({ type: "inbound_ack", sessionKey: SESSION_KEY, seq });
       }

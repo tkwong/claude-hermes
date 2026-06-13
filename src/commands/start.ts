@@ -785,9 +785,11 @@ export async function start(args: string[] = []) {
       model: currentSettings.model,
       effort: currentSettings.effort,
       // Reap a lane after N min idle (config: discord.idleReapMinutes; 0 = off).
-      // Default OFF: the current idle-reap doesn't bump lastActivityAt during a
-      // running turn, so a non-zero default would SIGKILL a lane mid-long-turn
-      // (dropping the reply). Opt in explicitly once that's turn-aware.
+      // Safe to enable since #1: egress (reply/progress) bumps the activity clock
+      // so a long-running turn isn't killed, only live lanes are reaped (breaker
+      // bookkeeping survives), and the reap serializes through the lane queue.
+      // Still default-off — a reaped lane cold-starts (slow resume) on its next
+      // message, so enabling is a RAM-vs-latency tradeoff the operator picks.
       idleReapMs: (currentSettings.discord.idleReapMinutes ?? 0) * 60_000,
       // Wait this long for a fresh lane's hello before recycling it as a failed
       // boot (config: discord.connectTimeoutSeconds, default 120). Large-session
@@ -880,6 +882,8 @@ export async function start(args: string[] = []) {
     const ipc = await startBrokerIpc({
       inboxDb,
       onReply: async ({ sessionKey, chatId, text, replyTo, files, final }) => {
+        // Egress = the lane is mid-turn, not idle — keep the idle-reap away (#1).
+        supervisor.markActivity(sessionKey);
         // Turn done → remove the live status message BEFORE posting the answer, so
         // the user sees the answer land (not a stale "🔍 …" lingering above it).
         if (final) clearBrokerStatus(chatId);
@@ -901,7 +905,10 @@ export async function start(args: string[] = []) {
         clearBrokerStatus(chatId);
         startTyping(chatId);
       },
-      onProgress: ({ sessionKey, chatId, text }) => brokerProgress(sessionKey, chatId, text),
+      onProgress: ({ sessionKey, chatId, text }) => {
+        supervisor.markActivity(sessionKey); // mid-turn signal — see onReply (#1)
+        return brokerProgress(sessionKey, chatId, text);
+      },
       onCreateThread: async ({ sessionKey, parentChatId, name, seedText }) => {
         // The lane's reply is going into the new thread, not the parent channel,
         // so the parent's "typing…" indicator should stop now (the thread itself
@@ -1196,6 +1203,17 @@ export async function start(args: string[] = []) {
           currentSettings.security.allowedTools.join(",") ||
         newSettings.security.disallowedTools.join(",") !==
           currentSettings.security.disallowedTools.join(",");
+
+      // Discord allowlist changed → drop the per-boot auth caches so a revoked
+      // user's DM / triggered channels stop being writable immediately (#26).
+      if (
+        newSettings.discord.allowedUserIds.join(",") !==
+        currentSettings.discord.allowedUserIds.join(",")
+      ) {
+        console.log(`[${ts()}] Discord allowlist changed → clearing DM/trigger auth caches`);
+        const { clearDiscordAuthCaches } = await import("./discord");
+        clearDiscordAuthCaches();
+      }
 
       if (secChanged) {
         console.log(`[${ts()}] Security level changed → ${newSettings.security.level}`);

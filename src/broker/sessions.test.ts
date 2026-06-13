@@ -415,6 +415,49 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("idle-reap: egress activity (markActivity) defers the reap — a long turn isn't killed (#1)", async () => {
+    let clock = 1_000_000;
+    const { sup, live } = makeSup({
+      now: () => clock,
+      idleReapMs: 1000,
+      sweepIntervalMs: 15,
+    });
+    await sup.ensureSession("workspace:busy", "/tmp/p");
+    sup.markPong("workspace:busy");
+    const tmuxName = sup.get("workspace:busy")?.tmuxName ?? "";
+
+    // The lane is mid-turn: no new inbound, but it keeps posting progress/replies.
+    clock += 900;
+    sup.markActivity("workspace:busy"); // egress bump
+    clock += 900; // total 1800 > idleReapMs since INBOUND, but only 900 since egress
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sup.get("workspace:busy")?.state).toBe("live"); // NOT reaped
+    expect(live.has(tmuxName)).toBe(true);
+
+    // Once egress stops too, the reap proceeds.
+    clock += 1100;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sup.get("workspace:busy")).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  test("idle-reap: a non-live lane (spawning/backoff/breaker) is never reaped — bookkeeping survives (#1)", async () => {
+    let clock = 1_000_000;
+    const { sup } = makeSup({
+      now: () => clock,
+      idleReapMs: 1000,
+      sweepIntervalMs: 15,
+    });
+    await sup.ensureSession("workspace:cold", "/tmp/p");
+    // Never markPong → stays `spawning` (any non-live state must be exempt: a
+    // reap would registry.delete the entry and erase failure/breaker bookkeeping).
+    expect(sup.get("workspace:cold")?.state).toBe("spawning");
+    clock += 5000; // way past idleReapMs
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sup.get("workspace:cold")).toBeDefined(); // still tracked, not erased
+    await sup.shutdown();
+  });
+
   // Layer B (wedge self-heal): a lane whose shim lost the broker socket
   // reconnect-loops with a token the broker can't verify, so it never re-enters
   // the IPC heartbeat's `conns` set and is never pinged/recycled there. Its tmux

@@ -203,6 +203,13 @@ export interface SessionSupervisor {
   mintToken(sessionKey: string): string;
   verifyToken(sessionKey: string, token: string): boolean;
   markPong(sessionKey: string): void;
+  /**
+   * Bump the lane's activity clock from EGRESS (reply/progress) — a lane mid-way
+   * through a long turn is not idle even though no new inbound arrived, so the
+   * idle-reap must not kill it (#1). Deliberately NOT driven by pong: heartbeat
+   * pongs continue while truly idle, which would make the reap never fire.
+   */
+  markActivity(sessionKey: string): void;
   get(sessionKey: string): SessionEntry | undefined;
   list(): SessionEntry[];
   /**
@@ -954,6 +961,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (entry.state === "spawning") entry.state = "live";
   }
 
+  function markActivity(sessionKey: string): void {
+    const entry = registry.get(sessionKey);
+    if (entry) entry.lastActivityAt = now();
+  }
+
   function get(sessionKey: string): SessionEntry | undefined {
     return registry.get(sessionKey);
   }
@@ -994,12 +1006,22 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // outright (no respawn) and dropped from the registry; the next inbound
       // cold-starts it via ensureSession. Takes priority over the liveness checks
       // below (a long-idle lane shouldn't be recycled-then-reaped).
-      if (idleReapMs > 0 && now() - entry.lastActivityAt > idleReapMs) {
-        const idleMin = Math.round((now() - entry.lastActivityAt) / 60_000);
-        log(`sweep: reaping idle lane ${entry.sessionKey} (idle ${idleMin}m) — tmux killed, will cold-start on next message`);
-        if (tmuxHasSession(entry.tmuxName)) tmuxKillSession(entry.tmuxName);
-        registry.delete(entry.sessionKey);
-        void persist().catch(() => undefined);
+      // Only a LIVE lane is reapable: reaping a breaker-open/backoff lane would
+      // erase its failure bookkeeping and let the next inbound cold-start a
+      // poisoned lane past the cooldown (#1). The body runs through enqueueLane
+      // so it can't interleave with a queued ensureSession/recycleSession, with a
+      // re-check inside (an inbound may have arrived while queued).
+      if (idleReapMs > 0 && entry.state === "live" && now() - entry.lastActivityAt > idleReapMs) {
+        const reapKey = entry.sessionKey;
+        void enqueueLane(reapKey, async () => {
+          const e = registry.get(reapKey);
+          if (!e || e.state !== "live" || now() - e.lastActivityAt <= idleReapMs) return;
+          const idleMin = Math.round((now() - e.lastActivityAt) / 60_000);
+          log(`sweep: reaping idle lane ${reapKey} (idle ${idleMin}m) — tmux killed, will cold-start on next message`);
+          if (tmuxHasSession(e.tmuxName)) tmuxKillSession(e.tmuxName);
+          registry.delete(reapKey);
+          await persist();
+        });
         continue;
       }
       if (entry.state === "live") {
@@ -1087,6 +1109,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     mintToken,
     verifyToken,
     markPong,
+    markActivity,
     get,
     list,
     sweep: sweepOnce,
