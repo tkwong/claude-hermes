@@ -233,6 +233,12 @@ const joinedThreads = new Set<string>();
 // Periodic thread-reconcile timer (catches threads created by any path).
 let threadReconcileTimer: ReturnType<typeof setInterval> | null = null;
 const THREAD_RECONCILE_INTERVAL_MS = 120_000;
+// Hard back-off when the active-threads LIST gets a 429. A global Discord
+// (Cloudflare) rate-limit is rolling: retrying the reconcile every 120s during
+// it keeps the block alive and mutes the WHOLE fleet (incl. healthy lanes).
+// Pausing reconcile lets the block decay; one attempt after the pause re-arms
+// or clears it. Confirmed live 2026-06-15 — see memory broker-wedge-ponging-mute-shim.
+let reconcileBackoffUntil = 0;
 
 // --- Gateway-gap backfill (#18) ---
 //
@@ -1090,6 +1096,7 @@ async function joinThreadForGateway(token: string, threadId: string): Promise<vo
  * a THREAD_CREATE the bot can see. Without this they stay deaf until reconnect.
  */
 async function reconcileGuildThreads(token: string): Promise<void> {
+  if (Date.now() < reconcileBackoffUntil) return; // global 429 cooldown — don't feed the block
   const guildIds = readyGuildIds ? Array.from(readyGuildIds) : [];
   if (guildIds.length === 0) return;
   const cfg = getSettings().discord;
@@ -1108,6 +1115,11 @@ async function reconcileGuildThreads(token: string): Promise<void> {
       threads = res.threads ?? [];
     } catch (err) {
       console.error(`[Discord] thread reconcile: list active threads failed for guild ${guildId}: ${err}`);
+      if (String(err).includes("429")) {
+        reconcileBackoffUntil = Date.now() + 10 * 60_000;
+        console.error(`[Discord] thread reconcile: 429 — pausing reconcile 10min so the global rate-limit can clear`);
+        return; // stop the per-guild loop too; don't issue more requests this cycle
+      }
       continue;
     }
     for (const t of threads) {
