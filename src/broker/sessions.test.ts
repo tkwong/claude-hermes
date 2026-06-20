@@ -347,6 +347,32 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // #4 monitoring: a wedged lane (live, tmux alive, but shim gone silent) self-heals
+  // via the sweep — but silently. The operator must be ALERTED so a "the bot stopped
+  // answering" wedge is visible without the user probing ("又唔理我").
+  test("sweep alerts the operator when it recycles a wedged (silent-pong) lane", async () => {
+    let clock = 1_000_000;
+    const alerts: Array<{ key: string; msg: string }> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000, // gap detection threshold = 3x this
+      staleLanePongMs: 90_000,
+      onAlert: (key, msg) => alerts.push({ key, msg }),
+    });
+    await sup.ensureSession("workspace:wedge", "/tmp/p");
+    sup.markPong("workspace:wedge"); // live, pong at t=1,000,000
+    await sup.sweep(); // baseline
+
+    // Accumulate silence across NORMAL sweep-sized steps (no suspend gap) past staleLanePongMs.
+    for (let i = 0; i < 5; i++) {
+      clock += 30_000;
+      await sup.sweep();
+    }
+
+    expect(alerts.some((a) => a.key === "workspace:wedge" && /wedg|silent|pong/i.test(a.msg))).toBe(true);
+    await sup.shutdown();
+  });
+
   test("mintToken is read-only for a live lane (does not rotate the running shim's token)", async () => {
     const { sup } = makeSup();
     await sup.ensureSession("workspace:k6", "/tmp/p");

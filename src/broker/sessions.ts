@@ -1051,6 +1051,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           // respawn) so the new shim hello's with a token this broker minted.
           const silentS = Math.round((now() - entry.lastPongAt) / 1000);
           log(`sweep: lane ${entry.sessionKey} alive but silent ${silentS}s (shim wedged); recycling`);
+          // #4 monitoring: a wedge is the "bot stopped answering but looks alive" case
+          // the user otherwise only finds by probing. Alert (best-effort DM) so it's
+          // visible; the recycle below auto-recovers it. Rare event → not spammy.
+          try {
+            onAlert?.(entry.sessionKey, `wedged — shim silent ${silentS}s; auto-recovering`);
+          } catch {
+            // an alert callback must never take down the sweep
+          }
           pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
         }
       } else if (
