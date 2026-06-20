@@ -373,6 +373,86 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // Tier-1 fleet-IPC watchdog: when the WHOLE fleet goes silent (no pong from ANY
+  // lane) past a threshold — the sleep/wake / dead-IPC-server signature that the
+  // per-lane wedge-recycle can't fix (respawns just re-fail) — exit so launchd
+  // respawns a clean daemon. Mirrors the REST watchdog.
+  test("sweep fires onFleetSilence when the whole fleet is silent past the threshold", async () => {
+    let clock = 1_000_000;
+    let fired = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      fleetSilenceMs: 150_000,
+      onFleetSilence: () => {
+        fired++;
+      },
+    });
+    await sup.ensureSession("workspace:a", "/tmp/p");
+    await sup.ensureSession("workspace:b", "/tmp/p");
+    sup.markPong("workspace:a"); // fleet was healthy at least once
+    sup.markPong("workspace:b");
+    await sup.sweep(); // baseline
+
+    // Accumulate real fleet-wide silence in sweep-sized steps (NOT a suspend jump), no pongs.
+    for (let i = 0; i < 6; i++) {
+      clock += 30_000;
+      await sup.sweep();
+    }
+    expect(fired).toBeGreaterThanOrEqual(1);
+    await sup.shutdown();
+  });
+
+  test("a single live lane's pong keeps the fleet alive (no false fleet-silence exit)", async () => {
+    let clock = 1_000_000;
+    let fired = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      fleetSilenceMs: 150_000,
+      onFleetSilence: () => {
+        fired++;
+      },
+    });
+    await sup.ensureSession("workspace:a", "/tmp/p");
+    sup.markPong("workspace:a");
+    await sup.sweep();
+
+    // One lane keeps ponging every step → the fleet is never fully silent.
+    for (let i = 0; i < 8; i++) {
+      clock += 30_000;
+      sup.markPong("workspace:a");
+      await sup.sweep();
+    }
+    expect(fired).toBe(0);
+    await sup.shutdown();
+  });
+
+  test("a suspend gap resets the fleet-silence window instead of exiting on wake", async () => {
+    let clock = 1_000_000;
+    let fired = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      fleetSilenceMs: 150_000,
+      onFleetSilence: () => {
+        fired++;
+      },
+    });
+    await sup.ensureSession("workspace:a", "/tmp/p");
+    sup.markPong("workspace:a");
+    await sup.sweep();
+
+    // Laptop sleeps 20 min: one big clock jump = suspend gap → grace, NOT a fleet-silence exit.
+    clock += 1_200_000;
+    await sup.sweep();
+    expect(fired).toBe(0);
+    await sup.shutdown();
+  });
+
   test("mintToken is read-only for a live lane (does not rotate the running shim's token)", async () => {
     const { sup } = makeSup();
     await sup.ensureSession("workspace:k6", "/tmp/p");

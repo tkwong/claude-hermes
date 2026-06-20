@@ -139,6 +139,20 @@ export interface SessionSupervisorOptions {
    */
   idleReapMs?: number;
   onAlert?: (sessionKey: string, msg: string) => void;
+  /**
+   * Fleet-IPC watchdog threshold: if NO lane has ponged for this long (whole-fleet
+   * silence — the sleep/wake or dead-IPC-server signature that per-lane recycle
+   * can't fix because respawns just re-fail into the same dead IPC), fire
+   * `onFleetSilence`. Default 5 min; 0 disables. Distinct from `staleLanePongMs`
+   * (one wedged lane) — this is the whole fleet going dark at once.
+   */
+  fleetSilenceMs?: number;
+  /**
+   * Fired once when the whole fleet has been silent past `fleetSilenceMs`. start.ts
+   * wires this to process.exit(1) so launchd respawns a clean daemon (mirrors the
+   * REST watchdog's self-recovery). Optional.
+   */
+  onFleetSilence?: () => void;
   /** Absolute path to the tmux binary. Defaults to /opt/homebrew/bin/tmux. */
   tmuxBin?: string;
   /**
@@ -239,6 +253,7 @@ const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
 // orphans that fell out of `conns` (can't re-hello) after a longer grace.
 const DEFAULT_STALE_LANE_PONG_MS = 90_000;
 const DEFAULT_IDLE_REAP_MS = 60 * 60_000; // 1 hour of no user activity → reap
+const DEFAULT_FLEET_SILENCE_MS = 5 * 60_000; // no pong from ANY lane this long → exit for a clean respawn
 const DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux";
 
 /**
@@ -364,6 +379,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
   const staleLanePongMs = opts.staleLanePongMs ?? DEFAULT_STALE_LANE_PONG_MS;
+  const fleetSilenceMs = opts.fleetSilenceMs ?? DEFAULT_FLEET_SILENCE_MS;
+  const onFleetSilence = opts.onFleetSilence;
   // Idle-reap: kill a lane with no user activity for this long (0 = disabled).
   const idleReapMs = opts.idleReapMs ?? DEFAULT_IDLE_REAP_MS;
   const tmuxBin = opts.tmuxBin ?? DEFAULT_TMUX_BIN;
@@ -403,6 +420,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   let shuttingDown = false;
   // Wall-clock of the previous sweep — drives the suspend-gap detection.
   let lastSweepAt = now();
+  // Newest REAL pong from ANY lane (never bumped by suspend grace) + whether the
+  // fleet has ever ponged. Drive the fleet-IPC watchdog: a whole-fleet silence past
+  // fleetSilenceMs means the broker↔shim IPC is dead fleet-wide (sleep/wake / dead
+  // socket server) and per-lane recycle can't help — exit for a clean launchd respawn.
+  let lastAnyPongAt = now();
+  let everPonged = false;
 
   function log(msg: string): void {
     console.error(`[${new Date().toLocaleTimeString()}] [broker/sessions] ${msg}`);
@@ -956,6 +979,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const entry = registry.get(sessionKey);
     if (!entry) return;
     entry.lastPongAt = now();
+    // Fleet-IPC watchdog signal: a real pong from any lane proves the IPC is alive.
+    lastAnyPongAt = now();
+    everPonged = true;
     // A healthy pong is the strongest liveness signal; if we'd marked the lane
     // down-but-present, promote it back to live without scraping any output.
     if (entry.state === "spawning") entry.state = "live";
@@ -998,6 +1024,31 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       for (const entry of registry.values()) {
         entry.lastPongAt = now();
       }
+      // Give the fleet a fresh reconnect window after a wake before the fleet-IPC
+      // watchdog can fire — otherwise the sleep-duration silence would trip it the
+      // instant the machine wakes, before any shim has had a chance to reconnect.
+      lastAnyPongAt = now();
+      return;
+    }
+    // Fleet-IPC watchdog: the WHOLE fleet has gone silent (no real pong from ANY
+    // lane) past fleetSilenceMs. Per-lane recycle can't fix this — the respawns just
+    // re-fail into the same dead IPC — so exit and let launchd respawn a clean daemon
+    // (mirrors the REST watchdog). Only armed once the fleet has ponged at least once
+    // so a cold boot still warming up isn't nuked. Checked BEFORE the per-lane loop so
+    // we don't kick off a futile recycle storm first.
+    if (
+      onFleetSilence &&
+      fleetSilenceMs > 0 &&
+      everPonged &&
+      registry.size > 0 &&
+      now() - lastAnyPongAt > fleetSilenceMs
+    ) {
+      log(
+        `sweep: FLEET-WIDE silence ${Math.round(
+          (now() - lastAnyPongAt) / 1000,
+        )}s (no pong from any of ${registry.size} lane(s)); exiting for a clean respawn`,
+      );
+      onFleetSilence();
       return;
     }
     const pending: Promise<void>[] = [];

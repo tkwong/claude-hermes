@@ -806,6 +806,16 @@ export async function start(args: string[] = []) {
           );
         }
       },
+      // Fleet-IPC watchdog: the whole fleet went silent (sleep/wake or a dead IPC
+      // server) and per-lane recycle can't recover it — exit so launchd respawns a
+      // clean daemon, whose boot reconcile re-joins threads + drains the inbox
+      // backlog. Mirrors the REST watchdog's self-recovery.
+      onFleetSilence: () => {
+        console.error(
+          `[${ts()}] [FATAL] broker fleet-wide silence: no lane has ponged in minutes — exiting so launchd respawns a clean daemon.`,
+        );
+        setTimeout(() => process.exit(1), 250);
+      },
     });
 
     // Arm (or re-arm) a workflow-completion watch for a chat. The watch row lives
