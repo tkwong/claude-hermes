@@ -643,7 +643,11 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("sweep wedge branch does not touch a spawning lane (connect watchdog owns that)", async () => {
+  // T2a: the sweep is the BACKUP for a lost/raced connect watchdog. A lane stuck
+  // "spawning" past connectTimeout is recycled even with a LIVE tmux (the 64-min
+  // hang: heavy-MCP cold-start wedged claude before it said hello). The old gate
+  // (`!tmuxHasSession`) left that case stuck "spawning" forever.
+  test("sweep recycles a spawning lane past connectTimeout even with a live tmux (64-min-hang backup)", async () => {
     let clock = 1_000_000;
     const { sup, calls } = makeSup({
       now: () => clock,
@@ -654,12 +658,11 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(sup.get("workspace:booting")?.state).toBe("spawning");
     const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
 
-    clock += 100_000; // stale, but tmux alive so the spawning branch (needs dead tmux) won't fire either
+    clock += 100_000; // well past connectTimeoutMs; tmux still alive
     await sup.sweep();
 
-    // The wedge branch is gated on state==="live", so a spawning lane is untouched by it.
-    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
-    expect(sup.get("workspace:booting")?.state).toBe("spawning");
+    // Recycled (kill + respawn) despite the live tmux — no longer stuck spawning.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
     await sup.shutdown();
   });
 

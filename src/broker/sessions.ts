@@ -1112,13 +1112,21 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           }
           pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
         }
-      } else if (
-        entry.state === "spawning" &&
-        now() - entry.bootAt > connectTimeoutMs &&
-        !tmuxHasSession(entry.tmuxName)
-      ) {
-        log(`sweep: lane ${entry.sessionKey} spawning but tmux gone; recycling`);
-        pending.push(recycleSession(entry.sessionKey, "spawn died (sweep)").catch(() => undefined));
+      } else if (entry.state === "spawning" && now() - entry.bootAt > connectTimeoutMs) {
+        // Past the connect window without a hello — recycle REGARDLESS of whether the
+        // tmux is alive. A DEAD tmux = the spawn crashed; a LIVE tmux that never
+        // hello'd = a cold-start hang (the 64-min-stuck bug: heavy-MCP load wedged
+        // claude before it registered the channel). Both need a kill + fresh-token
+        // respawn. The old `!tmuxHasSession` gate left the live-but-hung case stuck
+        // "spawning" forever. (The connect-timeout setTimeout watchdog is the primary
+        // path; this sweep branch is the backup for when that timer is lost/raced.)
+        const why = tmuxHasSession(entry.tmuxName) ? "cold-start hang (no hello)" : "spawn died";
+        log(
+          `sweep: lane ${entry.sessionKey} spawning ${Math.round(
+            (now() - entry.bootAt) / 1000,
+          )}s without hello (${why}); recycling`,
+        );
+        pending.push(recycleSession(entry.sessionKey, `${why} (sweep)`).catch(() => undefined));
       } else if (entry.state === "backoff" && now() - entry.bootAt >= entry.nextBackoffMs) {
         // A lane stuck in `backoff` (a tmux-layer spawn failure left it here with
         // no retry scheduled) is black-holing its pending inbox row until the next
