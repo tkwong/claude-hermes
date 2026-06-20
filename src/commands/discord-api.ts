@@ -53,6 +53,8 @@ export interface DiscordApiDeps {
    * network error and consumes the same retry budget.
    */
   timeoutMs?: number;
+  /** Clock injection for deterministic global-429 circuit-breaker tests. Defaults to Date.now. */
+  now?: () => number;
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -107,6 +109,27 @@ function reportRestNetworkFailure(): void {
   }
 }
 
+// --- Global-429 circuit breaker: stop a self-sustaining global rate-limit storm ---
+//
+// The 2026-06-15 ~1hr outage: a GLOBAL 429 (Discord `global:true`, or a Cloudflare
+// `code:0` "you are being blocked … exceeding global rate limits" block) means the
+// whole token is throttled — NOT one per-route bucket. The per-call retry budget
+// makes it worse: reconcile (every 120s), every lane's onReply, and the boot rejoin
+// pass each independently retry into the live block and keep RE-ARMING it, so it
+// never decays. A single process-wide breaker fixes the whole class (and supersedes
+// the per-path reconcile pause): the first call to see a global 429 records
+// `globalBlockedUntil`; until then EVERY call fast-fails WITHOUT fetching, so the
+// only traffic is one probe per cooldown — low enough to let the block expire. A
+// global 429 with no `retry_after` (Cloudflare) uses a fixed default cooldown that
+// gives a ~1 req/min probe cadence.
+const DEFAULT_GLOBAL_BLOCK_MS = 60_000;
+let globalBlockedUntil = 0;
+
+/** Clear the global-429 breaker. For tests; also safe to call on a clean reconnect. */
+export function resetGlobalBlock(): void {
+  globalBlockedUntil = 0;
+}
+
 export async function discordApi<T>(
   token: string,
   method: string,
@@ -120,6 +143,7 @@ export async function discordApi<T>(
   const baseBackoff = deps.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
   const rng = deps.rng ?? Math.random;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const now = deps.now ?? (() => Date.now());
   // Non-idempotent (POST create) requests must not be re-sent on a NETWORK error
   // (fetch throw / timeout): the request may have LANDED with only the response
   // lost, so a retry double-posts a message / duplicate-creates a thread (#44).
@@ -136,6 +160,15 @@ export async function discordApi<T>(
   let attempt = 0;
 
   while (true) {
+    // Circuit breaker: while a global 429 is in effect, fail fast WITHOUT fetching so
+    // we don't re-arm the block. Checked every iteration so a breaker tripped mid-loop
+    // (by a concurrent call) also stops this one.
+    const remaining = globalBlockedUntil - now();
+    if (remaining > 0) {
+      throw new Error(
+        `Discord API ${method} ${endpoint}: global rate limit active (circuit breaker open, ${remaining}ms remaining)`,
+      );
+    }
     let res: Response;
     try {
       res = await f(`${DISCORD_API}${endpoint}`, {
@@ -163,7 +196,23 @@ export async function discordApi<T>(
     }
 
     if (res.status === 429) {
-      const data = (await res.json().catch(() => ({ retry_after: 1 }))) as { retry_after?: number };
+      const data = (await res.json().catch(() => ({ retry_after: 1 }))) as {
+        retry_after?: number;
+        global?: boolean;
+        code?: number;
+      };
+      // A GLOBAL 429 (Discord `global:true`, or a Cloudflare `code:0` block) throttles
+      // the whole token. Trip the process-wide breaker and fail fast — retrying here,
+      // or letting other call sites retry, only re-arms it. `retry_after` is honored
+      // when present; the Cloudflare block omits it, so fall back to a fixed cooldown
+      // that yields a gentle ~1 req/min probe cadence until the block lifts.
+      if (data.global === true || data.code === 0) {
+        const cooldown = data.retry_after ? Math.max(1, Math.ceil(data.retry_after * 1000)) : DEFAULT_GLOBAL_BLOCK_MS;
+        globalBlockedUntil = now() + cooldown;
+        throw new Error(
+          `Discord API ${method} ${endpoint}: global rate limit — circuit breaker open for ${cooldown}ms`,
+        );
+      }
       const retryMs = Math.max(1, Math.ceil((data.retry_after ?? 1) * 1000));
       if (attempt >= maxRetries) {
         throw new Error(`Discord API ${method} ${endpoint}: 429 rate-limited (gave up after ${maxRetries} retries)`);

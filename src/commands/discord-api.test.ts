@@ -6,6 +6,7 @@ import {
   type FetchLike,
   gatewayBackoffMs,
   normalizeGatewayUrl,
+  resetGlobalBlock,
   resetRestWatchdog,
 } from "./discord-api";
 
@@ -522,4 +523,83 @@ describe("discordApi — #44 non-idempotent POST not retried", () => {
     expect(recorded.fetchCalls.length).toBe(2);
   });
 
+});
+
+// reconcile-429 storm (2026-06-15 ~1hr outage): a GLOBAL 429 (Discord `global:true`
+// or a Cloudflare `code:0` block) means EVERY route is blocked, not one bucket. The
+// per-call retry budget makes it worse — reconcile/onReply/rejoin each retry into the
+// live block and keep re-arming it. A process-wide circuit breaker trips on a global
+// 429 so subsequent calls fast-fail WITHOUT fetching until the cooldown passes. This
+// supersedes the per-path reconcile pause (c0bc360): one mechanism for the whole class.
+describe("discordApi — global 429 circuit breaker", () => {
+  afterEach(() => resetGlobalBlock());
+
+  test("a global 429 trips a breaker that fast-fails later calls without fetching, then reopens", async () => {
+    resetGlobalBlock();
+    let nowMs = 1000;
+    const now = () => nowMs;
+
+    // 1) Discover a global 429 (global:true, retry_after 5s) → trips breaker, throws.
+    const a = makeFakeFetch([jsonResponse(429, { global: true, retry_after: 5 })]);
+    await expect(
+      discordApi("t", "GET", "/a", undefined, {
+        fetch: a.fetch,
+        sleep: makeFakeSleep(a.recorded),
+        maxRetries: 0,
+        now,
+      }),
+    ).rejects.toThrow();
+    expect(a.recorded.fetchCalls.length).toBe(1);
+
+    // 2) Within the 5s window → MUST NOT fetch (breaker open).
+    nowMs = 3000;
+    const b = makeFakeFetch([jsonResponse(200, { ok: true })]);
+    await expect(
+      discordApi("t", "GET", "/b", undefined, {
+        fetch: b.fetch,
+        sleep: makeFakeSleep(b.recorded),
+        now,
+      }),
+    ).rejects.toThrow(/global rate limit/i);
+    expect(b.recorded.fetchCalls.length).toBe(0);
+
+    // 3) After the window → fetch allowed again.
+    nowMs = 7000;
+    const c = makeFakeFetch([jsonResponse(200, { ok: true })]);
+    const res = await discordApi<{ ok: boolean }>("t", "GET", "/c", undefined, {
+      fetch: c.fetch,
+      sleep: makeFakeSleep(c.recorded),
+      now,
+    });
+    expect(res).toEqual({ ok: true });
+    expect(c.recorded.fetchCalls.length).toBe(1);
+  });
+
+  test("a Cloudflare global block (code:0, no retry_after) trips the breaker with a default cooldown", async () => {
+    resetGlobalBlock();
+    let nowMs = 1000;
+    const now = () => nowMs;
+
+    const a = makeFakeFetch([jsonResponse(429, { code: 0, message: "blocked" })]);
+    await expect(
+      discordApi("t", "GET", "/a", undefined, {
+        fetch: a.fetch,
+        sleep: makeFakeSleep(a.recorded),
+        maxRetries: 0,
+        now,
+      }),
+    ).rejects.toThrow();
+
+    // Still within the default cooldown → fast-fail, no fetch.
+    nowMs = 2000;
+    const b = makeFakeFetch([jsonResponse(200, { ok: true })]);
+    await expect(
+      discordApi("t", "GET", "/b", undefined, {
+        fetch: b.fetch,
+        sleep: makeFakeSleep(b.recorded),
+        now,
+      }),
+    ).rejects.toThrow(/global rate limit/i);
+    expect(b.recorded.fetchCalls.length).toBe(0);
+  });
 });
