@@ -14,7 +14,7 @@ import { discordInboxDir, hermesDir } from "../paths";
 import { projectSlugFromCwd } from "../runtime/claude-paths";
 import { extractSessionAndResultFromText } from "../runtime/claude-output";
 import { createDiscordStatusSink, type DiscordTransport } from "../status/sinks/discord";
-import { DISCORD_API, discordApi, gatewayBackoffMs, normalizeGatewayUrl } from "./discord-api";
+import { DISCORD_API, discordApi, gatewayBackoffMs, normalizeGatewayUrl, watchdogFetch } from "./discord-api";
 import { buildSlashCommandList } from "./slash-commands";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
@@ -612,7 +612,7 @@ async function sendFilesToChannel(
       }
     }
     form.append("payload_json", JSON.stringify(payload));
-    const res = await fetch(`${DISCORD_API}/channels/${channelId}/messages`, {
+    const res = await watchdogFetch(`${DISCORD_API}/channels/${channelId}/messages`, {
       method: "POST",
       headers: { Authorization: `Bot ${token}` },
       body: form,
@@ -1319,7 +1319,7 @@ async function respondToInteraction(
   interaction: DiscordInteraction,
   data: { content: string; flags?: number; components?: unknown[] },
 ): Promise<void> {
-  const res = await fetch(
+  const res = await watchdogFetch(
     `${DISCORD_API}/interactions/${interaction.id}/${interaction.token}/callback`,
     {
       method: "POST",
@@ -1865,7 +1865,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         : undefined;
       const result = await compactCurrentSession(sink ? { sink } : undefined);
       {
-        const patchRes = await fetch(
+        const patchRes = await watchdogFetch(
           `${DISCORD_API}/webhooks/${applicationId}/${interaction.token}/messages/@original`,
           {
             method: "PATCH",
@@ -2059,7 +2059,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         if (result.exitCode === 0 && result.stdout === "" && config.useBrokerSessions) {
           // Broker lane ack-only: delete the "⏳…" deferred reply so the channel
           // isn't cluttered with a stale acknowledgement after the real reply lands.
-          await fetch(
+          await watchdogFetch(
             `${DISCORD_API}/webhooks/${applicationId}/${interaction.token}/messages/@original`,
             {
               method: "DELETE",
@@ -2075,7 +2075,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
               "(empty response)"
             : `Error (exit ${result.exitCode}): ${result.stderr || result.stdout || "Unknown error"}`;
 
-        await fetch(
+        await watchdogFetch(
           `${DISCORD_API}/webhooks/${applicationId}/${interaction.token}/messages/@original`,
           {
             method: "PATCH",

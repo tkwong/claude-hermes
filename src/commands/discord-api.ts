@@ -247,6 +247,57 @@ export async function discordApi<T>(
   }
 }
 
+/**
+ * Wrap a raw `fetch` for the egress paths that CAN'T go through `discordApi` — the
+ * multipart file-send (discordApi is JSON-only) and the interaction/webhook calls
+ * (they authenticate with the interaction token in the URL, not `Bot <token>`). The
+ * caller supplies the full `init` (headers/body), so this does NOT force Bot auth.
+ *
+ * It makes those paths participate in the two fleet-protection mechanisms they would
+ * otherwise bypass (F7):
+ *   - REST wedge watchdog: a network/timeout throw counts toward the consecutive-
+ *     failure counter (so a wedged Bun pool on these paths can still trip the daemon
+ *     self-recovery); any received response resets it.
+ *   - global-429 breaker: while open, fail fast WITHOUT fetching; a `global`/`code:0`
+ *     429 in the response arms it (so these paths can't re-arm a global block either).
+ *
+ * Returns the Response unchanged (the caller checks status / reads the body).
+ */
+export async function watchdogFetch(
+  url: string,
+  init: RequestInit,
+  deps: { fetch?: FetchLike; now?: () => number } = {},
+): Promise<Response> {
+  const f: FetchLike = deps.fetch ?? ((u, i) => fetch(u, i));
+  const now = deps.now ?? (() => Date.now());
+  const remaining = globalBlockedUntil - now();
+  if (remaining > 0) {
+    throw new Error(
+      `watchdogFetch ${url}: global rate limit active (circuit breaker open, ${remaining}ms remaining)`,
+    );
+  }
+  let res: Response;
+  try {
+    res = await f(url, init);
+  } catch (err) {
+    reportRestNetworkFailure();
+    throw err;
+  }
+  // A received response (any status) proves the connection works → clear the wedge counter.
+  reportRestSuccess();
+  if (res.status === 429) {
+    const data = (await res
+      .clone()
+      .json()
+      .catch(() => ({}))) as { retry_after?: number; global?: boolean; code?: number };
+    if (data.global === true || data.code === 0) {
+      const cooldown = data.retry_after ? Math.max(1, Math.ceil(data.retry_after * 1000)) : DEFAULT_GLOBAL_BLOCK_MS;
+      globalBlockedUntil = now() + cooldown;
+    }
+  }
+  return res;
+}
+
 // --- Gateway connection helpers (pure; used by the gateway WebSocket loop) ---
 
 /**

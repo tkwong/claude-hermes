@@ -8,6 +8,7 @@ import {
   normalizeGatewayUrl,
   resetGlobalBlock,
   resetRestWatchdog,
+  watchdogFetch,
 } from "./discord-api";
 
 interface FakeFetchCall {
@@ -600,6 +601,58 @@ describe("discordApi — global 429 circuit breaker", () => {
         now,
       }),
     ).rejects.toThrow(/global rate limit/i);
+    expect(b.recorded.fetchCalls.length).toBe(0);
+  });
+});
+
+// Tier 3 (F7): the multipart file-send + the 4 interaction/webhook fetches can't go
+// through discordApi (JSON-only + they use the interaction token in the URL, not Bot
+// auth). watchdogFetch is the shared wrapper so those raw egress paths STILL count
+// toward the REST wedge watchdog and respect the global-429 breaker — without forcing
+// Bot auth (the caller supplies headers). Returns the Response (caller checks status).
+describe("watchdogFetch — non-discordApi egress participates in watchdog + breaker", () => {
+  afterEach(() => {
+    resetRestWatchdog();
+    resetGlobalBlock();
+  });
+
+  test("a network failure counts toward the REST wedge watchdog", async () => {
+    resetRestWatchdog();
+    let fired = 0;
+    configureRestWatchdog({ threshold: 2, onPersistentFailure: () => fired++ });
+    for (let i = 0; i < 2; i++) {
+      const { fetch } = makeFakeFetch([new Error("Unable to connect")]);
+      await watchdogFetch("https://x/y", {}, { fetch }).catch(() => {});
+    }
+    expect(fired).toBe(1);
+  });
+
+  test("a received response (any status) resets the watchdog counter", async () => {
+    resetRestWatchdog();
+    let fired = 0;
+    configureRestWatchdog({ threshold: 2, onPersistentFailure: () => fired++ });
+    const f1 = makeFakeFetch([new Error("net")]);
+    await watchdogFetch("https://x/y", {}, { fetch: f1.fetch }).catch(() => {});
+    const ok = makeFakeFetch([jsonResponse(204, {})]);
+    await watchdogFetch("https://x/y", {}, { fetch: ok.fetch });
+    const f2 = makeFakeFetch([new Error("net")]);
+    await watchdogFetch("https://x/y", {}, { fetch: f2.fetch }).catch(() => {});
+    expect(fired).toBe(0); // never 2 consecutive
+  });
+
+  test("a global 429 trips the shared breaker → a later call fast-fails without fetching", async () => {
+    resetGlobalBlock();
+    let nowMs = 1000;
+    const now = () => nowMs;
+    const a = makeFakeFetch([jsonResponse(429, { global: true, retry_after: 5 })]);
+    const res = await watchdogFetch("https://x/y", {}, { fetch: a.fetch, now });
+    expect(res.status).toBe(429); // returns the response; caller handles status, breaker is now armed
+
+    nowMs = 3000;
+    const b = makeFakeFetch([jsonResponse(200, {})]);
+    await expect(watchdogFetch("https://x/z", {}, { fetch: b.fetch, now })).rejects.toThrow(
+      /global rate limit/i,
+    );
     expect(b.recorded.fetchCalls.length).toBe(0);
   });
 });
