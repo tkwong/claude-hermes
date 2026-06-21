@@ -93,6 +93,16 @@ CREATE TABLE IF NOT EXISTS workflow_watches (
   lane_cwd    TEXT    NOT NULL,
   started_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS message_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  source      TEXT    NOT NULL,
+  chat_id     TEXT    NOT NULL,
+  session_key TEXT    NOT NULL,
+  direction   TEXT    NOT NULL CHECK (direction IN ('in','out')),
+  content     TEXT    NOT NULL,
+  ts          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_message_log_chat ON message_log (source, chat_id, id);
 `;
 
 /**
@@ -268,6 +278,42 @@ export function loadWorkflowWatches(db: Database, sinceMs: number): WorkflowWatc
 export function pruneAnsweredRows(db: Database, cutoffMs: number): number {
   const r = db.run(`DELETE FROM inbox WHERE state = 'answered' AND answered_at < ?`, [cutoffMs]);
   return r.changes;
+}
+
+/** Per-(source,chat) row cap — message_log is bounded by COUNT, not age. */
+export const MESSAGE_LOG_CHAT_CAP = 2000;
+
+export interface MessageLogRow {
+  source: MessageSource;
+  chatId: string;
+  sessionKey: string;
+  direction: "in" | "out";
+  content: string;
+  ts: number;
+}
+
+export function logMessage(db: Database, m: MessageLogRow): void {
+  db.run(
+    `INSERT INTO message_log (source, chat_id, session_key, direction, content, ts) VALUES (?, ?, ?, ?, ?, ?)`,
+    [m.source, m.chatId, m.sessionKey, m.direction, m.content, m.ts],
+  );
+  // Trim oldest beyond the cap for this (source, chat).
+  db.run(
+    `DELETE FROM message_log WHERE source = ? AND chat_id = ? AND id NOT IN (
+       SELECT id FROM message_log WHERE source = ? AND chat_id = ? ORDER BY id DESC LIMIT ?
+     )`,
+    [m.source, m.chatId, m.source, m.chatId, MESSAGE_LOG_CHAT_CAP],
+  );
+}
+
+/** Newest `limit` rows for a (source,chat), returned oldest-first (chronological). */
+export function readMessageLog(db: Database, source: MessageSource, chatId: string, limit: number): MessageLogRow[] {
+  const rows = db
+    .query(`SELECT * FROM message_log WHERE source = ? AND chat_id = ? ORDER BY id DESC LIMIT ?`)
+    .all(source, chatId, limit) as Array<{ source: string; chat_id: string; session_key: string; direction: string; content: string; ts: number }>;
+  return rows
+    .reverse()
+    .map((r) => ({ source: r.source as MessageSource, chatId: r.chat_id, sessionKey: r.session_key, direction: r.direction as "in" | "out", content: r.content, ts: r.ts }));
 }
 
 /**

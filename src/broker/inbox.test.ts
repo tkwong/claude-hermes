@@ -4,10 +4,13 @@ import {
   backlogSessions,
   closeInbox,
   getRowByMsgId,
+  logMessage,
   markAnswered,
   markDelivered,
+  MESSAGE_LOG_CHAT_CAP,
   openInbox,
   pruneAnsweredRows,
+  readMessageLog,
   recordInbound,
   replayFor,
   saveWorkflowWatch,
@@ -165,6 +168,27 @@ describe("workflow_watches table — #55 (replaces the JSON watch store)", () =>
     expect(got.map((w) => w.chatId)).toEqual(["fresh"]);
     // the old row was deleted, not just filtered
     expect(loadWorkflowWatches(db, 0).map((w) => w.chatId)).toEqual(["fresh"]);
+    closeInbox(db);
+  });
+});
+
+describe("message_log — unified recall store", () => {
+  test("logs in/out rows and reads them back newest-last per chat", () => {
+    const db = openInbox(":memory:");
+    logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "in", content: "hi", ts: 1000 });
+    logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "out", content: "yo", ts: 1001 });
+    logMessage(db, { source: "discord", chatId: "c2", sessionKey: "workspace:b", direction: "in", content: "other", ts: 1002 });
+    const got = readMessageLog(db, "telegram", "c1", 10);
+    expect(got.map((m) => m.content)).toEqual(["hi", "yo"]); // chronological, only c1
+    closeInbox(db);
+  });
+
+  test("caps rows per (source,chat) at MESSAGE_LOG_CHAT_CAP", () => {
+    const db = openInbox(":memory:");
+    for (let i = 0; i < MESSAGE_LOG_CHAT_CAP + 5; i++) {
+      logMessage(db, { source: "telegram", chatId: "c", sessionKey: "s", direction: "in", content: `m${i}`, ts: i });
+    }
+    expect(readMessageLog(db, "telegram", "c", MESSAGE_LOG_CHAT_CAP + 10).length).toBe(MESSAGE_LOG_CHAT_CAP);
     closeInbox(db);
   });
 });
