@@ -317,6 +317,43 @@ export function readMessageLog(db: Database, source: MessageSource, chatId: stri
 }
 
 /**
+ * Resolve the source (discord | telegram) most recently used by a lane for a
+ * given chatId. Scans the message_log for the latest row with this session_key
+ * and chat_id; if none exists, falls back to the latest inbox row's meta_json.
+ * Defaults to "discord" for legacy rows with no source field.
+ * Used by `onFetchHistory` in start.ts to pick the right (source, chatId) log.
+ */
+export function latestChatSource(
+  db: Database,
+  sessionKey: string,
+  chatId: string,
+): MessageSource {
+  // Prefer the message_log source (reflects the actual logged source).
+  const logRow = db
+    .query(
+      `SELECT source FROM message_log WHERE session_key = ? AND chat_id = ? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(sessionKey, chatId) as { source: string } | null;
+  if (logRow?.source === "telegram") return "telegram";
+  if (logRow?.source === "discord") return "discord";
+  // Fall back to the inbox meta_json for this lane + chat.
+  const inboxRow = db
+    .query(
+      `SELECT meta_json FROM inbox WHERE session_key = ? AND chat_id = ? ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(sessionKey, chatId) as { meta_json: string } | null;
+  if (inboxRow) {
+    try {
+      const meta = JSON.parse(inboxRow.meta_json) as InboxMeta;
+      return metaSource(meta);
+    } catch {
+      // fall through
+    }
+  }
+  return "discord";
+}
+
+/**
  * discord_msg_id prefix for broker-injected workflow-completion nudges (the
  * "your background Workflow finished — synthesize + reply" inbound the broker
  * injects when a lane's Workflow completes). Shared with start.ts so the dedup

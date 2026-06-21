@@ -693,4 +693,91 @@ describe("broker ipc (fake shim)", () => {
     expect(ipc2).toBeDefined();
     await ipc2.close();
   });
+
+  // fetch_history lets a lane recall its OWN past messages from the message_log.
+  // The handler reads c.sessionKey (the AUTHED key from hello) and passes THAT to
+  // onFetchHistory — never a sessionKey from the frame body (that would let an
+  // unbound socket exfiltrate another lane's chat history).
+  test("fetch_history round-trips wired messages in the ack", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-fh-"));
+    const sock2 = join(dir2, "broker.sock");
+    const fetchCalls: Array<{ sessionKey: string; chatId: string; limit: number }> = [];
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      onFetchHistory: async (sessionKey, chatId, limit) => {
+        fetchCalls.push({ sessionKey, chatId, limit });
+        return [
+          { direction: "in", content: "past user message", ts: 1_000_000 },
+          { direction: "out", content: "past bot reply", ts: 1_000_001 },
+        ];
+      },
+    });
+    const shim = new FakeShim(sock2);
+    await shim.hello("fh1", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    shim.send({ type: "fetch_history", sessionKey: "fh1", rpcId: "f1", chat_id: "chan-A", limit: 10 });
+    const ack = await shim.waitFor((m) => m.type === "fetch_history_ack" && m.rpcId === "f1");
+    expect(ack.ok).toBe(true);
+    expect(Array.isArray(ack.messages)).toBe(true);
+    const messages = ack.messages as Array<{ direction: string; content: string; ts: number }>;
+    expect(messages).toHaveLength(2);
+    expect(messages[0].content).toBe("past user message");
+    expect(messages[1].direction).toBe("out");
+    // The handler MUST be called with the AUTHED sessionKey (c.sessionKey), not a frame key.
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]).toEqual({ sessionKey: "fh1", chatId: "chan-A", limit: 10 });
+
+    shim.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // The lane may only ever read under its OWN authenticated sessionKey.
+  // An unauthenticated socket (no hello) cannot invoke fetch_history at all.
+  test("SECURITY: unauthenticated socket cannot fetch_history", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-fh-sec-"));
+    const sock2 = join(dir2, "broker.sock");
+    let called = false;
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      onFetchHistory: async () => {
+        called = true;
+        return [];
+      },
+    });
+    const attacker = new FakeShim(sock2);
+    await attacker.connected;
+    // Forge a fetch_history for a victim WITHOUT ever sending hello.
+    attacker.send({ type: "fetch_history", sessionKey: "victim", rpcId: "x", chat_id: "chan-A" });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(called).toBe(false); // handler never invoked for an unauthed socket
+
+    attacker.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // When the daemon doesn't wire onFetchHistory the tool must still ack (ok:false)
+  // rather than hang the lane's turn waiting for an ack that never comes.
+  test("fetch_history acks ok:false when onFetchHistory is not wired", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("fh2", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    shim.send({ type: "fetch_history", sessionKey: "fh2", rpcId: "f2", chat_id: "chan-A" });
+    const ack = await shim.waitFor((m) => m.type === "fetch_history_ack" && m.rpcId === "f2");
+    expect(ack.ok).toBe(false);
+    expect(typeof ack.error).toBe("string");
+    shim.close();
+  });
 });

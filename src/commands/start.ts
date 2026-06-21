@@ -27,7 +27,7 @@ import {
 } from "../runner";
 import type { BrokerIpc } from "../broker/ipc";
 import type { InboxMeta } from "../broker/inbox";
-import { WORKFLOW_COMPLETE_MSG_PREFIX } from "../broker/inbox";
+import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource } from "../broker/inbox";
 import { type StateData, writeState } from "../statusline";
 import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
@@ -961,6 +961,21 @@ export async function start(args: string[] = []) {
       // the lane can't write arbitrary text into an arbitrary channel.
       onWorkflowWatch: (sessionKey, chatId, runDir, label) =>
         armWorkflowWatch(sessionKey, chatId, runDir, label),
+      // fetch_history tool: read the lane's OWN message_log for a chat.
+      // The broker passes the AUTHED sessionKey (c.sessionKey) — the lane can
+      // only read its own chats. Scoped to the lane's source via the inbox DB;
+      // v1 reads the (source, chatId) log where source is derived from the
+      // latest message_log / inbox row for this lane. Read-only, best-effort.
+      onFetchHistory: async (sessionKey, chatId, limit) => {
+        try {
+          const source = latestChatSource(inboxDb, sessionKey, chatId);
+          const rows = readMessageLog(inboxDb, source, chatId, limit);
+          return rows.map((r) => ({ direction: r.direction, content: r.content, ts: r.ts }));
+        } catch (err) {
+          console.error(`[${ts()}] fetch_history failed for ${sessionKey}: ${String(err)}`);
+          return [];
+        }
+      },
       ensureSession: (sessionKey, cwd) => supervisor.ensureSession(sessionKey, cwd),
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),
       verifyToken: (sessionKey, token) => supervisor.verifyToken(sessionKey, token),

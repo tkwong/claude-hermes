@@ -205,10 +205,42 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
+    {
+      name: "fetch_history",
+      description:
+        "Read back recent conversation in a chat from Hermes's own durable message " +
+        "log — both your messages and the user's, oldest-first. Use this when you " +
+        "need context you didn't see (e.g. messages from before this session, or " +
+        "after a reconnect). Pass the chat_id from the <channel> frame. `limit` " +
+        "caps how many messages to return (default 30, max 100). This reads a LOCAL " +
+        "log only — no external API calls — and works the same for Discord and Telegram.",
+      inputSchema: {
+        type: "object",
+        required: ["chat_id"],
+        properties: {
+          chat_id: { type: "string", description: "Chat id from meta.chat_id" },
+          limit: {
+            type: "number",
+            description: "Max messages to return (default 30, max 100)",
+          },
+        },
+      },
+    },
   ],
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  if (req.params.name === "fetch_history") {
+    const a = req.params.arguments as { chat_id: string; limit?: number };
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "fetch_history requires broker mode" }] };
+    }
+    const ack = await rpcFetchHistory({ chat_id: a.chat_id, limit: a.limit });
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "fetch_history failed" }] };
+    }
+    return { content: [{ type: "text", text: renderHistory(ack.messages ?? []) }] };
+  }
   if (req.params.name === "workflow_watch") {
     const a = req.params.arguments as { run_dir: string; chat_id: string; label?: string };
     if (!BROKER_MODE) {
@@ -503,6 +535,33 @@ interface WorkflowWatchAck {
 }
 const pendingWorkflowWatch = new Map<string, (ack: WorkflowWatchAck) => void>();
 
+interface HistoryMessage {
+  direction: string;
+  content: string;
+  ts: number;
+}
+interface FetchHistoryAck {
+  ok: boolean;
+  messages?: HistoryMessage[];
+  error?: string;
+}
+const pendingFetchHistory = new Map<string, (ack: FetchHistoryAck) => void>();
+
+/**
+ * Render history rows as readable tool-result text, oldest-first (the broker
+ * returns them oldest-first for chronological reading). One line per message:
+ * `[ts] (in|out) content`. An explicit "no messages" marker keeps a blank result
+ * from reading as an error.
+ */
+function renderHistory(messages: HistoryMessage[]): string {
+  if (!messages || messages.length === 0) {
+    return "no messages in history for that chat";
+  }
+  return messages
+    .map((m) => `[${new Date(m.ts).toISOString()}] (${m.direction}) ${m.content}`)
+    .join("\n");
+}
+
 /**
  * Render recall hits as readable tool-result text, newest-first (the broker
  * already returns them newest-first). One line per hit: `[ts] (role) snippet`.
@@ -707,6 +766,32 @@ function rpcWorkflowWatch(args: {
   });
 }
 
+function rpcFetchHistory(args: {
+  chat_id: string;
+  limit?: number;
+  before_id?: number;
+}): Promise<FetchHistoryAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<FetchHistoryAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingFetchHistory, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    writeFrame({
+      type: "fetch_history",
+      sessionKey: SESSION_KEY,
+      rpcId,
+      chat_id: args.chat_id,
+      limit: args.limit,
+      before_id: args.before_id,
+    });
+  });
+}
+
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
@@ -825,6 +910,28 @@ function handleFrame(msg: Record<string, unknown>): void {
       }
       break;
     }
+    case "fetch_history_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingFetchHistory.get(rpcId);
+      if (resolve) {
+        pendingFetchHistory.delete(rpcId);
+        const messages = Array.isArray(msg.messages)
+          ? (msg.messages as unknown[])
+              .filter((m): m is Record<string, unknown> => !!m && typeof m === "object")
+              .map((m) => ({
+                direction: typeof m.direction === "string" ? m.direction : "",
+                content: typeof m.content === "string" ? m.content : "",
+                ts: typeof m.ts === "number" ? m.ts : 0,
+              }))
+          : undefined;
+        resolve({
+          ok: msg.ok === true,
+          messages,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
     case "ping": {
       const ts = typeof msg.ts === "number" ? msg.ts : Date.now();
       writeFrame({ type: "pong", sessionKey: SESSION_KEY, ts });
@@ -871,6 +978,10 @@ function failAllPending(reason: string): void {
   }
   for (const [rpcId, resolve] of pendingWorkflowWatch) {
     pendingWorkflowWatch.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingFetchHistory) {
+    pendingFetchHistory.delete(rpcId);
     resolve({ ok: false, error: reason });
   }
 }
