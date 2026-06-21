@@ -53,7 +53,7 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToTelegram: false,
     forwardToDiscord: false,
   },
-  telegram: { token: "", allowedUserIds: [] },
+  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false },
   discord: { token: "", allowedUserIds: [], listenChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "" },
@@ -81,6 +81,20 @@ export interface HeartbeatConfig {
 export interface TelegramConfig {
   token: string;
   allowedUserIds: number[];
+  /**
+   * chat_id (as string, may be negative) → project working directory (cwd)
+   * for that group chat's Claude runs. Mirrors discord's `channelDirectories`.
+   * Default {}. A DM chat_id (== the user id) is never in this map, so DMs
+   * always resolve to the daemon cwd.
+   */
+  groupDirectories?: Record<string, string>;
+  /**
+   * Route Telegram runs to long-running interactive `claude --channels` sessions
+   * via the broker+shim instead of the metered `claude -p --resume` path.
+   * Default false = broker off; flipping on requires a daemon restart (or is
+   * detected by the hot-reload loop). Mirrors discord's `useBrokerSessions`.
+   */
+  useBrokerSessions?: boolean;
 }
 
 export interface DiscordConfig {
@@ -345,6 +359,15 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
     telegram: {
       token: raw.telegram?.token ?? "",
       allowedUserIds: raw.telegram?.allowedUserIds ?? [],
+      groupDirectories:
+        raw.telegram?.groupDirectories && typeof raw.telegram.groupDirectories === "object"
+          ? Object.fromEntries(
+              Object.entries(raw.telegram.groupDirectories as Record<string, unknown>)
+                .filter(([, v]) => typeof v === "string")
+                .map(([k, v]) => [String(k), String(v)]),
+            )
+          : {},
+      useBrokerSessions: raw.telegram?.useBrokerSessions === true,
     },
     discord: {
       token: typeof raw.discord?.token === "string" ? raw.discord.token.trim() : "",

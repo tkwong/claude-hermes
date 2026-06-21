@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
-import { claudeDir, projectClaudeSettingsFile, settingsFile, statuslineFile } from "../paths";
+import { claudeDir, projectClaudeSettingsFile, statuslineFile } from "../paths";
 import {
   type HeartbeatConfig,
   initConfig,
@@ -1035,34 +1035,16 @@ export async function start(args: string[] = []) {
     // Task 5 removed the legacy metered `startPolling` loop, so Telegram inbound
     // now flows ONLY through the broker: start the getUpdates gateway here, where
     // ipc.sendInbound + the inbox db are in scope, behind the telegram broker
-    // flag. `groupDirectories` + `telegram.useBrokerSessions` are Task-7 fields
-    // not yet on the parsed TelegramConfig, so they're read from the raw settings
-    // JSON — the SAME pragmatic bridge telegram-egress.ts's buildEgressCfg uses
-    // until Task 7 lands. The gateway is an infinite long-poll loop, so it's
-    // fired-and-forget (NOT awaited — awaiting would block broker bring-up).
+    // flag. Task 7 added `groupDirectories` + `useBrokerSessions` to TelegramConfig,
+    // so we read them from the typed `currentSettings.telegram` — no raw file read
+    // needed. The gateway is an infinite long-poll loop, so it's fired-and-forget
+    // (NOT awaited — awaiting would block broker bring-up).
     {
-      const tgToken = currentSettings.telegram.token;
-      const tgAllowed = currentSettings.telegram.allowedUserIds;
-      let tgUseBroker = false;
-      let tgGroupDirs: Record<string, string> = {};
-      try {
-        const rawTg = (
-          JSON.parse(readFileSync(settingsFile(), "utf8")) as {
-            telegram?: { useBrokerSessions?: unknown; groupDirectories?: Record<string, unknown> };
-          }
-        ).telegram;
-        tgUseBroker = rawTg?.useBrokerSessions === true;
-        const rawMap = rawTg?.groupDirectories;
-        if (rawMap && typeof rawMap === "object") {
-          tgGroupDirs = Object.fromEntries(
-            Object.entries(rawMap)
-              .filter(([, v]) => typeof v === "string")
-              .map(([k, v]) => [k, v as string]),
-          );
-        }
-      } catch {
-        // Settings missing/unparseable → telegram broker stays off (fail-closed).
-      }
+      const tg = currentSettings.telegram;
+      const tgToken = tg.token;
+      const tgAllowed = tg.allowedUserIds;
+      const tgUseBroker = tg.useBrokerSessions === true;
+      const tgGroupDirs = tg.groupDirectories ?? {};
       if (tgToken && tgUseBroker) {
         console.log(`[${ts()}] [broker] starting Telegram inbound gateway`);
         void startTelegramGateway(
@@ -1329,6 +1311,18 @@ export async function start(args: string[] = []) {
         console.log(`[${ts()}] Discord allowlist changed → clearing DM/trigger auth caches`);
         const { clearDiscordAuthCaches } = await import("./discord");
         clearDiscordAuthCaches();
+      }
+
+      // Telegram allowlist changed → log the change so operators can confirm
+      // it took effect immediately (#26 parity). Telegram egress uses
+      // `getSettings().telegram.allowedUserIds` at call time, so there is no
+      // per-boot cache to flush — the new allowlist is effective on the next
+      // egress/inbound check without further action.
+      if (
+        newSettings.telegram.allowedUserIds.join(",") !==
+        currentSettings.telegram.allowedUserIds.join(",")
+      ) {
+        console.log(`[${ts()}] Telegram allowlist changed → new list effective immediately`);
       }
 
       if (secChanged) {

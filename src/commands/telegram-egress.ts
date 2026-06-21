@@ -19,11 +19,10 @@
  * A gate failure throws an `allowlist`-tagged Error so ipc.ts's reply path maps
  * it to the `chat_id not allowlisted` ack (it regex-matches /allowlist/i).
  *
- * FORWARD-DEPENDENCY NOTE: `assertTelegramEgressAllowed` is a pure function
- * that takes the allow-config as a parameter. The `groupDirectories` field does
- * not exist in `TelegramConfig` until Task 7; callers (brokerTelegramReply /
- * brokerTelegramProgress) read `getSettings().telegram` and pass the relevant
- * sub-shape in. This keeps the gate unit-testable now and self-contained.
+ * `assertTelegramEgressAllowed` is a pure function that takes the allow-config
+ * as a parameter. Callers (brokerTelegramReply / brokerTelegramProgress) read
+ * `getSettings().telegram` and pass the relevant sub-shape in; this keeps the
+ * gate unit-testable and self-contained.
  *
  * This module owns its own tiny fetch wrapper (`callApi`) with
  * AbortSignal.timeout, deliberately NOT importing discord-api (different
@@ -39,9 +38,8 @@
  */
 
 import { basename } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { getSettings } from "../config";
-import { settingsFile } from "../paths";
 import { workspaceKey } from "../router/session-key";
 
 const API_BASE = "https://api.telegram.org/bot";
@@ -62,8 +60,8 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 /**
  * Config shape for the egress gate. Defined locally so the gate is
  * self-contained and unit-testable without the full Settings type.
- * Task 7 will add `groupDirectories` to TelegramConfig; callers here read
- * `getSettings().telegram` and spread in this sub-shape.
+ * Callers read `getSettings().telegram` and pass the relevant sub-shape in,
+ * keeping the gate pure and unit-testable.
  */
 export interface TelegramEgressConfig {
   groupDirectories: Record<string, string>;
@@ -153,7 +151,7 @@ async function callApi<T>(
  * free.
  *
  * Takes `groupDirectories` as a parameter (not via `getSettings()`) so it is
- * usable before Task 7 adds the field to TelegramConfig.
+ * pure and unit-testable without a live config.
  */
 export function resolveGroupCwd(
   chatId: string,
@@ -249,30 +247,13 @@ export function assertTelegramEgressAllowed(
 }
 
 /**
- * Build the egress config from current settings. `groupDirectories` is a
- * Task-7 field not yet in TelegramConfig, so we read it directly from the raw
- * settings JSON on disk rather than going through getSettings() which would
- * strip unknown fields. Synchronous (readFileSync) so callers stay synchronous.
+ * Build the egress config from current typed settings. Now that Task 7 added
+ * `groupDirectories` and `useBrokerSessions` to `TelegramConfig`, we read
+ * them directly from `getSettings().telegram` — no raw file read needed.
  */
 function buildEgressCfg(): TelegramEgressConfig {
-  const { allowedUserIds } = getSettings().telegram;
-  let groupDirectories: Record<string, string> = {};
-  try {
-    const raw = JSON.parse(readFileSync(settingsFile(), "utf8")) as {
-      telegram?: { groupDirectories?: Record<string, unknown> };
-    };
-    const rawMap = raw?.telegram?.groupDirectories;
-    if (rawMap && typeof rawMap === "object") {
-      groupDirectories = Object.fromEntries(
-        Object.entries(rawMap)
-          .filter(([, v]) => typeof v === "string")
-          .map(([k, v]) => [k, v as string]),
-      );
-    }
-  } catch {
-    // Settings file missing or unparseable — groupDirectories stays empty.
-  }
-  return { groupDirectories, allowedUserIds };
+  const { groupDirectories, allowedUserIds } = getSettings().telegram;
+  return { groupDirectories: groupDirectories ?? {}, allowedUserIds };
 }
 
 async function sendDocumentToChat(token: string, chatId: string, filePath: string): Promise<void> {
@@ -330,11 +311,7 @@ export async function brokerTelegramReply(
   replyTo?: string,
   files?: string[],
 ): Promise<void> {
-  const tg = getSettings().telegram as {
-    token: string;
-    allowedUserIds: number[];
-    groupDirectories?: Record<string, string>;
-  };
+  const tg = getSettings().telegram;
   const token = tg.token;
   if (!token) throw new Error("brokerTelegramReply: Telegram token not configured");
   const cfg = buildEgressCfg();
@@ -377,7 +354,7 @@ export async function brokerTelegramReply(
   }
 }
 
-// brokerTelegramProgress: chatId -> the message id of the current turn's editable
+// brokerTelegramProgress: chatId → the message id of the current turn's editable
 // status line. The first call sends it; each subsequent call edits it in place
 // (editMessageText), so the user watches the agent's intent update without spam.
 const tgStatusMsg = new Map<string, number>();

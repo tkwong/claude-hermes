@@ -204,6 +204,23 @@ describe("loadSettings / reloadSettings", () => {
     expect(settings.plugins.preflightOnStart).toBe(false);
   });
 
+  test("telegram config parses groupDirectories + useBrokerSessions", async () => {
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "t",
+          allowedUserIds: [1],
+          groupDirectories: { "-100": "/p/proj" },
+          useBrokerSessions: true,
+        },
+      }),
+    );
+    await config.reloadSettings();
+    const cfg = config.getSettings().telegram;
+    expect(cfg.groupDirectories).toEqual({ "-100": "/p/proj" });
+    expect(cfg.useBrokerSessions).toBe(true);
+  });
+
   test("reloadSettings bypasses cache and picks up on-disk changes", async () => {
     // Seed an initial settings file and prime the cache via reloadSettings
     // (loadSettings would return whatever a previous test left cached).
