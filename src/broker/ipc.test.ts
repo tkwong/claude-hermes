@@ -190,6 +190,42 @@ describe("broker ipc (fake shim)", () => {
     shim2.close();
   });
 
+  test("#57: one final reply closes the WHOLE replayed backlog (≤ seq), not just the triggering row", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("s-batch", token, 7);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    // Three backlog messages delivered into the lane (the replayed batch).
+    const r1 = await ipc.sendInbound("s-batch", "m1", metaFor("s-batch", "b1"));
+    const r2 = await ipc.sendInbound("s-batch", "m2", metaFor("s-batch", "b2"));
+    const r3 = await ipc.sendInbound("s-batch", "m3", metaFor("s-batch", "b3"));
+    for (const seq of [r1.seq, r2.seq, r3.seq]) {
+      shim.send({ type: "inbound_ack", sessionKey: "s-batch", seq });
+    }
+
+    // The lane reads the whole batch and emits ONE final reply, tagged with the
+    // latest seq (what the shim attaches for the turn).
+    shim.send({
+      type: "reply",
+      sessionKey: "s-batch",
+      rpcId: "rb",
+      chat_id: "chan-A",
+      text: "answered the batch",
+      seq: r3.seq,
+      final: true,
+    });
+    await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "rb");
+
+    // ALL three rows must be closed → a reconnect replays nothing. Pre-fix this was
+    // 2 (only r3 closed; r1+r2 leaked → the forever-replay backlog that jams a lane).
+    const shim2 = new FakeShim(sockPath);
+    await shim2.hello("s-batch", token, 77);
+    const ack2 = await shim2.waitFor((m) => m.type === "hello_ack");
+    expect(ack2.replayCount).toBe(0);
+    shim.close();
+    shim2.close();
+  });
+
   test("progress reply (no seq / final:false) does NOT mark answered → row still replays", async () => {
     const shim = new FakeShim(sockPath);
     await shim.hello("s3", token, 3);

@@ -34,7 +34,15 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import { getRow, getRowByMsgId, markAnswered, markDelivered, recordInbound, replayFor } from "./inbox";
+import {
+  getRow,
+  getRowByMsgId,
+  markAnsweredThrough,
+  markDelivered,
+  recordInbound,
+  replayFor,
+  REPLAY_MAX_DELIVERED_AGE_MS,
+} from "./inbox";
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
 export const PING_INTERVAL_MS = 10_000;
@@ -547,7 +555,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     // live) so it cannot land ahead of a still-streaming replayed frame.
     let rows: InboxRow[] = [];
     try {
-      rows = replayFor(db, sessionKey);
+      rows = replayFor(db, sessionKey, Date.now() - REPLAY_MAX_DELIVERED_AGE_MS);
     } catch (e) {
       logErr(`replay query failed for ${sessionKey}: ${String(e)}`);
     }
@@ -651,9 +659,12 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         // answered row). Progress replies leave the row open + replayable.
         if (isFinal && seq !== null) {
           try {
-            markAnswered(db, seq);
+            // Close the WHOLE replayed batch ≤ seq, not just this one row (#57):
+            // a lane that answers a multi-row replay with one final reply otherwise
+            // leaves the earlier rows delivered-not-answered → they replay forever.
+            markAnsweredThrough(db, sessionKey, seq);
           } catch (e) {
-            logErr(`markAnswered(${seq}) failed: ${String(e)}`);
+            logErr(`markAnsweredThrough(${sessionKey}, ${seq}) failed: ${String(e)}`);
           }
           // Row is closed — its delivery cache entry (if any survived) is dead.
           seqToMsgId.delete(seq);
@@ -724,9 +735,9 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         );
         if (seq !== null) {
           try {
-            markAnswered(db, seq);
+            markAnsweredThrough(db, sessionKey, seq);
           } catch (e) {
-            logErr(`markAnswered(${seq}) on create_thread failed: ${String(e)}`);
+            logErr(`markAnsweredThrough(${sessionKey}, ${seq}) on create_thread failed: ${String(e)}`);
           }
           seqToMsgId.delete(seq);
         }

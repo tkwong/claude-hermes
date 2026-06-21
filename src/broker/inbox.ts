@@ -195,6 +195,33 @@ export function markAnswered(db: Database, seq: number): void {
   );
 }
 
+/**
+ * Close EVERY pending/delivered row for `sessionKey` with seq ≤ `seq` (idempotent).
+ *
+ * The single-seq `markAnswered` assumed 1 inbound → 1 reply, but `replayFor`
+ * re-delivers ALL delivered-not-answered rows on each spawn; a lane that reads a
+ * replayed batch and emits ONE final reply closed only that one seq, leaving the
+ * rest to replay forever — the #57 backlog jam that eventually wedges a lane.
+ * Closing the whole batch ≤ seq (everything the lane had in context when it
+ * replied) stops the leak at source.
+ *
+ * One-shot wf-complete nudges (#55) keep their own lifecycle: a nudge BELOW seq is
+ * NOT bulk-closed (it must replay until the lane actually reports its workflow
+ * result), but the EXACT triggering seq always closes even if it is a nudge (a
+ * reply driven BY the nudge answers it).
+ */
+export function markAnsweredThrough(db: Database, sessionKey: string, seq: number): void {
+  db.run(
+    `UPDATE inbox
+     SET state = 'answered', answered_at = ?
+     WHERE session_key = ?
+       AND state IN ('pending','delivered')
+       AND seq <= ?
+       AND (discord_msg_id NOT LIKE ? OR seq = ?)`,
+    [Date.now(), sessionKey, seq, `${WORKFLOW_COMPLETE_MSG_PREFIX}%`, seq],
+  );
+}
+
 // --- workflow-completion watches (#55) ---
 //
 // Active workflow watches live in the same broker DB as the inbox (one storage,
@@ -266,8 +293,25 @@ export function pruneAnsweredRows(db: Database, cutoffMs: number): number {
 export const WORKFLOW_COMPLETE_MSG_PREFIX = "wf-complete:";
 
 /**
+ * A delivered-but-unanswered row older than this is treated as stale and is NOT
+ * re-served on spawn — the backstop half of the #57 fix. `markAnsweredThrough`
+ * stops the leak at source; this bounds the blast radius if any other path ever
+ * leaves a row open, so a multi-day backlog can never pile up and jam a cold
+ * start. Generous (48h) on purpose: a genuinely-recent unanswered message (lane
+ * reaped, user returns hours later) must still replay; only long-abandoned rows
+ * are cut. PENDING rows (never delivered, never seen) are never age-capped.
+ */
+export const REPLAY_MAX_DELIVERED_AGE_MS = 48 * 60 * 60_000;
+
+/**
  * Ordered replay set for a reconnecting shim: every pending OR
  * delivered-not-answered row for the session, by seq ascending.
+ *
+ * `deliveredFloorMs` (created_at floor, epoch ms) drops `delivered` rows older
+ * than the floor — the #57 age-cap backstop. Default 0 = replay all (the unit
+ * tests rely on this; the live caller passes `Date.now() - REPLAY_MAX_DELIVERED_AGE_MS`).
+ * Only `delivered` rows are age-gated; `pending` rows (never seen by a lane) always
+ * replay regardless of age.
  *
  * EXCEPTION — workflow-completion nudges are ONE-SHOT: a `wf-complete:` row that
  * has already been DELIVERED is excluded, so it is never re-served on a later
@@ -280,15 +324,16 @@ export const WORKFLOW_COMPLETE_MSG_PREFIX = "wf-complete:";
  * cold-started replacement lane still gets it. The result file is durable, so a
  * lost nudge is recoverable by a re-armed watcher rather than replayed forever.
  */
-export function replayFor(db: Database, sessionKey: string): InboxRow[] {
+export function replayFor(db: Database, sessionKey: string, deliveredFloorMs = 0): InboxRow[] {
   const rows = db
     .query(
       `SELECT * FROM inbox
        WHERE session_key = ? AND state IN ('pending','delivered')
          AND NOT (state = 'delivered' AND discord_msg_id LIKE ?)
+         AND NOT (state = 'delivered' AND created_at < ?)
        ORDER BY seq ASC`,
     )
-    .all(sessionKey, `${WORKFLOW_COMPLETE_MSG_PREFIX}%`) as RawInboxRow[];
+    .all(sessionKey, `${WORKFLOW_COMPLETE_MSG_PREFIX}%`, deliveredFloorMs) as RawInboxRow[];
   return rows.map(toRow);
 }
 

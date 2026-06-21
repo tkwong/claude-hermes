@@ -3,8 +3,10 @@ import { describe, expect, test } from "bun:test";
 import {
   backlogSessions,
   closeInbox,
+  getRow,
   getRowByMsgId,
   markAnswered,
+  markAnsweredThrough,
   markDelivered,
   openInbox,
   pruneAnsweredRows,
@@ -163,6 +165,102 @@ describe("workflow_watches table — #55 (replaces the JSON watch store)", () =>
     expect(got.map((w) => w.chatId)).toEqual(["fresh"]);
     // the old row was deleted, not just filtered
     expect(loadWorkflowWatches(db, 0).map((w) => w.chatId)).toEqual(["fresh"]);
+    closeInbox(db);
+  });
+});
+
+describe("markAnsweredThrough — #57 batch close (close ≤ seq, not just the one)", () => {
+  test("closes every pending/delivered row ≤ seq for the session; leaves later rows replayable", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:t";
+    const a = record(db, sk, "a");
+    markDelivered(db, a.seq);
+    const b = record(db, sk, "b");
+    markDelivered(db, b.seq);
+    const c = record(db, sk, "c");
+    markDelivered(db, c.seq);
+
+    markAnsweredThrough(db, sk, b.seq);
+
+    const replay = replayFor(db, sk).map((r) => r.seq);
+    expect(replay).not.toContain(a.seq); // < seq → closed
+    expect(replay).not.toContain(b.seq); // == seq → closed
+    expect(replay).toContain(c.seq); // > seq → still open
+    closeInbox(db);
+  });
+
+  test("does not touch rows belonging to another session", () => {
+    const db = openInbox(":memory:");
+    const mine = record(db, "workspace:mine", "m");
+    markDelivered(db, mine.seq);
+    const other = record(db, "workspace:other", "o");
+    markDelivered(db, other.seq);
+
+    markAnsweredThrough(db, "workspace:mine", 9_999_999);
+
+    expect(getRow(db, mine.seq)?.state).toBe("answered");
+    expect(getRow(db, other.seq)?.state).toBe("delivered"); // untouched
+    closeInbox(db);
+  });
+
+  test("preserves an earlier wf-complete nudge (its own one-shot lifecycle) while closing the normal batch", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:wf";
+    const nudge = record(db, sk, `${WORKFLOW_COMPLETE_MSG_PREFIX}${sk}:/p/wf.json`); // earlier, pending
+    const userMsg = record(db, sk, "user-msg"); // later
+    markDelivered(db, userMsg.seq);
+
+    markAnsweredThrough(db, sk, userMsg.seq);
+
+    expect(getRow(db, userMsg.seq)?.state).toBe("answered"); // batch closed
+    expect(getRow(db, nudge.seq)?.state).toBe("pending"); // nudge preserved → still replays
+    expect(replayFor(db, sk).map((r) => r.seq)).toContain(nudge.seq);
+    closeInbox(db);
+  });
+
+  test("still closes the triggering row when it IS a wf-complete nudge", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:wf2";
+    const nudge = record(db, sk, `${WORKFLOW_COMPLETE_MSG_PREFIX}${sk}:/p/wf.json`);
+    markDelivered(db, nudge.seq);
+
+    markAnsweredThrough(db, sk, nudge.seq); // a reply driven BY the nudge answers it
+
+    expect(getRow(db, nudge.seq)?.state).toBe("answered");
+    closeInbox(db);
+  });
+});
+
+describe("replayFor — delivered age cap (#57 backstop)", () => {
+  test("excludes a delivered row older than the floor; keeps pending regardless of age", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:age";
+    const stale = record(db, sk, "stale");
+    markDelivered(db, stale.seq);
+    const pending = record(db, sk, "pending"); // never delivered → never age-capped
+
+    // floor in the FUTURE → the delivered row's created_at is below the floor → dropped.
+    const replay = replayFor(db, sk, Date.now() + 60_000).map((r) => r.seq);
+    expect(replay).not.toContain(stale.seq);
+    expect(replay).toContain(pending.seq);
+    closeInbox(db);
+  });
+
+  test("a delivered row newer than the floor still replays", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:age2";
+    const fresh = record(db, sk, "fresh");
+    markDelivered(db, fresh.seq);
+    expect(replayFor(db, sk, Date.now() - 60_000).map((r) => r.seq)).toContain(fresh.seq);
+    closeInbox(db);
+  });
+
+  test("default (no floor arg) replays all delivered rows — backward compatible", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:age3";
+    const r = record(db, sk, "d");
+    markDelivered(db, r.seq);
+    expect(replayFor(db, sk).map((x) => x.seq)).toContain(r.seq);
     closeInbox(db);
   });
 });
