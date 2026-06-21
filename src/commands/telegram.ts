@@ -407,7 +407,16 @@ export async function startTelegramGateway(
       if (!data.ok || !data.result.length) continue;
 
       for (const update of data.result) {
-        offset = update.update_id + 1;
+        const candidateOffset = update.update_id + 1;
+
+        // Track whether every inbound in this update was durably persisted to
+        // the inbox. If any sendInbound call throws (genuine insert failure —
+        // NOT a de-dup conflict, which returns inserted:false and is safe to
+        // advance past), we must NOT advance the offset: doing so would lose
+        // that message forever because getUpdates won't re-deliver it.
+        // inbox message_id UNIQUE dedup makes re-delivery safe, so erring
+        // toward replay (not advancing) is the correct conservative choice.
+        let allPersisted = true;
 
         // Collect text-bearing messages from this update
         const incomingMessages = [
@@ -450,14 +459,20 @@ export async function startTelegramGateway(
           // Push to broker
           try {
             const rec = await sendInbound(sessionKey, content, meta);
+            // A de-dup (inserted:false, row already in inbox) is durably handled —
+            // safe to advance the offset past this update.
             if (rec.inserted && awaitDelivered) {
               await awaitDelivered(sessionKey, meta.message_id);
             }
           } catch (err) {
+            // sendInbound threw: the row was NOT durably written to the inbox.
+            // Mark this update as not fully persisted so we withhold writeOffset
+            // and let getUpdates re-deliver it on the next poll (safe: the inbox
+            // UNIQUE dedup turns a re-delivery into a no-op once the DB recovers).
+            allPersisted = false;
             console.error(
               `[Telegram] broker lane error for ${sessionKey}: ${err instanceof Error ? err.message : err}`,
             );
-            // Message is durable in the inbox; the lane will replay on recovery.
             await sendMessage(
               config.token,
               msg.chat.id,
@@ -474,11 +489,16 @@ export async function startTelegramGateway(
           }).catch(() => {});
         }
 
-        // Persist offset AFTER the update is fully handled (inbox insert +
-        // callback ack). At-least-once delivery is safe because the inbox
-        // deduplicates on message_id UNIQUE — a re-delivered update on restart
-        // returns inserted:false instead of creating a duplicate.
-        await writeOffset(offset, workCwd);
+        // Persist offset ONLY when every inbound in this update was durably
+        // written to the inbox (or was a safe de-dup). If any sendInbound
+        // threw, skip writeOffset so getUpdates re-delivers the update on
+        // restart. Re-delivery is safe because the inbox deduplicates on
+        // message_id UNIQUE — a successful insert the next time turns the
+        // re-delivered update into a no-op for already-persisted messages.
+        if (allPersisted) {
+          offset = candidateOffset;
+          await writeOffset(offset, workCwd);
+        }
       }
     } catch (err) {
       if (!running) break;
