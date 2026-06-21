@@ -769,7 +769,6 @@ function rpcWorkflowWatch(args: {
 function rpcFetchHistory(args: {
   chat_id: string;
   limit?: number;
-  before_id?: number;
 }): Promise<FetchHistoryAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<FetchHistoryAck>((resolve) => {
@@ -787,7 +786,6 @@ function rpcFetchHistory(args: {
       rpcId,
       chat_id: args.chat_id,
       limit: args.limit,
-      before_id: args.before_id,
     });
   });
 }

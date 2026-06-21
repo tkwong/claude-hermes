@@ -4,6 +4,7 @@ import {
   backlogSessions,
   closeInbox,
   getRowByMsgId,
+  latestChatSource,
   logMessage,
   markAnswered,
   markDelivered,
@@ -201,5 +202,62 @@ describe("metaSource — #telegram source discriminator", () => {
     expect(metaSource({})).toBe("discord");
     expect(metaSource(null)).toBe("discord");
     expect(metaSource(undefined)).toBe("discord");
+  });
+});
+
+describe("latestChatSource — source resolution for fetch_history", () => {
+  const SK = "workspace:lat";
+  const CHAT = "c-lat";
+
+  test("returns 'telegram' when the newest message_log row has source=telegram", () => {
+    const db = openInbox(":memory:");
+    logMessage(db, { source: "telegram", chatId: CHAT, sessionKey: SK, direction: "in", content: "hi", ts: 1000 });
+    expect(latestChatSource(db, SK, CHAT)).toBe("telegram");
+    closeInbox(db);
+  });
+
+  test("returns 'discord' when the newest message_log row has source=discord", () => {
+    const db = openInbox(":memory:");
+    logMessage(db, { source: "discord", chatId: CHAT, sessionKey: SK, direction: "in", content: "hi", ts: 1000 });
+    expect(latestChatSource(db, SK, CHAT)).toBe("discord");
+    closeInbox(db);
+  });
+
+  test("falls back to inbox meta_json source=telegram when no message_log row exists", () => {
+    const db = openInbox(":memory:");
+    // Insert an inbox row whose meta_json has source: "telegram"
+    const metaWithTelegram: InboxMeta = {
+      chat_id: CHAT,
+      message_id: "m1",
+      user: "u",
+      user_id: "uid",
+      ts: "t",
+      cwd: "/tmp",
+      source: "telegram",
+    };
+    db.run(
+      `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
+      [SK, "msg-lat-1", CHAT, "x", JSON.stringify(metaWithTelegram), Date.now()],
+    );
+    expect(latestChatSource(db, SK, CHAT)).toBe("telegram");
+    closeInbox(db);
+  });
+
+  test("returns 'discord' when neither message_log nor inbox row exists (default)", () => {
+    const db = openInbox(":memory:");
+    expect(latestChatSource(db, SK, CHAT)).toBe("discord");
+    closeInbox(db);
+  });
+
+  test("returns 'discord' when the inbox row has malformed meta_json and no message_log (try/catch path)", () => {
+    const db = openInbox(":memory:");
+    db.run(
+      `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
+      [SK, "msg-lat-bad", CHAT, "x", "not-valid-json{{{", Date.now()],
+    );
+    expect(latestChatSource(db, SK, CHAT)).toBe("discord");
+    closeInbox(db);
   });
 });
