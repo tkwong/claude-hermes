@@ -20,7 +20,6 @@
 import { writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { hermesDir } from "../paths";
-import { resolveGroupCwd } from "./telegram-egress";
 import { workspaceKey } from "../router/session-key";
 import type { InboxMeta } from "../broker/inbox";
 import { logMessage } from "../broker/inbox";
@@ -409,8 +408,6 @@ export async function startTelegramGateway(
 
       for (const update of data.result) {
         offset = update.update_id + 1;
-        // Persist offset after each update so a restart recovers cleanly
-        void writeOffset(offset, workCwd);
 
         // Collect text-bearing messages from this update
         const incomingMessages = [
@@ -431,7 +428,7 @@ export async function startTelegramGateway(
           const mapped = telegramMessageToInbound(msg, config);
           if (!mapped) continue;
 
-          const { sessionKey, cwd: msgCwd, content, meta } = mapped;
+          const { sessionKey, content, meta } = mapped;
           const chatIdStr = meta.chat_id;
 
           // Log inbound (Task 2 seam)
@@ -476,6 +473,12 @@ export async function startTelegramGateway(
             callback_query_id: update.callback_query.id,
           }).catch(() => {});
         }
+
+        // Persist offset AFTER the update is fully handled (inbox insert +
+        // callback ack). At-least-once delivery is safe because the inbox
+        // deduplicates on message_id UNIQUE — a re-delivered update on restart
+        // returns inserted:false instead of creating a duplicate.
+        await writeOffset(offset, workCwd);
       }
     } catch (err) {
       if (!running) break;
