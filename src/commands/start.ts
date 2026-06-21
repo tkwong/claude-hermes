@@ -1,8 +1,9 @@
 import { mkdir, unlink, writeFile } from "fs/promises";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
-import { claudeDir, projectClaudeSettingsFile, statuslineFile } from "../paths";
+import { claudeDir, projectClaudeSettingsFile, settingsFile, statuslineFile } from "../paths";
 import {
   type HeartbeatConfig,
   initConfig,
@@ -27,7 +28,8 @@ import {
 } from "../runner";
 import type { BrokerIpc } from "../broker/ipc";
 import type { InboxMeta } from "../broker/inbox";
-import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource } from "../broker/inbox";
+import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, logMessage } from "../broker/inbox";
+import { egressTarget } from "./start-egress";
 import { type StateData, writeState } from "../statusline";
 import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
@@ -609,14 +611,20 @@ export async function start(args: string[] = []) {
   const daemonStartedAt = Date.now();
 
   // --- Telegram ---
+  // Outbound-only handle for the metered/forward path (heartbeat + job result
+  // forwards). INBOUND is broker-only now: Task 5 removed the legacy metered
+  // `startPolling` loop, so the getUpdates gateway is started from inside
+  // startBroker() (where brokerIpc.sendInbound + the inbox db are in scope),
+  // gated on settings.telegram.useBrokerSessions. initTelegram therefore only
+  // wires the direct `sendTelegramMessage` sender — it must NOT reference the
+  // removed startPolling (that was the Task-5 reviewer's daemon-breaking bug).
   let telegramSend: ((chatId: number, text: string) => Promise<void>) | null = null;
   let telegramToken = "";
 
   async function initTelegram(token: string) {
     if (token && token !== telegramToken) {
-      const { startPolling, sendMessage } = await import("./telegram");
-      startPolling(debugFlag);
-      telegramSend = (chatId, text) => sendMessage(token, chatId, text);
+      const { sendTelegramMessage } = await import("./telegram");
+      telegramSend = (chatId, text) => sendTelegramMessage(token, chatId, text);
       telegramToken = token;
       console.log(`[${ts()}] Telegram: enabled`);
     } else if (!token && telegramToken) {
@@ -706,6 +714,11 @@ export async function start(args: string[] = []) {
       setBrokerSupervisor,
       pruneOldAttachments,
     } = await import("./discord");
+    // Telegram egress (Task 4) + inbound gateway (Task 5). The source router
+    // below picks the Telegram path when latestChatSource() says "telegram";
+    // the gateway is started further down (behind the telegram broker flag).
+    const { brokerTelegramReply, brokerTelegramProgress } = await import("./telegram-egress");
+    const { startTelegramGateway } = await import("./telegram");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
     // high-effort) turn. Started on inbound delivery, refreshed every 8s (Discord
@@ -893,19 +906,45 @@ export async function start(args: string[] = []) {
       inboxDb,
       onReply: async ({ sessionKey, chatId, text, replyTo, files, final }) => {
         // Egress = the lane is mid-turn, not idle — keep the idle-reap away (#1).
+        // Bump activity for BOTH platforms BEFORE routing so a Telegram turn is
+        // protected from the reaper exactly like a Discord one.
         supervisor.markActivity(sessionKey);
-        // Turn done → remove the live status message BEFORE posting the answer, so
-        // the user sees the answer land (not a stale "🔍 …" lingering above it).
-        if (final) clearBrokerStatus(chatId);
-        try {
-          await brokerReply(sessionKey, chatId, text, replyTo, files);
-        } finally {
-          // Turn done → drop the typing indicator (progress replies keep it on) and
-          // retire any mid-turn thread redirect so the NEXT message routes normally.
-          if (final) {
-            stopTyping(chatId);
-            clearChatRedirect(chatId);
+        // The IPC reply frame carries no platform discriminator — resolve the
+        // row's source from the durable inbox (REUSE the same helper the
+        // fetch_history tool uses) and route accordingly.
+        const source = latestChatSource(inboxDb, sessionKey, chatId);
+        if (egressTarget(source) === "telegram") {
+          await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
+        } else {
+          // Turn done → remove the live status message BEFORE posting the answer, so
+          // the user sees the answer land (not a stale "🔍 …" lingering above it).
+          if (final) clearBrokerStatus(chatId);
+          try {
+            await brokerReply(sessionKey, chatId, text, replyTo, files);
+          } finally {
+            // Turn done → drop the typing indicator (progress replies keep it on) and
+            // retire any mid-turn thread redirect so the NEXT message routes normally.
+            if (final) {
+              stopTyping(chatId);
+              clearChatRedirect(chatId);
+            }
           }
+        }
+        // Outbound side of the recall log (mirrors the inbound logMessage). Only
+        // reached after a SUCCESSFUL send — a throw above skips it so the log
+        // never records a reply that didn't land. Best-effort: a log failure must
+        // not turn a delivered reply into a failed egress (the lane already sent).
+        try {
+          logMessage(inboxDb, {
+            source,
+            chatId,
+            sessionKey,
+            direction: "out",
+            content: text,
+            ts: Date.now(),
+          });
+        } catch (err) {
+          console.error(`[${ts()}] [broker] out-log failed for ${sessionKey}: ${String(err)}`);
         }
       },
       onInbound: ({ chatId }) => {
@@ -917,6 +956,12 @@ export async function start(args: string[] = []) {
       },
       onProgress: ({ sessionKey, chatId, text }) => {
         supervisor.markActivity(sessionKey); // mid-turn signal — see onReply (#1)
+        // Same source split as onReply: a Telegram chat's status line is edited
+        // in place by brokerTelegramProgress; Discord keeps its existing path.
+        const source = latestChatSource(inboxDb, sessionKey, chatId);
+        if (egressTarget(source) === "telegram") {
+          return brokerTelegramProgress(sessionKey, chatId, text);
+        }
         return brokerProgress(sessionKey, chatId, text);
       },
       onCreateThread: async ({ sessionKey, parentChatId, name, seedText }) => {
@@ -985,6 +1030,52 @@ export async function start(args: string[] = []) {
 
     brokerIpc = ipc;
     setBrokerIpc(ipc);
+
+    // --- Telegram inbound gateway (broker-only) ---
+    // Task 5 removed the legacy metered `startPolling` loop, so Telegram inbound
+    // now flows ONLY through the broker: start the getUpdates gateway here, where
+    // ipc.sendInbound + the inbox db are in scope, behind the telegram broker
+    // flag. `groupDirectories` + `telegram.useBrokerSessions` are Task-7 fields
+    // not yet on the parsed TelegramConfig, so they're read from the raw settings
+    // JSON — the SAME pragmatic bridge telegram-egress.ts's buildEgressCfg uses
+    // until Task 7 lands. The gateway is an infinite long-poll loop, so it's
+    // fired-and-forget (NOT awaited — awaiting would block broker bring-up).
+    {
+      const tgToken = currentSettings.telegram.token;
+      const tgAllowed = currentSettings.telegram.allowedUserIds;
+      let tgUseBroker = false;
+      let tgGroupDirs: Record<string, string> = {};
+      try {
+        const rawTg = (
+          JSON.parse(readFileSync(settingsFile(), "utf8")) as {
+            telegram?: { useBrokerSessions?: unknown; groupDirectories?: Record<string, unknown> };
+          }
+        ).telegram;
+        tgUseBroker = rawTg?.useBrokerSessions === true;
+        const rawMap = rawTg?.groupDirectories;
+        if (rawMap && typeof rawMap === "object") {
+          tgGroupDirs = Object.fromEntries(
+            Object.entries(rawMap)
+              .filter(([, v]) => typeof v === "string")
+              .map(([k, v]) => [k, v as string]),
+          );
+        }
+      } catch {
+        // Settings missing/unparseable → telegram broker stays off (fail-closed).
+      }
+      if (tgToken && tgUseBroker) {
+        console.log(`[${ts()}] [broker] starting Telegram inbound gateway`);
+        void startTelegramGateway(
+          { token: tgToken, allowedUserIds: tgAllowed, groupDirectories: tgGroupDirs },
+          (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
+          (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
+          inboxDb,
+        ).catch((err) => {
+          console.error(`[${ts()}] [broker] Telegram gateway exited: ${String(err)}`);
+        });
+      }
+    }
+
     // Re-arm any workflow-completion watches a prior daemon left unfinished (#55).
     // Completion is keyed on the durable result file, so a re-armed watcher injects
     // immediately if the workflow already finished while we were down; otherwise it

@@ -495,10 +495,18 @@ export async function startTelegramGateway(
 export { sendMessage as sendTelegramMessage };
 
 /**
- * Standalone entry point (bun run src/index.ts telegram).
- * Task 6 replaces this with real settings wiring + broker IPC.
- * For now it acts as a no-op stub so index.ts can import it without crashing.
+ * Standalone entry point (`hermes telegram` → bun run src/index.ts telegram).
+ *
+ * Telegram inbound is now BROKER-COUPLED: the getUpdates gateway pushes through
+ * `ipc.sendInbound` and persists to the broker-owned inbox db, both of which only
+ * exist once the broker is up (start.ts → startBroker → startTelegramGateway,
+ * gated on telegram.useBrokerSessions). There is no standalone metered Telegram
+ * loop anymore (Task 5 removed it). So this entry delegates to the full daemon
+ * boot — the real wiring that starts the gateway — rather than pretending to run
+ * a half-broker here. It honestly does what `hermes start` does; the Telegram
+ * path comes up inside it when configured.
  */
 export async function telegram(): Promise<void> {
-  console.log("[Telegram] gateway not yet wired (Task 6 pending).");
+  const { start } = await import("./start");
+  await start();
 }
