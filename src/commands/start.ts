@@ -1056,7 +1056,7 @@ export async function start(args: string[] = []) {
       onFetchHistory: async (sessionKey, chatId, limit) => {
         try {
           const source = latestChatSource(inboxDb, sessionKey, chatId);
-          const rows = readMessageLog(inboxDb, source, chatId, limit);
+          const rows = readMessageLog(inboxDb, source, chatId, limit, sessionKey);
           return rows.map((r) => ({ direction: r.direction, content: r.content, ts: r.ts }));
         } catch (err) {
           console.error(`[${ts()}] fetch_history failed for ${sessionKey}: ${String(err)}`);

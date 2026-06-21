@@ -179,7 +179,7 @@ describe("message_log — unified recall store", () => {
     logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "in", content: "hi", ts: 1000 });
     logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "out", content: "yo", ts: 1001 });
     logMessage(db, { source: "discord", chatId: "c2", sessionKey: "workspace:b", direction: "in", content: "other", ts: 1002 });
-    const got = readMessageLog(db, "telegram", "c1", 10);
+    const got = readMessageLog(db, "telegram", "c1", 10, "workspace:a");
     expect(got.map((m) => m.content)).toEqual(["hi", "yo"]); // chronological, only c1
     closeInbox(db);
   });
@@ -189,8 +189,49 @@ describe("message_log — unified recall store", () => {
     for (let i = 0; i < MESSAGE_LOG_CHAT_CAP + 5; i++) {
       logMessage(db, { source: "telegram", chatId: "c", sessionKey: "s", direction: "in", content: `m${i}`, ts: i });
     }
-    expect(readMessageLog(db, "telegram", "c", MESSAGE_LOG_CHAT_CAP + 10).length).toBe(MESSAGE_LOG_CHAT_CAP);
+    expect(readMessageLog(db, "telegram", "c", MESSAGE_LOG_CHAT_CAP + 10, "s").length).toBe(MESSAGE_LOG_CHAT_CAP);
     closeInbox(db);
+  });
+
+  describe("SECURITY: session_key isolation in readMessageLog", () => {
+    test("session A cannot read session B's chat history (cross-lane exfiltration blocked)", () => {
+      const db = openInbox(":memory:");
+
+      // Session A logs messages in chat "cA"
+      logMessage(db, { source: "telegram", chatId: "cA", sessionKey: "session:A", direction: "in", content: "A user message", ts: 1000 });
+      logMessage(db, { source: "telegram", chatId: "cA", sessionKey: "session:A", direction: "out", content: "A bot reply", ts: 1001 });
+
+      // Session B logs messages in chat "cB"
+      logMessage(db, { source: "telegram", chatId: "cB", sessionKey: "session:B", direction: "in", content: "B user message", ts: 2000 });
+      logMessage(db, { source: "telegram", chatId: "cB", sessionKey: "session:B", direction: "out", content: "B bot reply", ts: 2001 });
+
+      // Session A tries to read session B's chat "cB" — must return empty (blocked)
+      const stolen = readMessageLog(db, "telegram", "cB", 10, "session:A");
+      expect(stolen).toEqual([]); // A cannot read B's chat
+
+      // Session A reads its OWN chat "cA" — must return A's rows correctly
+      const own = readMessageLog(db, "telegram", "cA", 10, "session:A");
+      expect(own.map((m) => m.content)).toEqual(["A user message", "A bot reply"]);
+
+      // Session B reads its OWN chat "cB" — must return B's rows correctly
+      const ownB = readMessageLog(db, "telegram", "cB", 10, "session:B");
+      expect(ownB.map((m) => m.content)).toEqual(["B user message", "B bot reply"]);
+
+      closeInbox(db);
+    });
+
+    test("spoofed chat_id from another session returns no rows (not a partial match)", () => {
+      const db = openInbox(":memory:");
+
+      // Only session B has rows for chat "shared-chat"
+      logMessage(db, { source: "discord", chatId: "shared-chat", sessionKey: "session:B", direction: "in", content: "secret", ts: 1000 });
+
+      // Session A queries "shared-chat" — must be empty even though the chat_id exists in DB
+      const result = readMessageLog(db, "discord", "shared-chat", 10, "session:A");
+      expect(result).toEqual([]);
+
+      closeInbox(db);
+    });
   });
 });
 

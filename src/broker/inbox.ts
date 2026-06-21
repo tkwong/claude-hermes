@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS message_log (
   content     TEXT    NOT NULL,
   ts          INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_message_log_chat ON message_log (source, chat_id, id);
+CREATE INDEX IF NOT EXISTS idx_message_log_chat ON message_log (source, chat_id, session_key, id);
 `;
 
 /**
@@ -306,11 +306,16 @@ export function logMessage(db: Database, m: MessageLogRow): void {
   );
 }
 
-/** Newest `limit` rows for a (source,chat), returned oldest-first (chronological). */
-export function readMessageLog(db: Database, source: MessageSource, chatId: string, limit: number): MessageLogRow[] {
+/**
+ * Newest `limit` rows for a (source, chat, sessionKey), returned oldest-first
+ * (chronological). The `sessionKey` parameter enforces the invariant that a
+ * lane can only read its OWN history: a spoofed chat_id belonging to another
+ * session simply returns no rows, preventing cross-lane history exfiltration.
+ */
+export function readMessageLog(db: Database, source: MessageSource, chatId: string, limit: number, sessionKey: string): MessageLogRow[] {
   const rows = db
-    .query(`SELECT * FROM message_log WHERE source = ? AND chat_id = ? ORDER BY id DESC LIMIT ?`)
-    .all(source, chatId, limit) as Array<{ source: string; chat_id: string; session_key: string; direction: string; content: string; ts: number }>;
+    .query(`SELECT * FROM message_log WHERE source = ? AND chat_id = ? AND session_key = ? ORDER BY id DESC LIMIT ?`)
+    .all(source, chatId, sessionKey, limit) as Array<{ source: string; chat_id: string; session_key: string; direction: string; content: string; ts: number }>;
   return rows
     .reverse()
     .map((r) => ({ source: r.source as MessageSource, chatId: r.chat_id, sessionKey: r.session_key, direction: r.direction as "in" | "out", content: r.content, ts: r.ts }));
