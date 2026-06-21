@@ -37,6 +37,8 @@ export interface InboxRow {
   answeredAt: number | null;
 }
 
+export type MessageSource = "discord" | "telegram";
+
 export interface InboxMeta {
   chat_id: string;
   message_id: string;
@@ -45,6 +47,17 @@ export interface InboxMeta {
   ts: string;
   thread_id?: string;
   cwd: string;
+  /**
+   * Which platform the inbound came from. A row persisted before telegram
+   * existed has no `source` in its meta_json, so a reader MUST treat an absent
+   * value as "discord" — use metaSource().
+   */
+  source?: MessageSource;
+}
+
+/** Read an InboxMeta's source, defaulting a legacy (sourceless) row to discord. */
+export function metaSource(meta: { source?: MessageSource } | null | undefined): MessageSource {
+  return meta?.source === "telegram" ? "telegram" : "discord";
 }
 
 /**

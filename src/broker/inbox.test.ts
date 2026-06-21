@@ -15,6 +15,8 @@ import {
   loadWorkflowWatches,
   WORKFLOW_COMPLETE_MSG_PREFIX,
   type InboxMeta,
+  metaSource,
+  type MessageSource,
 } from "./inbox";
 
 function meta(chatId: string): InboxMeta {
@@ -164,5 +166,16 @@ describe("workflow_watches table — #55 (replaces the JSON watch store)", () =>
     // the old row was deleted, not just filtered
     expect(loadWorkflowWatches(db, 0).map((w) => w.chatId)).toEqual(["fresh"]);
     closeInbox(db);
+  });
+});
+
+describe("metaSource — #telegram source discriminator", () => {
+  test("returns telegram when set", () => {
+    expect(metaSource({ source: "telegram" })).toBe("telegram");
+  });
+  test("defaults a legacy (sourceless) meta to discord", () => {
+    expect(metaSource({})).toBe("discord");
+    expect(metaSource(null)).toBe("discord");
+    expect(metaSource(undefined)).toBe("discord");
   });
 });
