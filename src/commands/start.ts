@@ -35,6 +35,7 @@ import { syncActiveSkills } from "../skills/bridge";
 import { getSharedDb } from "../state/shared-db";
 import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
+import { toFtsMatchQuery } from "../memory/scoring";
 import { watchWorkflow, type WorkflowWatcher } from "./workflow-progress";
 import { getDayAndMinuteAtOffset } from "../timezone";
 import {
@@ -941,7 +942,10 @@ export async function start(args: string[] = []) {
           // Prepend the durable-memory digest the metered path injects per turn.
           const digest = buildRuntimeMemoryDigest(memDb).trim();
           if (digest) out.push({ ts: new Date().toISOString(), role: "memory", text: digest });
-          for (const hit of searchMessages(memDb, query, { limit })) {
+          // Escape the raw lane query for FTS5 — an unescaped hyphen/colon/path
+          // token (e.g. the branch `broker-poc`) is read as a `column:` filter →
+          // "no such column" → the search throws and recall silently returns [] (#58).
+          for (const hit of searchMessages(memDb, toFtsMatchQuery(query), { limit })) {
             out.push({ ts: hit.ts, role: hit.role, text: hit.snippet });
           }
           return out;

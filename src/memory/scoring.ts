@@ -48,10 +48,16 @@ const ROLE_BASELINE: Record<ScoringRole, number> = {
 
 const TRIGGERS: ReadonlyArray<string> = ["remember", "todo", "?"];
 
-function needsPhraseQuoting(query: string): boolean {
-  if (query.includes('"')) return false; // caller already quoted something
-  // Bare operator chars that FTS5 would interpret structurally.
-  return /[-:^*+(){}[\]]/.test(query);
+/**
+ * Build a safe FTS5 MATCH string from a raw natural-language query. FTS5 treats
+ * `- : ^ * + ( ) { } [ ]` as operators / column-filter syntax, so an unescaped
+ * `broker-poc` or `thread:discord:1` makes FTS5 read a bareword as a column name
+ * → "no such column: …" (the recall_memory crash, #58). Phrase-quoting neutralises
+ * them. A query that already contains a `"` is assumed caller-quoted → passed through.
+ */
+export function toFtsMatchQuery(query: string): string {
+  if (query.includes('"')) return query;
+  return /[-:^*+(){}[\]]/.test(query) ? `"${query}"` : query;
 }
 
 export function heuristicImportance(role: ScoringRole, content: string): number {
@@ -110,10 +116,7 @@ export function searchWithScoring(
 ): ScoredHit[] {
   const weights = opts.weights ?? DEFAULT_WEIGHTS;
   const now = opts.now ?? new Date();
-  // FTS5 treats hyphens, colons, and other punctuation as operators (NEAR/NOT
-  // etc.). When the caller passes a raw token without quoting, wrap it in a
-  // phrase quote so those characters are treated as literals.
-  const ftsQuery = needsPhraseQuoting(query) ? `"${query.replace(/"/g, '""')}"` : query;
+  const ftsQuery = toFtsMatchQuery(query);
   const hits = search(db, ftsQuery, opts.filter ?? {});
 
   const stmt = db.prepare("SELECT role, content, ts, importance, last_access FROM messages WHERE id = ?");

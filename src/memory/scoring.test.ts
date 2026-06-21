@@ -379,6 +379,53 @@ describe("searchWithScoring", () => {
   });
 });
 
+describe("toFtsMatchQuery — FTS5 operator escaping (#58)", () => {
+  test("phrase-quotes a query containing FTS5 operator chars", () => {
+    expect(scoring.toFtsMatchQuery("broker-poc")).toBe('"broker-poc"');
+    expect(scoring.toFtsMatchQuery("thread:discord:1")).toBe('"thread:discord:1"');
+    expect(scoring.toFtsMatchQuery("foo*")).toBe('"foo*"');
+  });
+
+  test("leaves a plain query (no operator chars) unquoted", () => {
+    expect(scoring.toFtsMatchQuery("deploy backlog")).toBe("deploy backlog");
+  });
+
+  test("passes an already-quoted query through unchanged", () => {
+    expect(scoring.toFtsMatchQuery('"already quoted"')).toBe('"already quoted"');
+  });
+
+  test("a hyphen query no longer throws 'no such column' against real FTS5 (the recall_memory crash)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hermes-fts-escape-"));
+    mkdirSync(join(dir, ".claude", "hermes", "logs"), { recursive: true });
+    writeFileSync(join(dir, ".claude", "hermes", "settings.json"), JSON.stringify(MIN_SETTINGS, null, 2));
+    process.chdir(dir);
+    try {
+      const db = await shared.getSharedDb();
+      const s = sessionsRepo.upsertSession(db, {
+        key: "fts-escape",
+        scope: "test",
+        source: "test",
+        workspace: dir,
+      });
+      db.prepare(
+        `INSERT INTO messages (session_id, ts, role, content, importance) VALUES (?, ?, ?, ?, ?)`
+      ).run(s.id, new Date().toISOString(), "user", "notes about broker-poc stabilization", 5);
+
+      // Raw query reproduces the bug: FTS5 reads `poc` as a column.
+      expect(() => messagesRepo.search(db, "broker-poc")).toThrow(/no such column/);
+
+      // The escaped query is safe AND still matches the row.
+      const hits = messagesRepo.search(db, scoring.toFtsMatchQuery("broker-poc"));
+      expect(hits.length).toBe(1);
+      expect(hits[0].snippet).toContain("broker");
+    } finally {
+      await shared.resetSharedDbCache();
+      process.chdir(tempRoot);
+      await rmWithRetry(dir);
+    }
+  });
+});
+
 describe("appendMessage back-compat", () => {
   test("user message containing 'TODO' auto-sets importance=8 via the heuristic", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hermes-scoring-append-todo-"));
