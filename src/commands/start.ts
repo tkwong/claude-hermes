@@ -2,7 +2,8 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 import { homedir } from "node:os";
 import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
-import { claudeDir, projectClaudeSettingsFile, statuslineFile } from "../paths";
+import { claudeDir, projectClaudeSettingsFile, restartGuardFile, statuslineFile } from "../paths";
+import { createRestartGuard } from "../broker/restart-guard";
 import {
   type HeartbeatConfig,
   initConfig,
@@ -609,6 +610,12 @@ export async function start(args: string[] = []) {
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   const daemonStartedAt = Date.now();
 
+  // Restart-storm brake shared by BOTH self-exit watchdogs (REST + fleet-IPC). Each
+  // records its exit to disk (persists across the respawn); past the cap in the window
+  // the next watchdog trigger alerts the operator and stays up instead of looping. See
+  // docs/superpowers/plans/2026-06-22-watchdog-misjudgment-review.md.
+  const restartGuard = createRestartGuard({ path: restartGuardFile() });
+
   // --- Telegram ---
   let telegramSend: ((chatId: number, text: string) => Promise<void>) | null = null;
   let telegramToken = "";
@@ -648,6 +655,20 @@ export async function start(args: string[] = []) {
       const { configureRestWatchdog } = await import("./discord-api");
       configureRestWatchdog({
         onPersistentFailure: (n) => {
+          if (!restartGuard.requestSelfExit()) {
+            console.error(
+              `[${ts()}] [FATAL-SUPPRESSED] Discord REST wedged (${n} consecutive failures) but the restart-storm brake tripped — NOT exiting; staying up degraded. Manual intervention needed.`,
+            );
+            const op = currentSettings.discord.allowedUserIds[0];
+            if (token && op) {
+              void sendMessageToUser(
+                token,
+                op,
+                `🛑 Hermes restart-storm brake tripped (REST watchdog): the daemon has self-restarted too many times recently, so it stopped auto-restarting and is staying up degraded. Please check.`,
+              ).catch(() => {});
+            }
+            return;
+          }
           console.error(
             `[${ts()}] [FATAL] Discord REST wedged: ${n} consecutive connect/timeout failures with no response — exiting so launchd respawns a clean daemon.`,
           );
@@ -812,6 +833,21 @@ export async function start(args: string[] = []) {
       // clean daemon, whose boot reconcile re-joins threads + drains the inbox
       // backlog. Mirrors the REST watchdog's self-recovery.
       onFleetSilence: () => {
+        if (!restartGuard.requestSelfExit()) {
+          console.error(
+            `[${ts()}] [FATAL-SUPPRESSED] broker fleet-wide silence but the restart-storm brake tripped — NOT exiting; staying up degraded. Manual intervention needed.`,
+          );
+          const op = currentSettings.discord.allowedUserIds[0];
+          const tok = currentSettings.discord.token;
+          if (tok && op) {
+            void sendMessageToUser(
+              tok,
+              op,
+              `🛑 Hermes restart-storm brake tripped (fleet-IPC watchdog): the daemon has self-restarted too many times recently, so it stopped auto-restarting and is staying up degraded. Please check.`,
+            ).catch(() => {});
+          }
+          return;
+        }
         console.error(
           `[${ts()}] [FATAL] broker fleet-wide silence: no lane has ponged in minutes — exiting so launchd respawns a clean daemon.`,
         );

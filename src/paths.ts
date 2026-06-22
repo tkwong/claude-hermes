@@ -74,6 +74,10 @@ export function stateDbFile(cwd: string = process.cwd()): string {
   return join(hermesDir(cwd), "state.db");
 }
 
+export function restartGuardFile(cwd: string = process.cwd()): string {
+  return join(hermesDir(cwd), "restart-guard.json");
+}
+
 export function whisperDir(cwd: string = process.cwd()): string {
   return join(hermesDir(cwd), "whisper");
 }
