@@ -347,6 +347,43 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // T1a: a NOTEBOOK that repeatedly sleeps/wakes fires a suspend gap on every wake. The
+  // old fix bumped EVERY lane's lastPongAt to now() on each gap, which re-armed the wedge
+  // countdown — so a lane whose shim had actually died (never re-pongs) was masked forever:
+  // each gap reset its silence to 0 before it could reach staleLanePongMs. Grace is now a
+  // separate post-wake reconnect WINDOW (suspendGraceMs) that gates the wedge check without
+  // corrupting the real pong age, so a genuinely wedged lane is still caught once the window
+  // passes — even across repeated gaps.
+  test("repeated suspend gaps don't mask a genuinely wedged lane forever (T1a)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000, // gap threshold = 3x = 90s
+      staleLanePongMs: 90_000,
+      suspendGraceMs: 30_000, // post-wake reconnect window
+    });
+    await sup.ensureSession("workspace:wedge", "/tmp/p");
+    sup.markPong("workspace:wedge"); // last REAL pong at t=1,000,000; shim then dies, never pongs again
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    // The laptop repeatedly sleeps (~10 min each) with only brief awake windows between —
+    // and this lane's shim is dead, so it NEVER re-pongs across any of the cycles.
+    for (let cycle = 0; cycle < 4; cycle++) {
+      clock += 600_000; // sleep → suspend gap on wake
+      await sup.sweep();
+      clock += 30_000; // brief awake sweep
+      await sup.sweep();
+      clock += 30_000; // brief awake sweep
+      await sup.sweep();
+    }
+
+    // The wedged lane (real pong is now far past staleLanePongMs) must have been recycled —
+    // not perpetually masked by the per-gap grace.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
+
   // #4 monitoring: a wedged lane (live, tmux alive, but shim gone silent) self-heals
   // via the sweep — but silently. The operator must be ALERTED so a "the bot stopped
   // answering" wedge is visible without the user probing ("又唔理我").

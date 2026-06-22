@@ -131,6 +131,16 @@ export interface SessionSupervisorOptions {
    */
   staleLanePongMs?: number;
   /**
+   * Post-wake reconnect window. After a suspend gap (laptop sleep), every lane's
+   * pong timestamp is frozen — not a wedge, just a paused clock — and the shims need
+   * a beat to reconnect + pong. For this long after a gap the sweep SKIPS the wedge
+   * recycle (so a fleet of reconnecting lanes isn't mass-recycled, the 2026-06-12
+   * incident), but it does NOT touch the real pong age — so a lane whose shim is
+   * genuinely dead is still recycled once the window passes, even across the repeated
+   * gaps of a notebook that keeps sleeping (T1a). Default 30s; must be < staleLanePongMs.
+   */
+  suspendGraceMs?: number;
+  /**
    * Reap (kill tmux + drop the registry entry) a lane with no USER activity (no
    * inbound) for this long. Reclaims abandoned-conversation lanes so a long-lived
    * daemon doesn't accumulate idle claude processes. A reaped lane cold-starts on
@@ -254,6 +264,7 @@ const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
 const DEFAULT_STALE_LANE_PONG_MS = 90_000;
 const DEFAULT_IDLE_REAP_MS = 60 * 60_000; // 1 hour of no user activity → reap
 const DEFAULT_FLEET_SILENCE_MS = 5 * 60_000; // no pong from ANY lane this long → exit for a clean respawn
+const DEFAULT_SUSPEND_GRACE_MS = 30_000; // post-wake reconnect window before the wedge recycle re-arms
 const DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux";
 
 /**
@@ -380,6 +391,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
   const staleLanePongMs = opts.staleLanePongMs ?? DEFAULT_STALE_LANE_PONG_MS;
   const fleetSilenceMs = opts.fleetSilenceMs ?? DEFAULT_FLEET_SILENCE_MS;
+  const suspendGraceMs = opts.suspendGraceMs ?? DEFAULT_SUSPEND_GRACE_MS;
   const onFleetSilence = opts.onFleetSilence;
   // Idle-reap: kill a lane with no user activity for this long (0 = disabled).
   const idleReapMs = opts.idleReapMs ?? DEFAULT_IDLE_REAP_MS;
@@ -426,6 +438,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // socket server) and per-lane recycle can't help — exit for a clean launchd respawn.
   let lastAnyPongAt = now();
   let everPonged = false;
+  // Deadline of the post-wake reconnect window opened by the last suspend gap. While
+  // now() < suspendGraceUntil the sweep skips the wedge recycle (lanes are mid-reconnect),
+  // but the real lastPongAt is left UNTOUCHED so a genuinely dead lane is still caught the
+  // instant the window passes — even across the repeated gaps of a sleeping notebook (T1a).
+  let suspendGraceUntil = 0;
 
   function log(msg: string): void {
     console.error(`[${new Date().toLocaleTimeString()}] [broker/sessions] ${msg}`);
@@ -1012,18 +1029,20 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (shuttingDown) return;
     // Suspend grace: if far more wall-clock passed since the last sweep than the
     // sweep cadence, the MACHINE slept — every pong timestamp is frozen, not
-    // evidence of a wedge. Bump them all and judge liveness from the next sweep
-    // onward. Without this, a laptop sleep mass-recycled every lane at once and
-    // stacked failures until ALL breakers opened (2026-06-12 incident).
+    // evidence of a wedge. Open a short reconnect WINDOW (suspendGraceUntil) instead
+    // of bumping every lastPongAt: the old blanket bump marked dead shims as fresh, so
+    // on a notebook that keeps sleeping every gap re-armed the wedge countdown and a
+    // genuinely dead lane was masked forever (T1a). The window suppresses the wedge
+    // recycle for suspendGraceMs after a wake (lanes are mid-reconnect → don't mass-
+    // recycle them, the 2026-06-12 incident) but leaves the real pong age intact, so a
+    // lane that never re-pongs IS recycled the instant the window passes.
     const sinceLastSweep = now() - lastSweepAt;
     lastSweepAt = now();
     if (sweepIntervalMs > 0 && sinceLastSweep > sweepIntervalMs * 3) {
       log(
-        `sweep: suspend gap detected (${Math.round(sinceLastSweep / 1000)}s since last sweep); granting pong grace to all lanes`,
+        `sweep: suspend gap detected (${Math.round(sinceLastSweep / 1000)}s since last sweep); opening a ${Math.round(suspendGraceMs / 1000)}s reconnect window`,
       );
-      for (const entry of registry.values()) {
-        entry.lastPongAt = now();
-      }
+      suspendGraceUntil = now() + suspendGraceMs;
       // Give the fleet a fresh reconnect window after a wake before the fleet-IPC
       // watchdog can fire — otherwise the sleep-duration silence would trip it the
       // instant the machine wakes, before any shim has had a chance to reconnect.
@@ -1094,7 +1113,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         if (!alive) {
           log(`sweep: lane ${entry.sessionKey} tmux gone while live; recycling`);
           pending.push(recycleSession(entry.sessionKey, "tmux session died (sweep)").catch(() => undefined));
-        } else if (now() - entry.lastPongAt > staleLanePongMs) {
+        } else if (now() > suspendGraceUntil && now() - entry.lastPongAt > staleLanePongMs) {
           // Wedge self-heal: tmux is alive but the shim has gone silent — its
           // socket to the broker is dead (stolen / reconnect-looping with an
           // unverifiable token), so it fell out of the IPC heartbeat's connected
