@@ -216,4 +216,53 @@ describe("getUpdates offset durability", () => {
     // update_id 3000 → candidateOffset = 3001; MUST have been persisted
     expect(persistedOffset).toBe(3001);
   });
+
+  // respondToAllGroupMessages gate: with the flag ON every allowlisted-user group
+  // message is handled (no @mention needed); with it OFF the conservative
+  // mention/command/reply gate applies. The allowlist still gates WHO either way.
+  const nonTriggerGroupUpdate = [
+    {
+      update_id: 4000,
+      message: {
+        message_id: 88,
+        from: { id: 42, username: "alice", first_name: "Alice" },
+        chat: { id: -100, type: "supergroup" },
+        text: "just chatting, nothing addressed to the bot",
+      },
+    },
+  ];
+
+  test("respondToAllGroupMessages=true: a non-trigger group message is handled", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: { "-100": "/p/proj" },
+      respondToAllGroupMessages: true,
+    };
+    globalThis.fetch = makeMockFetch(nonTriggerGroupUpdate) as typeof fetch;
+    let handled = 0;
+    const sendInbound = async () => {
+      handled++;
+      return { seq: 1, inserted: true };
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+    expect(handled).toBe(1);
+  });
+
+  test("respondToAllGroupMessages=false (default): a non-trigger group message is skipped", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: { "-100": "/p/proj" },
+      // respondToAllGroupMessages omitted → conservative mention/command/reply gate
+    };
+    globalThis.fetch = makeMockFetch(nonTriggerGroupUpdate) as typeof fetch;
+    let handled = 0;
+    const sendInbound = async () => {
+      handled++;
+      return { seq: 1, inserted: true };
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+    expect(handled).toBe(0);
+  });
 });

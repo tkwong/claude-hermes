@@ -96,6 +96,13 @@ export interface TelegramGatewayConfig {
   allowedUserIds: number[];
   /** chatId (as string, may be negative) → cwd mapping for group lanes */
   groupDirectories: Record<string, string>;
+  /**
+   * Full same-brain mode: when true, the bot handles EVERY group message from
+   * an allowlisted user, not just @-mentions / `/commands` / replies-to-bot.
+   * The allowlist still gates WHO (only allowlisted users' messages are
+   * processed). Default (false) = the conservative mention/command/reply gate.
+   */
+  respondToAllGroupMessages?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +439,13 @@ export async function startTelegramGateway(
           // without needing botUsername/botId populated).
           const chatType = msg.chat.type;
           const isGroup = chatType === "group" || chatType === "supergroup";
-          if (isGroup && !groupTriggerReason(msg)) continue;
+          if (isGroup) {
+            const _r = groupTriggerReason(msg);
+            // Full same-brain mode bypasses the @-mention/command/reply gate:
+            // every allowlisted-user group message is handled (allowlist still
+            // gates WHO via telegramMessageToInbound's isTelegramAllowed).
+            if (!_r && !config.respondToAllGroupMessages) continue;
+          }
 
           const mapped = telegramMessageToInbound(msg, config);
           if (!mapped) continue;

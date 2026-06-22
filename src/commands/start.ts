@@ -1090,7 +1090,12 @@ export async function start(args: string[] = []) {
       if (tgToken && tgUseBroker) {
         console.log(`[${ts()}] [broker] starting Telegram inbound gateway`);
         void startTelegramGateway(
-          { token: tgToken, allowedUserIds: tgAllowed, groupDirectories: tgGroupDirs },
+          {
+            token: tgToken,
+            allowedUserIds: tgAllowed,
+            groupDirectories: tgGroupDirs,
+            respondToAllGroupMessages: tg.respondToAllGroupMessages,
+          },
           (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
           (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
           inboxDb,

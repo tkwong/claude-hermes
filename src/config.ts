@@ -53,7 +53,7 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToTelegram: false,
     forwardToDiscord: false,
   },
-  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false },
+  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false },
   discord: { token: "", allowedUserIds: [], listenChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "" },
@@ -95,6 +95,12 @@ export interface TelegramConfig {
    * detected by the hot-reload loop). Mirrors discord's `useBrokerSessions`.
    */
   useBrokerSessions?: boolean;
+  /**
+   * Full same-brain group mode: when true, the bot handles EVERY group message
+   * from an allowlisted user, not just @-mentions / `/commands` / replies-to-bot.
+   * The allowlist still gates WHO. Default false = the conservative mention gate.
+   */
+  respondToAllGroupMessages?: boolean;
 }
 
 export interface DiscordConfig {
@@ -368,6 +374,7 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
             )
           : {},
       useBrokerSessions: raw.telegram?.useBrokerSessions === true,
+      respondToAllGroupMessages: raw.telegram?.respondToAllGroupMessages === true,
     },
     discord: {
       token: typeof raw.discord?.token === "string" ? raw.discord.token.trim() : "",
