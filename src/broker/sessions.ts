@@ -77,6 +77,18 @@ export interface SessionEntry {
    * perfectly good transcripts because this distinction didn't exist).
    */
   lastFailureKind?: "boot" | "runtime";
+  /**
+   * Whether the shim's IPC socket is currently bound (present in ipc's `conns`
+   * map). Set true by markPong (a pong proves the socket is up), false by
+   * markDisconnect (ipc dropped the conn). The sweep's conn-count watchdog
+   * recycles a `live` lane whose socket dropped (connected===false) even if its
+   * pong is still fresh — conn=0 is harder evidence than a (possibly frozen)
+   * pong clock. `undefined` = never observed (e.g. a reconciled lane not yet
+   * re-hello'd) → the conn-check leaves it to the pong-age wedge.
+   */
+  connected?: boolean;
+  /** When markDisconnect last fired (now()); drives the conn-lost grace window. */
+  lastDisconnectAt?: number;
 }
 
 /**
@@ -140,6 +152,16 @@ export interface SessionSupervisorOptions {
    * gaps of a notebook that keeps sleeping (T1a). Default 30s; must be < staleLanePongMs.
    */
   suspendGraceMs?: number;
+  /**
+   * Conn-count watchdog grace. A `live` lane whose shim socket dropped
+   * (connected===false via markDisconnect) is recycled by the sweep once it has
+   * been disconnected for this long — even if its pong is still within
+   * staleLanePongMs (the live `general`-lane mute: conn=0 but pong looked fresh,
+   * so the pong-age wedge + fleet/REST watchdogs all missed it). conn=0 is harder
+   * evidence than a pong clock. The short grace tolerates a transient reconnect
+   * flap. Default 30s; should be < staleLanePongMs so it catches the fresh-pong case.
+   */
+  connLostGraceMs?: number;
   /**
    * Reap (kill tmux + drop the registry entry) a lane with no USER activity (no
    * inbound) for this long. Reclaims abandoned-conversation lanes so a long-lived
@@ -228,6 +250,13 @@ export interface SessionSupervisor {
   verifyToken(sessionKey: string, token: string): boolean;
   markPong(sessionKey: string): void;
   /**
+   * Tell the supervisor the shim's IPC socket dropped (ipc removed it from its
+   * `conns` map). Marks the lane connected=false + stamps lastDisconnectAt so the
+   * sweep's conn-count watchdog can recycle it after connLostGraceMs even if its
+   * pong is still fresh. No-op for an unknown lane.
+   */
+  markDisconnect(sessionKey: string): void;
+  /**
    * Bump the lane's activity clock from EGRESS (reply/progress) — a lane mid-way
    * through a long turn is not idle even though no new inbound arrived, so the
    * idle-reap must not kill it (#1). Deliberately NOT driven by pong: heartbeat
@@ -265,6 +294,7 @@ const DEFAULT_STALE_LANE_PONG_MS = 90_000;
 const DEFAULT_IDLE_REAP_MS = 60 * 60_000; // 1 hour of no user activity → reap
 const DEFAULT_FLEET_SILENCE_MS = 5 * 60_000; // no pong from ANY lane this long → exit for a clean respawn
 const DEFAULT_SUSPEND_GRACE_MS = 30_000; // post-wake reconnect window before the wedge recycle re-arms
+const DEFAULT_CONN_LOST_GRACE_MS = 30_000; // how long a dropped shim socket may stay disconnected before the conn-count recycle
 const DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux";
 
 /**
@@ -392,6 +422,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const staleLanePongMs = opts.staleLanePongMs ?? DEFAULT_STALE_LANE_PONG_MS;
   const fleetSilenceMs = opts.fleetSilenceMs ?? DEFAULT_FLEET_SILENCE_MS;
   const suspendGraceMs = opts.suspendGraceMs ?? DEFAULT_SUSPEND_GRACE_MS;
+  const connLostGraceMs = opts.connLostGraceMs ?? DEFAULT_CONN_LOST_GRACE_MS;
   const onFleetSilence = opts.onFleetSilence;
   // Idle-reap: kill a lane with no user activity for this long (0 = disabled).
   const idleReapMs = opts.idleReapMs ?? DEFAULT_IDLE_REAP_MS;
@@ -996,12 +1027,23 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const entry = registry.get(sessionKey);
     if (!entry) return;
     entry.lastPongAt = now();
+    // The socket is demonstrably up — clear any prior disconnect so the conn-count
+    // watchdog doesn't recycle a lane that has reconnected and is ponging again.
+    entry.connected = true;
+    entry.lastDisconnectAt = undefined;
     // Fleet-IPC watchdog signal: a real pong from any lane proves the IPC is alive.
     lastAnyPongAt = now();
     everPonged = true;
     // A healthy pong is the strongest liveness signal; if we'd marked the lane
     // down-but-present, promote it back to live without scraping any output.
     if (entry.state === "spawning") entry.state = "live";
+  }
+
+  function markDisconnect(sessionKey: string): void {
+    const entry = registry.get(sessionKey);
+    if (!entry) return;
+    entry.connected = false;
+    entry.lastDisconnectAt = now();
   }
 
   function markActivity(sessionKey: string): void {
@@ -1113,6 +1155,29 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         if (!alive) {
           log(`sweep: lane ${entry.sessionKey} tmux gone while live; recycling`);
           pending.push(recycleSession(entry.sessionKey, "tmux session died (sweep)").catch(() => undefined));
+        } else if (
+          now() > suspendGraceUntil &&
+          entry.connected === false &&
+          now() - (entry.lastDisconnectAt ?? 0) > connLostGraceMs
+        ) {
+          // Conn-count watchdog: the shim's socket dropped (it fell out of ipc's
+          // `conns` map → markDisconnect) but its last pong may still be within
+          // staleLanePongMs, so the pong-age wedge below can't see it — exactly the
+          // live `general`-lane mute (conn=0, pong looked fresh, all three existing
+          // watchdogs missed it). conn=0 is harder evidence than a pong clock: a
+          // frozen/slow pong can look fresh, a dropped socket cannot. Recycle so a
+          // fresh-token respawn rebinds. Gated on connected===false (a reconciled
+          // lane not yet re-hello'd is `undefined` → left to the pong-age wedge) and
+          // the post-wake suspendGraceUntil window (don't fight a reconnect in flight).
+          const lostS = Math.round((now() - (entry.lastDisconnectAt ?? now())) / 1000);
+          log(`sweep: lane ${entry.sessionKey} disconnected (conn lost ${lostS}s, pong still fresh); recycling`);
+          // #4 monitoring: surface it like the wedge case — "looks alive but mute".
+          try {
+            onAlert?.(entry.sessionKey, `disconnected — shim socket dropped ${lostS}s ago; auto-recovering`);
+          } catch {
+            // an alert callback must never take down the sweep
+          }
+          pending.push(recycleSession(entry.sessionKey, "shim disconnected — conn lost (sweep)").catch(() => undefined));
         } else if (now() > suspendGraceUntil && now() - entry.lastPongAt > staleLanePongMs) {
           // Wedge self-heal: tmux is alive but the shim has gone silent — its
           // socket to the broker is dead (stolen / reconnect-looping with an
@@ -1195,6 +1260,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     mintToken,
     verifyToken,
     markPong,
+    markDisconnect,
     markActivity,
     get,
     list,

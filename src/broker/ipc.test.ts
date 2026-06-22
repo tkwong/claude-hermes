@@ -107,6 +107,7 @@ describe("broker ipc (fake shim)", () => {
   let token: string;
   const ensured: string[] = [];
   const recycled: string[] = [];
+  const disconnected: string[] = [];
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "hermes-ipc-test-"));
@@ -115,6 +116,7 @@ describe("broker ipc (fake shim)", () => {
     replies = [];
     ensured.length = 0;
     recycled.length = 0;
+    disconnected.length = 0;
     token = "valid-token-123";
     ipc = await startBrokerIpc({
       sockPath,
@@ -127,6 +129,9 @@ describe("broker ipc (fake shim)", () => {
       },
       recycleSession: async (sk) => {
         recycled.push(sk);
+      },
+      markDisconnect: (sk) => {
+        disconnected.push(sk);
       },
       onCreateThread: async () => ({ threadId: "thread-xyz", parentId: "chan-A" }),
       verifyToken: (_sk, t) => t === token,
@@ -157,6 +162,22 @@ describe("broker ipc (fake shim)", () => {
     shim.send({ type: "inbound_ack", sessionKey: "s1", seq: inbound.seq });
     await delivered; // must resolve (no 30s hang)
     shim.close();
+  });
+
+  test("socket close notifies the supervisor via markDisconnect (conn-count watchdog)", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("s-disc", token, 9);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    expect(disconnected).not.toContain("s-disc");
+
+    // The shim's socket drops. ipc removes it from `conns` AND must tell the
+    // supervisor (this path doesn't recycle; once the conn is gone the heartbeat
+    // can't see it) so the conn-count watchdog can recycle a still-fresh-pong lane.
+    shim.close();
+    for (let i = 0; i < 50 && !disconnected.includes("s-disc"); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(disconnected).toContain("s-disc");
   });
 
   test("reply with final:true routes to onReply, acks, marks answered (drops from replay)", async () => {

@@ -1005,6 +1005,7 @@ export async function start(args: string[] = []) {
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),
       verifyToken: (sessionKey, token) => supervisor.verifyToken(sessionKey, token),
       markPong: (sessionKey) => supervisor.markPong(sessionKey),
+      markDisconnect: (sessionKey) => supervisor.markDisconnect(sessionKey),
       laneState: (sessionKey) => supervisor.get(sessionKey)?.state,
     });
 

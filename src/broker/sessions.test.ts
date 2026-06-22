@@ -384,6 +384,101 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // B (conn-count watchdog): the live `general`-lane incident — the shim's socket to
+  // the broker dropped (it fell out of ipc's `conns` Map, conn=0) but lastPongAt was
+  // still FRESH (< staleLanePongMs), so the pong-age wedge, the fleet-IPC watchdog,
+  // and the REST watchdog ALL missed it → the lane stayed live but mute. conn=0 is
+  // harder evidence than a pong clock (a frozen/slow pong can look fresh; a dropped
+  // socket cannot), so markDisconnect + the sweep's conn-check recycles it.
+  test("sweep recycles a live lane that lost its conn even while its pong is fresh (B)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000, // suspend-gap threshold = 90s
+      staleLanePongMs: 90_000,
+      suspendGraceMs: 30_000,
+      connLostGraceMs: 30_000,
+    });
+    await sup.ensureSession("workspace:cc", "/tmp/p");
+    sup.markPong("workspace:cc"); // live + connected; pong at t=1,000,000
+    await sup.sweep(); // baseline (no suspend gap)
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    // The shim's socket drops — ipc removes it from `conns` → markDisconnect.
+    // The pong stays fresh (no suspend gap, < staleLanePongMs).
+    sup.markDisconnect("workspace:cc");
+    clock += 31_000; // past connLostGraceMs (30s) but pong age 31s << staleLanePongMs (90s)
+    await sup.sweep();
+
+    // The pong-age wedge can't see this (fresh pong) — conn=0 caught it.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
+
+  test("conn-count: a connected live lane with a fresh pong is NOT recycled (B guard)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      connLostGraceMs: 30_000,
+    });
+    await sup.ensureSession("workspace:ok", "/tmp/p");
+    sup.markPong("workspace:ok"); // connected
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    clock += 31_000; // past connLostGraceMs, but still connected + fresh pong → leave it alone
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    expect(sup.get("workspace:ok")?.state).toBe("live");
+    await sup.shutdown();
+  });
+
+  test("conn-count: not recycled WITHIN the conn-lost grace, recycled AFTER it (B guard)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      connLostGraceMs: 30_000,
+    });
+    await sup.ensureSession("workspace:grace", "/tmp/p");
+    sup.markPong("workspace:grace");
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    sup.markDisconnect("workspace:grace");
+    clock += 15_000; // within connLostGraceMs (30s)
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore); // not yet
+    clock += 20_000; // total 35s disconnected → past grace
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
+
+  test("conn-count: the post-wake suspend-grace window holds off the conn-recycle (B guard)", async () => {
+    let clock = 1_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000, // suspend-gap threshold = 90s
+      staleLanePongMs: 90_000,
+      suspendGraceMs: 30_000,
+      connLostGraceMs: 10_000,
+    });
+    await sup.ensureSession("workspace:sg", "/tmp/p");
+    sup.markPong("workspace:sg");
+    await sup.sweep(); // baseline
+    sup.markDisconnect("workspace:sg");
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    // 20-min sleep → suspend gap → opens the reconnect window. Even though the lane
+    // is disconnected past connLostGraceMs, the conn-check must hold during the window
+    // (the shim may just be mid-reconnect after the wake).
+    clock += 1_200_000;
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    await sup.shutdown();
+  });
+
   // #4 monitoring: a wedged lane (live, tmux alive, but shim gone silent) self-heals
   // via the sweep — but silently. The operator must be ALERTED so a "the bot stopped
   // answering" wedge is visible without the user probing ("又唔理我").

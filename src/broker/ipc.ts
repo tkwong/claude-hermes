@@ -264,6 +264,15 @@ export interface BrokerIpcOptions {
    */
   markPong?: (sessionKey: string) => void;
   /**
+   * Notifies the supervisor that a bound shim's socket dropped (removed from the
+   * `conns` map). The socket-close path below deletes the conn but otherwise does
+   * NOT recycle — and once the conn is gone the heartbeat can't see it either, so
+   * a `live` lane whose socket dropped while its pong was still fresh would stay
+   * mute forever (the live `general`-lane incident). This lets the supervisor's
+   * conn-count watchdog recycle it. Optional so unit tests can omit it.
+   */
+  markDisconnect?: (sessionKey: string) => void;
+  /**
    * Reports the supervisor's current lane state for a sessionKey, so sendInbound
    * can short-circuit a known-down lane (breaker-open / dead) instead of letting
    * awaitDelivered hang the full timeout on a black-holed message. Optional.
@@ -1045,6 +1054,16 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         const cur = conns.get(conn.sessionKey);
         if (cur === conn) {
           conns.delete(conn.sessionKey);
+          // Tell the supervisor the socket dropped so its conn-count watchdog can
+          // recycle a `live` lane whose pong is still fresh (this path doesn't
+          // recycle, and the heartbeat can't see a deleted conn → otherwise mute
+          // forever). markPong on a reconnect clears it; harmless if the lane is
+          // being recycled anyway.
+          try {
+            opts.markDisconnect?.(conn.sessionKey);
+          } catch (e) {
+            logErr(`markDisconnect(${conn.sessionKey}) failed: ${String(e)}`);
+          }
           // Reset the egress chain: it's keyed by sessionKey (not by conn), so a
           // chain left holding a still-pending egress promise would block EVERY
           // future reply of this lane even across recycles. The fresh shim on
