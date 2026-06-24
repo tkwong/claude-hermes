@@ -337,6 +337,22 @@ export function replayFor(db: Database, sessionKey: string, deliveredFloorMs = 0
   return rows.map(toRow);
 }
 
+/** Oldest still-open (pending/delivered) row for a session, or null if all answered.
+ *  The reply-SLA measures the age of this row. Index idx_inbox_replay covers it. */
+export function unansweredSince(
+  db: Database,
+  sessionKey: string,
+): { seq: number; createdAt: number } | null {
+  const r = db
+    .query(
+      `SELECT seq, created_at FROM inbox
+       WHERE session_key = ? AND state IN ('pending','delivered')
+       ORDER BY seq ASC LIMIT 1`,
+    )
+    .get(sessionKey) as { seq: number; created_at: number } | null;
+  return r ? { seq: r.seq, createdAt: r.created_at } : null;
+}
+
 /**
  * Distinct sessions that still have replay-eligible backlog (pending OR
  * delivered-not-answered real messages), each with a cwd recovered from its

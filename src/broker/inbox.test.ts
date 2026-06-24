@@ -15,6 +15,7 @@ import {
   saveWorkflowWatch,
   deleteWorkflowWatch,
   loadWorkflowWatches,
+  unansweredSince,
   WORKFLOW_COMPLETE_MSG_PREFIX,
   type InboxMeta,
 } from "./inbox";
@@ -22,6 +23,8 @@ import {
 function meta(chatId: string): InboxMeta {
   return { chat_id: chatId, message_id: "x", user: "", user_id: "", ts: "t", cwd: "/tmp" };
 }
+
+const metaFor = (sk: string, id: string): InboxMeta => ({ chat_id: "c1", message_id: id, user: "", user_id: "", ts: new Date().toISOString(), cwd: "/tmp/p" });
 
 function record(db: ReturnType<typeof openInbox>, sk: string, msgId: string) {
   return recordInbound(db, {
@@ -262,5 +265,20 @@ describe("replayFor — delivered age cap (#57 backstop)", () => {
     markDelivered(db, r.seq);
     expect(replayFor(db, sk).map((x) => x.seq)).toContain(r.seq);
     closeInbox(db);
+  });
+});
+
+describe("unansweredSince — oldest open row for reply-SLA", () => {
+  test("unansweredSince returns the oldest open row, null when all answered", () => {
+    const db = openInbox(":memory:");
+    expect(unansweredSince(db, "s:a")).toBeNull();
+    const a = recordInbound(db, { sessionKey: "s:a", discordMsgId: "m1", chatId: "c1", threadId: null, content: "x", meta: metaFor("s:a", "m1") });
+    recordInbound(db, { sessionKey: "s:a", discordMsgId: "m2", chatId: "c1", threadId: null, content: "y", meta: metaFor("s:a", "m2") });
+    const got = unansweredSince(db, "s:a");
+    expect(got?.seq).toBe(a.seq); // oldest
+    expect(typeof got?.createdAt).toBe("number");
+    markAnsweredThrough(db, "s:a", got!.seq + 1); // answer both
+    expect(unansweredSince(db, "s:a")).toBeNull();
+    db.close();
   });
 });
