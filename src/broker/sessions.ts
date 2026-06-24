@@ -409,6 +409,21 @@ function realSpawn(
   };
 }
 
+const SELECTOR_SIGNATURES: RegExp[] = [
+  /❯\s*\d+\./,                         // numbered selector cursor
+  /Enter to confirm\s*·\s*Esc to cancel/i,
+  /\(y\/n\)/i,
+  /Press Enter to continue/i,
+  /\b1\.\s+Yes\b.*\b2\.\s+(No|Not now)\b/is,
+];
+
+/** A correctly-configured lane never legitimately sits at an interactive TUI
+ *  prompt (real questions use the reply tool; AskUserQuestion is disallowed), so
+ *  any match is harness noise (upsell / trust-folder / login) worth surfacing. */
+export function hasInteractiveSelector(paneText: string): boolean {
+  return SELECTOR_SIGNATURES.some((re) => re.test(paneText));
+}
+
 export function createSessionSupervisor(opts: SessionSupervisorOptions): SessionSupervisor {
   const shimPath = opts.shimPath ?? defaultShimPath();
   const sockPath = opts.sockPath;
@@ -568,6 +583,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   function tmuxKillSession(tmuxName: string): void {
     // Best-effort: a missing session returns non-zero, which is fine for reap.
     tmux(["kill-session", "-t", tmuxName]);
+  }
+
+  function tmuxCapturePane(tmuxName: string): string {
+    // -p print to stdout; tail is enough to spot a blocking prompt. tui:"default"
+    // keeps this scrape-safe (fullscreen/alt-screen would hide it).
+    return tmux(["capture-pane", "-p", "-t", tmuxName]).stdout;
   }
 
   /**

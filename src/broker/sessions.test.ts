@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import {
   compareVersionDirs,
   createSessionSupervisor,
+  hasInteractiveSelector,
   sanitizeTmuxName,
   sessionUuidFor,
   transcriptMtimeMs,
@@ -986,4 +987,12 @@ describe("session supervisor (stubbed spawn)", () => {
     // Non-numeric (pre-release) components fall back to a string compare, not NaN.
     expect(compareVersionDirs("1.0.0-beta", "1.0.0-alpha")).toBeGreaterThan(0);
   });
+});
+
+test("hasInteractiveSelector matches known blocking prompts, not normal output", () => {
+  expect(hasInteractiveSelector("❯ 1. Yes\n  2. Not now\nEnter to confirm · Esc to cancel")).toBe(true);
+  expect(hasInteractiveSelector("Do you trust the files in this folder? (y/n)")).toBe(true);
+  expect(hasInteractiveSelector("Press Enter to continue")).toBe(true);
+  expect(hasInteractiveSelector("Reading file, recalled 1 memory\n⏺ done")).toBe(false);
+  expect(hasInteractiveSelector("")).toBe(false);
 });
