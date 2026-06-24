@@ -28,7 +28,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1335,13 +1335,26 @@ function randomSessionUuid(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+/** The `~/.claude/projects/<enc>/<uuid>.jsonl` path using the broker's encoder `[^a-zA-Z0-9]→-`. */
+export function transcriptPathFor(cwd: string, uuid: string, home = process.env.HOME ?? homedir()): string {
+  const enc = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  return join(home, ".claude", "projects", enc, `${uuid}.jsonl`);
+}
+
+/** The file's mtime in epoch-ms, or null if it doesn't exist. */
+export function transcriptMtimeMs(cwd: string, uuid: string, home = process.env.HOME ?? homedir()): number | null {
+  try {
+    return statSync(transcriptPathFor(cwd, uuid, home)).mtimeMs;
+  } catch {
+    return null; // no transcript yet (brand-new session) or unreadable
+  }
+}
+
 /**
  * True if claude already has a transcript for this (cwd, session-id) — i.e. the
  * lane ran before and must be --resume'd (claude errors if --session-id reuses an
  * existing id). claude stores it at ~/.claude/projects/<cwd-with-nonalnum→->/<id>.jsonl.
  */
 export function claudeSessionExists(cwd: string, uuid: string): boolean {
-  const home = process.env.HOME ?? homedir();
-  const enc = cwd.replace(/[^a-zA-Z0-9]/g, "-");
-  return existsSync(join(home, ".claude", "projects", enc, `${uuid}.jsonl`));
+  return existsSync(transcriptPathFor(cwd, uuid));
 }

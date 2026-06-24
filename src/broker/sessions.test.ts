@@ -8,17 +8,33 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   compareVersionDirs,
   createSessionSupervisor,
   sanitizeTmuxName,
   sessionUuidFor,
+  transcriptMtimeMs,
+  transcriptPathFor,
   type SessionSupervisor,
   type TmuxResult,
 } from "./sessions";
+
+test("transcriptPathFor uses the [^a-zA-Z0-9]→- encoder; transcriptMtimeMs reads mtime or null", () => {
+  const home = mkdtempSync(join(tmpdir(), "hermes-tx-"));
+  const cwd = "/Users/x/Projects/my-repo";
+  const uuid = "abc123";
+  const p = transcriptPathFor(cwd, uuid, home);
+  expect(p).toBe(join(home, ".claude", "projects", "-Users-x-Projects-my-repo", "abc123.jsonl"));
+  expect(transcriptMtimeMs(cwd, uuid, home)).toBeNull(); // no file yet
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, "{}\n");
+  const t = Math.floor(Date.UTC(2026, 0, 1) / 1000);
+  utimesSync(p, t, t);
+  expect(transcriptMtimeMs(cwd, uuid, home)).toBe(t * 1000);
+});
 
 interface SpawnCall {
   bin: string;
