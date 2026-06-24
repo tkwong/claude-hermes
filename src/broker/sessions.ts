@@ -412,9 +412,9 @@ function realSpawn(
 const SELECTOR_SIGNATURES: RegExp[] = [
   /❯\s*\d+\./,                         // numbered selector cursor
   /Enter to confirm\s*·\s*Esc to cancel/i,
-  /\(y\/n\)/i,
+  /\(y\/n\)[ \t]*$/im,                 // end-of-line anchor prevents mid-scroll false positives
   /Press Enter to continue/i,
-  /\b1\.\s+Yes\b.*\b2\.\s+(No|Not now)\b/is,
+  /^[ \t]*1\.[ \t]+Yes[ \t]*\r?\n[ \t]*2\.[ \t]+(No|Not now)\b/m, // adjacent lines, no trailing prose
 ];
 
 /** A correctly-configured lane never legitimately sits at an interactive TUI

@@ -995,4 +995,6 @@ test("hasInteractiveSelector matches known blocking prompts, not normal output",
   expect(hasInteractiveSelector("Press Enter to continue")).toBe(true);
   expect(hasInteractiveSelector("Reading file, recalled 1 memory\n⏺ done")).toBe(false);
   expect(hasInteractiveSelector("")).toBe(false);
+  expect(hasInteractiveSelector("Options:\n1. Yes, do the thing\n2. No, skip it")).toBe(false);
+  expect(hasInteractiveSelector("the installer printed (y/n) earlier in the log\nthen continued building")).toBe(false);
 });
