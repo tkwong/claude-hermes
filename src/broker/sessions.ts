@@ -601,7 +601,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // banner still prints). So we enable it PER-LANE via --settings (a JSON
     // override that does NOT touch the user's or project settings.json), which is
     // what makes claude actually spawn our masqueraded server.ts → broker hello.
-    const enableSettings = JSON.stringify({ enabledPlugins: { [channelPlugin]: true } });
+    //
+    // `tui: "default"` pins the line-based renderer. Without it the lane inherits
+    // whatever the user's renderer pref resolves to, and a lane that is NOT already
+    // on the new fullscreen renderer gets Claude Code's interactive upsell prompt
+    // mid-session ("Try the new fullscreen renderer? 1.Yes 2.Not now / Enter ·
+    // Esc"). A no-TTY lane has nobody to answer it, so it wedges forever (and a
+    // freeze mid-tool-call can even seed the lane's transcript with tool-call XML
+    // rendered as plain text, after which the model imitates it and stops actually
+    // calling reply/progress). "default" also keeps capture-pane scrape-safe (no
+    // alternate-screen buffer). 2026-06-24 wedge fix.
+    const enableSettings = JSON.stringify({ tui: "default", enabledPlugins: { [channelPlugin]: true } });
     // A lane is a HEADLESS interactive session — nobody is at the tmux keyboard.
     // AskUserQuestion would render a selection menu and block the turn forever (no
     // one can answer), so the lane wedges and the user's message never gets a

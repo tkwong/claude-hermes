@@ -145,6 +145,12 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(joined).toContain("--settings");
     expect(joined).toContain("enabledPlugins");
     expect(joined).toContain('"discord@claude-plugins-official":true');
+    // The lane MUST pin the line-based renderer ("tui":"default"). A no-TTY lane
+    // that falls through to Claude Code's fullscreen-renderer upsell prompt
+    // ("Try the new fullscreen renderer? 1.Yes 2.Not now") wedges forever — nobody
+    // can answer it. "default" is also scrape-safe (no alternate-screen buffer),
+    // so capture-pane keeps working. Regression guard for the 2026-06-24 wedge.
+    expect(joined).toContain('"tui":"default"');
     // HERMES_* MUST be injected via tmux `-e` so the pane (not just the tmux
     // client) inherits them — otherwise the shim falls back to POC mode.
     expect(args).toContain("-e");
