@@ -353,6 +353,16 @@ export function unansweredSince(
   return r ? { seq: r.seq, createdAt: r.created_at } : null;
 }
 
+/** Most-recent chat_id for a session (status endpoint targets the channel by
+ *  sessionKey; the column is the durable source — neither ipc maps nor the
+ *  supervisor registry hold a chat_id). */
+export function latestChatFor(db: Database, sessionKey: string): string | null {
+  const r = db
+    .query(`SELECT chat_id FROM inbox WHERE session_key = ? ORDER BY seq DESC LIMIT 1`)
+    .get(sessionKey) as { chat_id: string } | null;
+  return r ? r.chat_id : null;
+}
+
 /**
  * Distinct sessions that still have replay-eligible backlog (pending OR
  * delivered-not-answered real messages), each with a cwd recovered from its

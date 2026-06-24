@@ -5,6 +5,7 @@ import {
   closeInbox,
   getRow,
   getRowByMsgId,
+  latestChatFor,
   markAnswered,
   markAnsweredThrough,
   markDelivered,
@@ -279,6 +280,17 @@ describe("unansweredSince — oldest open row for reply-SLA", () => {
     expect(typeof got?.createdAt).toBe("number");
     markAnsweredThrough(db, "s:a", got!.seq + 1); // answer both
     expect(unansweredSince(db, "s:a")).toBeNull();
+    db.close();
+  });
+});
+
+describe("latestChatFor — resolve session's channel for status posts", () => {
+  test("latestChatFor returns the most-recent chat_id for a session", () => {
+    const db = openInbox(":memory:");
+    expect(latestChatFor(db, "s:b")).toBeNull();
+    recordInbound(db, { sessionKey: "s:b", discordMsgId: "m1", chatId: "chan-OLD", threadId: null, content: "x", meta: metaFor("s:b", "m1") });
+    recordInbound(db, { sessionKey: "s:b", discordMsgId: "m2", chatId: "chan-NEW", threadId: null, content: "y", meta: metaFor("s:b", "m2") });
+    expect(latestChatFor(db, "s:b")).toBe("chan-NEW");
     db.close();
   });
 });
