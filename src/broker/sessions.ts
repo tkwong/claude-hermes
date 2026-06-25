@@ -682,7 +682,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "looks like one you have ALREADY fully answered earlier in this transcript, do NOT re-dump the answer and " +
       "do NOT explain why it arrived again: reply with ONE short line like '(已經喺上面答咗)' so the turn still " +
       "closes (never leave an inbound with no reply). Just be a normal chat partner — no meta-commentary about " +
-      "the transport.";
+      "the transport. " +
+      "LIVENESS: a watchdog recycles a lane that produces nothing for ~5 min while it still owes the user a reply. " +
+      "If a turn will run long, emit a `progress` (or a short ack `reply`) at least every ~4 min so the watchdog sees you working and never restarts a healthy long task. ";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the

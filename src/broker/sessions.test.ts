@@ -1002,6 +1002,13 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("lane prompt carries the reply-SLA cadence belt", async () => {
+    const { sup, calls } = makeSup();
+    await sup.ensureSession("workspace:cad", "/tmp/projA");
+    const joined = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(joined).toContain("every ~4 min");
+  });
+
   test("compareVersionDirs sorts numerically (10.0.0 > 9.0.0), ascending for Array.sort", () => {
     // Plain lexicographic sort gets this wrong: '10.0.0' < '9.0.0' as strings.
     const dirs = ["9.0.0", "10.0.0", "1.2.0", "1.10.0", "1.9.0"];
