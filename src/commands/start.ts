@@ -713,6 +713,8 @@ export async function start(args: string[] = []) {
       saveWorkflowWatch,
       deleteWorkflowWatch,
       loadWorkflowWatches,
+      unansweredSince,
+      latestChatFor,
     } = await import("../broker/inbox");
     const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
@@ -727,6 +729,8 @@ export async function start(args: string[] = []) {
       sendMessageToUser,
       setBrokerSupervisor,
       pruneOldAttachments,
+      makeStatusPoster,
+      discordStatusTransport,
     } = await import("./discord");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
@@ -799,6 +803,18 @@ export async function start(args: string[] = []) {
     retentionTimer.unref?.();
     setTimeout(runRetentionSweep, 60_000).unref?.(); // first pass ~1min after boot
     const sockPath = brokerSockPath();
+    // Status poster: one edit-in-place Discord message per active channel,
+    // debounced 2.5s, deleted when the real reply lands (onStatus + clearFor).
+    // Uses the same REST primitives as brokerProgress (POST/PATCH/DELETE via the
+    // discordStatusTransport helper) so no new Discord surface is introduced.
+    const statusTransport = discordStatusTransport(currentSettings.discord.token ?? "");
+    const statusPoster = makeStatusPoster({
+      now: () => Date.now(),
+      debounceMs: 2500,
+      post: (chatId, text) => statusTransport.postMessage(chatId, text).then((r) => r.id),
+      edit: (chatId, msgId, text) => statusTransport.patchMessage(chatId, msgId, text),
+      del: (chatId, msgId) => statusTransport.deleteMessage(chatId, msgId),
+    });
     const supervisor = createSessionSupervisor({
       sockPath,
       // Run lanes at the daemon's configured model/effort (e.g. opus / max). Without
@@ -810,9 +826,9 @@ export async function start(args: string[] = []) {
       // Safe to enable since #1: egress (reply/progress) bumps the activity clock
       // so a long-running turn isn't killed, only live lanes are reaped (breaker
       // bookkeeping survives), and the reap serializes through the lane queue.
-      // Still default-off — a reaped lane cold-starts (slow resume) on its next
-      // message, so enabling is a RAM-vs-latency tradeoff the operator picks.
-      idleReapMs: (currentSettings.discord.idleReapMinutes ?? 0) * 60_000,
+      // Default 4h — a reaped lane cold-starts (slow resume) on its next message,
+      // so enabling is a RAM-vs-latency tradeoff the operator picks.
+      idleReapMs: (currentSettings.discord.idleReapMinutes ?? 240) * 60_000,
       // Wait this long for a fresh lane's hello before recycling it as a failed
       // boot (config: discord.connectTimeoutSeconds, default 120). Large-session
       // resumes under load need well over the old 30s.
@@ -852,6 +868,15 @@ export async function start(args: string[] = []) {
           `[${ts()}] [FATAL] broker fleet-wide silence: no lane has ponged in minutes — exiting so launchd respawns a clean daemon.`,
         );
         setTimeout(() => process.exit(1), 250);
+      },
+      // Reply-SLA: resolve the oldest open inbox row for a session so the supervisor
+      // can detect a lane that is live but has gone silent (Task 8 wiring).
+      oldestUnansweredAt: (sk) => unansweredSince(inboxDb, sk)?.createdAt ?? null,
+      // Status egress: post a symbol-only status to the lane's channel when the
+      // supervisor detects a wedge or SLA breach. edit-in-place via statusPoster.
+      onStatus: (sk, text) => {
+        const chatId = latestChatFor(inboxDb, sk);
+        if (chatId) void statusPoster.status(chatId, text).catch(() => {});
       },
     });
 
@@ -942,6 +967,9 @@ export async function start(args: string[] = []) {
           if (final) {
             stopTyping(chatId);
             clearChatRedirect(chatId);
+            // Clear the supervisor-posted symbol status (edit-in-place) so it
+            // doesn't linger above the real answer (Task 8 wiring).
+            void statusPoster.clearFor(chatId).catch(() => {});
           }
         }
       },

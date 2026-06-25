@@ -12,6 +12,7 @@ import {
   brokerProgress,
   brokerReply,
   clearChatRedirect,
+  makeStatusPoster,
   maybeRedirectThreadedTurn,
   noteChannelTurn,
   registerTriggeredChannel,
@@ -19,6 +20,30 @@ import {
   sendReaction,
   snowflakeAt,
 } from "./discord";
+
+// Task 8: makeStatusPoster — edit-in-place, debounced, clears on reply
+test("status poster debounces, edits in place, and clears on reply", async () => {
+  let clock = 0;
+  const posts: string[] = []; const edits: string[] = []; const dels: string[] = [];
+  const poster = makeStatusPoster({
+    now: () => clock,
+    debounceMs: 2500,
+    post: async (_chat, text) => { posts.push(text); return "msg-1"; },
+    edit: async (_chat, _id, text) => { edits.push(text); },
+    del: async (_chat, _id) => { dels.push("d"); },
+  });
+
+  await poster.status("chanA", "⏳"); // within debounce → not posted yet
+  expect(posts).toHaveLength(0);
+  clock += 3000;
+  await poster.status("chanA", "⏳"); // debounce elapsed → first post
+  expect(posts).toEqual(["⏳"]);
+  await poster.status("chanA", "🔄"); // same channel → edit in place, no new post
+  expect(posts).toHaveLength(1);
+  expect(edits).toEqual(["🔄"]);
+  await poster.clearFor("chanA");     // real reply landed → delete the status
+  expect(dels).toEqual(["d"]);
+});
 
 // PL-2: sendReaction should route through discordApi() so that a Discord 429
 // rate-limit is retried (honoring `retry_after`) instead of silently dropping

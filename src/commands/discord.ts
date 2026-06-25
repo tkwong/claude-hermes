@@ -948,6 +948,46 @@ export async function clearAllBrokerStatus(): Promise<void> {
 }
 
 /**
+ * Language-neutral SYMBOL status endpoint — edit-in-place + debounce.
+ *
+ * Returns { status(chatId, text), clearFor(chatId) }:
+ *  - status(): first call within the debounce window starts the timer (no post);
+ *    once the window expires the NEXT call posts a message; subsequent calls on
+ *    the same channel EDIT that message in place (one message, never a flood).
+ *  - clearFor(): deletes the live status message when the real answer lands.
+ *
+ * All I/O is injected so this is unit-testable without Discord.
+ */
+export function makeStatusPoster(io: {
+  now: () => number;
+  debounceMs: number;
+  post: (chatId: string, text: string) => Promise<string>;
+  edit: (chatId: string, msgId: string, text: string) => Promise<void>;
+  del: (chatId: string, msgId: string) => Promise<void>;
+}): {
+  status: (chatId: string, text: string) => Promise<void>;
+  clearFor: (chatId: string) => Promise<void>;
+} {
+  const firstSeen = new Map<string, number>(); // chatId → when debounce started
+  const msgId = new Map<string, string>();      // chatId → live status message id
+  return {
+    async status(chatId, text) {
+      const seen = firstSeen.get(chatId);
+      if (seen === undefined) { firstSeen.set(chatId, io.now()); return; } // debounce start
+      if (io.now() - seen < io.debounceMs) return;                          // still debouncing
+      const live = msgId.get(chatId);
+      if (live) { await io.edit(chatId, live, text); return; }              // edit in place
+      msgId.set(chatId, await io.post(chatId, text));                       // first post
+    },
+    async clearFor(chatId) {
+      const live = msgId.get(chatId);
+      if (live) await io.del(chatId, live);
+      msgId.delete(chatId); firstSeen.delete(chatId);
+    },
+  };
+}
+
+/**
  * On gateway READY: sweep any status messages persisted from the prior daemon
  * instance that exited non-gracefully (SIGKILL / OOM) before clearing them (#30).
  * Runs best-effort (errors are swallowed). Called from handleDispatch READY.
