@@ -278,6 +278,11 @@ export interface BrokerIpcOptions {
    * awaitDelivered hang the full timeout on a black-holed message. Optional.
    */
   laneState?: (sessionKey: string) => string | undefined;
+  /**
+   * Phase B: if the lane is awaiting a human answer to a wedged prompt, type this
+   * inbound into its pane instead of delivering it. Returns true if relayed.
+   */
+  tryRelayInbound?: (sessionKey: string, text: string) => boolean;
   pingIntervalMs?: number;
   maxMissedPongs?: number;
   /** Grace for a socket to authenticate (send a valid hello) before it's reaped. */
@@ -469,6 +474,18 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
 
   /** Write one inbound row to a conn exactly once (per-seq idempotent). */
   function deliverRow(conn: Conn, sessionKey: string, row: InboxRow): void {
+    // Phase B: if the lane is sitting at a prompt awaiting a human answer, type
+    // this inbound into its pane instead of delivering it as a fresh message —
+    // and close the row (a relayed answer never gets an inbound_ack, so it would
+    // otherwise replay as a new prompt to claude on the next reconnect/recycle).
+    if (opts.tryRelayInbound?.(sessionKey, row.content)) {
+      try {
+        markAnsweredThrough(db, sessionKey, row.seq);
+      } catch (e) {
+        logErr(`relay markAnsweredThrough(${sessionKey}, ${row.seq}) failed: ${String(e)}`);
+      }
+      return;
+    }
     seqToMsgId.set(row.seq, row.discordMsgId);
     if (conn.sentSeqs.has(row.seq)) return;
     conn.sentSeqs.add(row.seq);

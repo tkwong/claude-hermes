@@ -13,7 +13,7 @@ import { connect, type Socket } from "node:net";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openInbox, type InboxMeta } from "./inbox";
+import { openInbox, getRowByMsgId, type InboxMeta } from "./inbox";
 import { startBrokerIpc, frame, createFrameDecoder, type BrokerIpc } from "./ipc";
 import type { Database } from "bun:sqlite";
 
@@ -748,6 +748,35 @@ describe("broker ipc (fake shim)", () => {
       verifyToken: () => true,
     });
     expect(ipc2).toBeDefined();
+    await ipc2.close();
+  });
+
+  // Phase B Task 4: when tryRelayInbound returns true for a lane that is sitting
+  // at a prompt awaiting a human answer, deliverRow must NOT frame the inbound to
+  // the shim and MUST markAnsweredThrough the row so it can never replay as a
+  // fresh prompt to claude on the next reconnect/recycle (double-delivery guard).
+  test("an inbound for a relay-pending lane is typed (not delivered) and marked answered", async () => {
+    const relayed: Array<{ sk: string; text: string }> = [];
+    const ipc2 = await startBrokerIpc({
+      sockPath: join(dir, "relay.sock"),
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      tryRelayInbound: (sk, text) => { relayed.push({ sk, text }); return true; }, // pretend a relay is armed
+    });
+    const shim = new FakeShim(join(dir, "relay.sock"));
+    await shim.hello("relayk", token, 5);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const before = shim.frames.filter((f) => f.type === "inbound").length;
+    await ipc2.sendInbound("relayk", "my answer", metaFor("relayk", "mA"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(relayed).toEqual([{ sk: "relayk", text: "my answer" }]);     // typed, not delivered
+    expect(shim.frames.filter((f) => f.type === "inbound").length).toBe(before); // no inbound frame
+    const row = getRowByMsgId(db, "mA");
+    expect(row?.state).toBe("answered");                                  // double-delivery guard
+    shim.close();
     await ipc2.close();
   });
 });
