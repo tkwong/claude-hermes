@@ -1089,6 +1089,34 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(sup.tryRelayInbound("workspace:nope", "x")).toBe(false);
     await sup.shutdown();
   });
+
+  test("reply-SLA at a selector arms a relay (no recycle) then recycles past relayBoundMs", async () => {
+    let clock = 9_000_000;
+    let txMtime = clock; let unanswered: number | null = null;
+    const statuses: Array<{ sk: string; text: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock, sweepIntervalMs: 30_000, replySlaMs: 300_000, relayBoundMs: 600_000,
+      staleLanePongMs: 90_000, suspendGraceMs: 30_000,
+      transcriptMtimeMs: () => txMtime, oldestUnansweredAt: () => unanswered,
+      onStatus: (sk, text) => statuses.push({ sk, text }),
+      capturePaneText: () => "❯ 1. Yes\n  2. Not now\nEnter to confirm · Esc to cancel", // selector
+    });
+    await sup.ensureSession("workspace:rs", "/tmp/p");
+    sup.markPong("workspace:rs");
+    await sup.sweep();
+    const kills0 = calls.filter((c) => c.args[0] === "kill-session").length;
+    unanswered = clock;
+    // breach: pong fresh + transcript stale + owes a reply, selector on pane
+    for (let i = 0; i < 12; i++) { clock += 30_000; sup.markPong("workspace:rs"); txMtime = unanswered; await sup.sweep(); }
+    // relay armed, prompt surfaced, NOT recycled
+    expect(sup.get("workspace:rs")?.relayPending).toBeDefined();
+    expect(statuses.some((s) => s.text.startsWith("⚠️"))).toBe(true);
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(kills0);
+    // human never answers → past relayBoundMs (10min) → recycle
+    for (let i = 0; i < 24; i++) { clock += 30_000; sup.markPong("workspace:rs"); await sup.sweep(); }
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(kills0);
+    await sup.shutdown();
+  });
 });
 
 test("hasInteractiveSelector matches known blocking prompts, not normal output", () => {

@@ -184,9 +184,21 @@ export interface SessionSupervisorOptions {
    *  this) AND whose transcript has been silent this long is wedged — post a
    *  status + recycle. Default 5 min; 0 disables. */
   replySlaMs?: number;
+  /**
+   * Phase B: if the SLA breach finds an interactive selector, arm a relay
+   * (don't recycle yet) and wait for the human to answer. If no answer arrives
+   * within this many ms, fall back to recycling. Default 10 min (600_000).
+   */
+  relayBoundMs?: number;
   /** Epoch-ms of the oldest open inbox row for a session, or null. Injected from
    *  ipc's inbox (unansweredSince). The supervisor is otherwise DB-free. */
   oldestUnansweredAt?: (sessionKey: string) => number | null;
+  /**
+   * Injectable pane-text source for the reply-SLA selector check. In production,
+   * defaults to calling `tmuxCapturePane`. Tests inject a fixed string so they
+   * can drive the selector branch without encoding pane text in the fake spawn.
+   */
+  capturePaneText?: (tmuxName: string) => string;
   /** Post a language-neutral symbol status to the lane's channel (egress). */
   onStatus?: (sessionKey: string, text: string) => void;
   onAlert?: (sessionKey: string, msg: string) => void;
@@ -487,6 +499,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
   const transcriptMtimeFn = opts.transcriptMtimeMs ?? transcriptMtimeMs;
   const replySlaMs = opts.replySlaMs ?? 300_000;
+  const relayBoundMs = opts.relayBoundMs ?? 600_000;
+  const capturePaneFn = opts.capturePaneText ?? tmuxCapturePane;
   const oldestUnansweredAt = opts.oldestUnansweredAt;
   const onStatus = opts.onStatus;
   const onAlert = opts.onAlert;
@@ -1296,25 +1310,28 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           const tx = laneTranscriptMtime(entry);
           const txStale = tx === null ? Infinity : now() - tx;
           if (owedAt !== null && now() - owedAt > replySlaMs && txStale > replySlaMs) {
-            const pane = tmuxCapturePane(entry.tmuxName);
             const owedS = Math.round((now() - owedAt) / 1000);
-            if (hasInteractiveSelector(pane)) {
-              const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
-              try {
-                onStatus?.(entry.sessionKey, `⚠️ ${tail}`);
-              } catch {
-                // an egress callback must never take down the sweep
+            if (entry.relayPending) {
+              // already awaiting a human answer — don't re-arm/re-recycle; bound-timeout only
+              if (now() - entry.relayPending.since > relayBoundMs) {
+                entry.relayPending = undefined;
+                try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
+                log(`sweep: lane ${entry.sessionKey} relay prompt unanswered; recycling`);
+                pending.push(recycleSession(entry.sessionKey, "relay prompt unanswered (sweep)").catch(() => undefined));
               }
-              log(`sweep: lane ${entry.sessionKey} SLA breach at an interactive prompt (owed ${owedS}s); surfacing + recycling`);
             } else {
-              try {
-                onStatus?.(entry.sessionKey, "🔄");
-              } catch {
-                // an egress callback must never take down the sweep
+              const pane = capturePaneFn(entry.tmuxName);
+              if (hasInteractiveSelector(pane)) {
+                const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
+                entry.relayPending = { since: now(), promptTail: tail };
+                try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去`); } catch { /* never crash the sweep */ }
+                log(`sweep: lane ${entry.sessionKey} SLA breach at a prompt (owed ${owedS}s); surfacing + awaiting a human answer`);
+              } else {
+                try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
+                log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling`);
+                pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
               }
-              log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling`);
             }
-            pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
           }
         }
       } else if (entry.state === "spawning" && now() - entry.bootAt > connectTimeoutMs) {
