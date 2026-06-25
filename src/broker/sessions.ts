@@ -993,6 +993,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         log(`recycle ignored, unknown lane: ${sessionKey}`);
         return;
       }
+      // Any recycle abandons a pending prompt-relay: the respawned lane is no
+      // longer sitting at that prompt, and leaving relayPending set would make the
+      // owed row's replay type itself into the fresh REPL (final-review CRITICAL).
+      entry.relayPending = undefined;
       log(`recycling lane ${sessionKey} (${manual ? "manual" : "auto"}): ${reason}`);
       // Per-session isolation: kill ONLY this lane's tmux session. Rotate the
       // token FIRST (before any await) so a racing reconnect from the old/wedged
@@ -1324,7 +1328,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               if (hasInteractiveSelector(pane)) {
                 const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
                 entry.relayPending = { since: now(), promptTail: tail };
-                try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去`); } catch { /* never crash the sweep */ }
+                try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`); } catch { /* never crash the sweep */ }
                 log(`sweep: lane ${entry.sessionKey} SLA breach at a prompt (owed ${owedS}s); surfacing + awaiting a human answer`);
               } else {
                 try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }

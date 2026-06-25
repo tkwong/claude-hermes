@@ -1117,6 +1117,19 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(kills0);
     await sup.shutdown();
   });
+
+  test("recycleSession clears a stale relayPending (no relay mis-fire after a competing recycle)", async () => {
+    const { sup } = makeSup();
+    await sup.ensureSession("workspace:rc", "/tmp/p");
+    sup.markPong("workspace:rc");
+    const e = sup.get("workspace:rc")!;
+    e.relayPending = { since: 1, promptTail: "Trust? (y/n)" };
+    await sup.recycleSession("workspace:rc", "competing watchdog", true); // manual=immediate respawn
+    // after a recycle the lane must NOT still think it's awaiting a relayed answer
+    expect(sup.get("workspace:rc")?.relayPending).toBeUndefined();
+    expect(sup.tryRelayInbound("workspace:rc", "y")).toBe(false); // would have mis-typed otherwise
+    await sup.shutdown();
+  });
 });
 
 test("hasInteractiveSelector matches known blocking prompts, not normal output", () => {
