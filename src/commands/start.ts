@@ -958,7 +958,13 @@ export async function start(args: string[] = []) {
         supervisor.markActivity(sessionKey);
         // Turn done → remove the live status message BEFORE posting the answer, so
         // the user sees the answer land (not a stale "🔍 …" lingering above it).
-        if (final) clearBrokerStatus(chatId);
+        if (final) {
+          clearBrokerStatus(chatId);
+          // Clear the supervisor-posted symbol status (edit-in-place) BEFORE
+          // brokerReply so a slow Discord send can't leave the symbol lingering
+          // above an already-delivered reply (Task 8 review fix).
+          void statusPoster.clearFor(chatId).catch(() => {});
+        }
         try {
           await brokerReply(sessionKey, chatId, text, replyTo, files);
         } finally {
@@ -967,9 +973,6 @@ export async function start(args: string[] = []) {
           if (final) {
             stopTyping(chatId);
             clearChatRedirect(chatId);
-            // Clear the supervisor-posted symbol status (edit-in-place) so it
-            // doesn't linger above the real answer (Task 8 wiring).
-            void statusPoster.clearFor(chatId).catch(() => {});
           }
         }
       },
@@ -978,6 +981,9 @@ export async function start(args: string[] = []) {
         // un-finalized turn, so this turn's first progress call posts a FRESH
         // message at the bottom instead of editing one far up-thread (#34).
         clearBrokerStatus(chatId);
+        // Also clear any stranded symbol status from a lane recycled mid-turn
+        // (Task 8 review fix — mirrors clearBrokerStatus above).
+        void statusPoster.clearFor(chatId).catch(() => {});
         startTyping(chatId);
       },
       onProgress: ({ sessionKey, chatId, text }) => {
