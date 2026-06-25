@@ -1014,6 +1014,43 @@ describe("session supervisor (stubbed spawn)", () => {
     // Non-numeric (pre-release) components fall back to a string compare, not NaN.
     expect(compareVersionDirs("1.0.0-beta", "1.0.0-alpha")).toBeGreaterThan(0);
   });
+
+  test("reply-SLA: unanswered + transcript stale past N → status + recycle; fresh transcript → no trip", async () => {
+    let clock = 9_000_000;
+    let txMtime = clock;
+    let unanswered: number | null = null;
+    const statuses: Array<{ sk: string; text: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 0,
+      replySlaMs: 300_000,
+      staleLanePongMs: 90_000,
+      suspendGraceMs: 30_000,
+      transcriptMtimeMs: () => txMtime,
+      oldestUnansweredAt: () => unanswered,
+      onStatus: (sk, text) => statuses.push({ sk, text }),
+    });
+    await sup.ensureSession("workspace:sla", "/tmp/p");
+    sup.markPong("workspace:sla");
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    // A message arrives and the lane keeps working (transcript fresh) → NO trip
+    unanswered = clock;            // owes a reply since now
+    clock += 400_000;              // > 5 min later
+    txMtime = clock;               // but transcript was just written
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    expect(statuses).toHaveLength(0);
+
+    // Now it wedges: transcript goes silent past N while still owing a reply → trip
+    clock += 400_000;              // txMtime now ~400s stale, unanswered ~800s old
+    await sup.sweep();
+    expect(statuses[0]?.sk).toBe("workspace:sla");
+    expect(statuses[0]?.text.startsWith("🔄")).toBe(true); // no selector in fake pane
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
 });
 
 test("hasInteractiveSelector matches known blocking prompts, not normal output", () => {

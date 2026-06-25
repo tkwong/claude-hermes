@@ -170,6 +170,15 @@ export interface SessionSupervisorOptions {
    * cadence. Default 1 hour; 0 disables. NOT bumped by heartbeat pongs.
    */
   idleReapMs?: number;
+  /** Reply-SLA: a live lane that owes a reply (oldest open inbox row older than
+   *  this) AND whose transcript has been silent this long is wedged — post a
+   *  status + recycle. Default 5 min; 0 disables. */
+  replySlaMs?: number;
+  /** Epoch-ms of the oldest open inbox row for a session, or null. Injected from
+   *  ipc's inbox (unansweredSince). The supervisor is otherwise DB-free. */
+  oldestUnansweredAt?: (sessionKey: string) => number | null;
+  /** Post a language-neutral symbol status to the lane's channel (egress). */
+  onStatus?: (sessionKey: string, text: string) => void;
   onAlert?: (sessionKey: string, msg: string) => void;
   /**
    * Fleet-IPC watchdog threshold: if NO lane has ponged for this long (whole-fleet
@@ -459,6 +468,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const now = opts.now ?? (() => Date.now());
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
   const transcriptMtimeFn = opts.transcriptMtimeMs ?? transcriptMtimeMs;
+  const replySlaMs = opts.replySlaMs ?? 300_000;
+  const oldestUnansweredAt = opts.oldestUnansweredAt;
+  const onStatus = opts.onStatus;
   const onAlert = opts.onAlert;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
@@ -1231,17 +1243,56 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           // unverifiable token), so it fell out of the IPC heartbeat's connected
           // set and would stay mute forever. Recycle it (kill + fresh-token
           // respawn) so the new shim hello's with a token this broker minted.
-          const silentS = Math.round((now() - entry.lastPongAt) / 1000);
-          log(`sweep: lane ${entry.sessionKey} alive but silent ${silentS}s (shim wedged); recycling`);
-          // #4 monitoring: a wedge is the "bot stopped answering but looks alive" case
-          // the user otherwise only finds by probing. Alert (best-effort DM) so it's
-          // visible; the recycle below auto-recovers it. Rare event → not spammy.
-          try {
-            onAlert?.(entry.sessionKey, `wedged — shim silent ${silentS}s; auto-recovering`);
-          } catch {
-            // an alert callback must never take down the sweep
+          // Skip when the transcript is still being written: a lane mid-way through
+          // a long tool-call may not pong while its transcript is advancing — not a
+          // wedge, just a busy lane. The SLA check (below) handles the case where
+          // the transcript goes silent while a reply is still owed.
+          const txForWedge = laneTranscriptMtime(entry);
+          const txStaleForWedge = txForWedge === null ? Infinity : now() - txForWedge;
+          if (txStaleForWedge < staleLanePongMs) {
+            // Transcript is fresh — the lane is actively working; let it be.
+          } else {
+            const silentS = Math.round((now() - entry.lastPongAt) / 1000);
+            log(`sweep: lane ${entry.sessionKey} alive but silent ${silentS}s (shim wedged); recycling`);
+            // #4 monitoring: a wedge is the "bot stopped answering but looks alive" case
+            // the user otherwise only finds by probing. Alert (best-effort DM) so it's
+            // visible; the recycle below auto-recovers it. Rare event → not spammy.
+            try {
+              onAlert?.(entry.sessionKey, `wedged — shim silent ${silentS}s; auto-recovering`);
+            } catch {
+              // an alert callback must never take down the sweep
+            }
+            pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
           }
-          pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
+        }
+        // Reply-SLA watchdog: a live connected lane that owes a reply (oldest open
+        // inbox row older than replySlaMs) AND whose transcript has been silent for
+        // that long is wedged in a way the pong-age check can't see (it's connected
+        // and the shim pings, but claude isn't producing output). Capture the pane
+        // once to detect an interactive prompt; post a status then recycle.
+        if (
+          replySlaMs > 0 &&
+          oldestUnansweredAt &&
+          now() > suspendGraceUntil &&
+          alive &&
+          entry.connected !== false // a dropped socket is conn-count's job
+        ) {
+          const owedAt = oldestUnansweredAt(entry.sessionKey);
+          const tx = laneTranscriptMtime(entry);
+          const txStale = tx === null ? Infinity : now() - tx;
+          if (owedAt !== null && now() - owedAt > replySlaMs && txStale > replySlaMs) {
+            const pane = tmuxCapturePane(entry.tmuxName);
+            const owedS = Math.round((now() - owedAt) / 1000);
+            if (hasInteractiveSelector(pane)) {
+              const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
+              onStatus?.(entry.sessionKey, `⚠️ ${tail}`);
+              log(`sweep: lane ${entry.sessionKey} SLA breach at an interactive prompt (owed ${owedS}s); surfacing + recycling`);
+            } else {
+              onStatus?.(entry.sessionKey, "🔄");
+              log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling`);
+            }
+            pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
+          }
         }
       } else if (entry.state === "spawning" && now() - entry.bootAt > connectTimeoutMs) {
         // Past the connect window without a hello — recycle REGARDLESS of whether the
