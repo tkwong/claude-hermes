@@ -1067,6 +1067,28 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
     await sup.shutdown();
   });
+  test("tryRelayInbound types the answer + clears relayPending only when one is pending", async () => {
+    const { sup, calls } = makeSup();
+    await sup.ensureSession("workspace:rl", "/tmp/p");
+    sup.markPong("workspace:rl");
+    const e = sup.get("workspace:rl")!;
+
+    // No relayPending yet → no-op, returns false, no send-keys.
+    expect(sup.tryRelayInbound("workspace:rl", "hello")).toBe(false);
+    expect(calls.some((c) => c.args[0] === "send-keys")).toBe(false);
+
+    // Arm a relay, then the answer is typed into the pane + relayPending cleared.
+    e.relayPending = { since: 1, promptTail: "Trust this folder? (y/n)" };
+    expect(sup.tryRelayInbound("workspace:rl", "y")).toBe(true);
+    const sk = calls.filter((c) => c.args[0] === "send-keys");
+    expect(sk.some((c) => c.args.includes("-l") && c.args.includes("y"))).toBe(true);
+    expect(sk.some((c) => c.args.includes("Enter"))).toBe(true);
+    expect(sup.get("workspace:rl")?.relayPending).toBeUndefined();
+
+    // Unknown lane → false.
+    expect(sup.tryRelayInbound("workspace:nope", "x")).toBe(false);
+    await sup.shutdown();
+  });
 });
 
 test("hasInteractiveSelector matches known blocking prompts, not normal output", () => {

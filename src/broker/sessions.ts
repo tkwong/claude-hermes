@@ -89,6 +89,16 @@ export interface SessionEntry {
   connected?: boolean;
   /** When markDisconnect last fired (now()); drives the conn-lost grace window. */
   lastDisconnectAt?: number;
+  /**
+   * When set, the lane is waiting for a human answer to an interactive prompt
+   * detected at SLA-breach time (Phase B relay). The sweep typed the prompt to
+   * the channel via onStatus; the next inbound for this lane bypasses normal
+   * delivery and is typed into the pane via tmuxSendKeys instead.
+   * `since` = when the relay was armed (epoch-ms); `promptTail` = the last 300
+   * chars of the pane text (for context). After `relayBoundMs` with no answer the
+   * sweep falls back to recycling the lane.
+   */
+  relayPending?: { since: number; promptTail: string };
 }
 
 /**
@@ -285,6 +295,14 @@ export interface SessionSupervisor {
    */
   sweep(): Promise<void>;
   shutdown(): Promise<void>;
+  /**
+   * Phase B relay: if the lane is `live` and has a `relayPending` (SLA breach at
+   * an interactive prompt), type `text` into its tmux pane via send-keys and clear
+   * the relay flag. Returns true if the answer was typed (ipc must then close the
+   * inbox row so it does not replay). Returns false if no relay is pending, the
+   * lane is unknown/not-live, or the tmux is gone.
+   */
+  tryRelayInbound(sessionKey: string, text: string): boolean;
 }
 
 const DEFAULT_BACKOFF_BASE_MS = 1000;
@@ -606,6 +624,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // -p print to stdout; tail is enough to spot a blocking prompt. tui:"default"
     // keeps this scrape-safe (fullscreen/alt-screen would hide it).
     return tmux(["capture-pane", "-p", "-t", tmuxName]).stdout;
+  }
+
+  function tmuxSendKeys(tmuxName: string, keys: string): void {
+    // Type the literal answer, then a separate Enter keypress to submit it.
+    // -l = literal (so the text isn't parsed as tmux key names).
+    tmux(["send-keys", "-t", tmuxName, "-l", keys]);
+    tmux(["send-keys", "-t", tmuxName, "Enter"]);
   }
 
   /**
@@ -1349,6 +1374,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     await writeChain.catch(() => undefined);
   }
 
+  function tryRelayInbound(sessionKey: string, text: string): boolean {
+    const entry = registry.get(sessionKey);
+    if (!entry || !entry.relayPending || entry.state !== "live") return false;
+    if (!tmuxHasSession(entry.tmuxName)) return false;
+    tmuxSendKeys(entry.tmuxName, text);
+    entry.relayPending = undefined;
+    entry.lastActivityAt = now(); // a relayed answer = activity (keep idle-reap away)
+    log(`relay: typed user answer into wedged lane ${sessionKey} (was awaiting a prompt)`);
+    return true;
+  }
+
   return {
     ensureSession,
     recycleSession,
@@ -1362,6 +1398,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     list,
     sweep: sweepOnce,
     shutdown,
+    tryRelayInbound,
   };
 }
 
