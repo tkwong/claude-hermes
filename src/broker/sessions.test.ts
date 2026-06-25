@@ -702,6 +702,33 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("idle-reap does NOT reap a lane whose transcript is still being written (Q5 long-job)", async () => {
+    let clock = 5_000_000;
+    let txMtime = clock; // transcript fresh
+    const { sup, live } = makeSup({
+      now: () => clock,
+      idleReapMs: 1000,
+      sweepIntervalMs: 0,
+      transcriptMtimeMs: () => txMtime,
+    });
+    await sup.ensureSession("workspace:longjob", "/tmp/p");
+    sup.markPong("workspace:longjob");
+    const tmuxName = sup.get("workspace:longjob")?.tmuxName ?? "";
+
+    // No user activity for well past idleReapMs, but the transcript keeps advancing.
+    clock += 5000;
+    txMtime = clock; // job wrote the transcript just now
+    await sup.sweep();
+    expect(sup.get("workspace:longjob")?.state).toBe("live"); // NOT reaped
+    expect(live.has(tmuxName)).toBe(true);
+
+    // Now the job truly stops: transcript goes stale too → reap proceeds.
+    clock += 5000; // txMtime stays at the old value → stale
+    await sup.sweep();
+    expect(sup.get("workspace:longjob")).toBeUndefined();
+    await sup.shutdown();
+  });
+
   test("idle-reap: a non-live lane (spawning/backoff/breaker) is never reaped — bookkeeping survives (#1)", async () => {
     let clock = 1_000_000;
     const { sup } = makeSup({

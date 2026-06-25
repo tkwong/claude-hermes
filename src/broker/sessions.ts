@@ -227,6 +227,10 @@ export interface SessionSupervisorOptions {
    * resume-crash fallback deterministically.
    */
   claudeSessionExists?: (cwd: string, uuid: string) => boolean;
+  /** Injectable transcript-mtime probe (epoch-ms or null). Default = real statSync
+   *  of the lane's .jsonl. Idle-reap treats a freshly-written transcript
+   *  as "actively working" so a silent long job is never reaped. */
+  transcriptMtimeMs?: (cwd: string, uuid: string) => number | null;
 }
 
 export interface SessionSupervisor {
@@ -454,6 +458,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const spawn = opts.spawn ?? realSpawn;
   const now = opts.now ?? (() => Date.now());
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
+  const transcriptMtimeFn = opts.transcriptMtimeMs ?? transcriptMtimeMs;
   const onAlert = opts.onAlert;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
@@ -1090,6 +1095,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return Array.from(registry.values()).map((e) => ({ ...e }));
   }
 
+  /** Returns the lane's current transcript mtime (epoch-ms) or null. */
+  function laneTranscriptMtime(entry: SessionEntry): number | null {
+    return transcriptMtimeFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
+  }
+
   /**
    * Low-frequency liveness sweep. The IPC heartbeat can only ping CONNECTED
    * shims, so a lane whose claude/tmux dies while IDLE (no traffic) is invisible
@@ -1154,18 +1164,24 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // poisoned lane past the cooldown (#1). The body runs through enqueueLane
       // so it can't interleave with a queued ensureSession/recycleSession, with a
       // re-check inside (an inbound may have arrived while queued).
-      if (idleReapMs > 0 && entry.state === "live" && now() - entry.lastActivityAt > idleReapMs) {
-        const reapKey = entry.sessionKey;
-        void enqueueLane(reapKey, async () => {
-          const e = registry.get(reapKey);
-          if (!e || e.state !== "live" || now() - e.lastActivityAt <= idleReapMs) return;
-          const idleMin = Math.round((now() - e.lastActivityAt) / 60_000);
-          log(`sweep: reaping idle lane ${reapKey} (idle ${idleMin}m) — tmux killed, will cold-start on next message`);
-          if (tmuxHasSession(e.tmuxName)) tmuxKillSession(e.tmuxName);
-          registry.delete(reapKey);
-          await persist();
-        });
-        continue;
+      if (idleReapMs > 0 && entry.state === "live") {
+        const tx = laneTranscriptMtime(entry);
+        const idleSince = Math.max(entry.lastActivityAt, tx ?? 0);
+        if (now() - idleSince > idleReapMs) {
+          const reapKey = entry.sessionKey;
+          void enqueueLane(reapKey, async () => {
+            const e = registry.get(reapKey);
+            if (!e || e.state !== "live") return;
+            const txr = laneTranscriptMtime(e);
+            if (now() - Math.max(e.lastActivityAt, txr ?? 0) <= idleReapMs) return;
+            const idleMin = Math.round((now() - Math.max(e.lastActivityAt, txr ?? 0)) / 60_000);
+            log(`sweep: reaping idle lane ${reapKey} (idle ${idleMin}m) — tmux killed, will cold-start on next message`);
+            if (tmuxHasSession(e.tmuxName)) tmuxKillSession(e.tmuxName);
+            registry.delete(reapKey);
+            await persist();
+          });
+          continue;
+        }
       }
       if (entry.state === "live") {
         // Time-based failure-counter reset (NOT gated on a fresh inbound). The
