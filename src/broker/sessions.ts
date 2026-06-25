@@ -1243,27 +1243,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           // unverifiable token), so it fell out of the IPC heartbeat's connected
           // set and would stay mute forever. Recycle it (kill + fresh-token
           // respawn) so the new shim hello's with a token this broker minted.
-          // Skip when the transcript is still being written: a lane mid-way through
-          // a long tool-call may not pong while its transcript is advancing — not a
-          // wedge, just a busy lane. The SLA check (below) handles the case where
-          // the transcript goes silent while a reply is still owed.
-          const txForWedge = laneTranscriptMtime(entry);
-          const txStaleForWedge = txForWedge === null ? Infinity : now() - txForWedge;
-          if (txStaleForWedge < staleLanePongMs) {
-            // Transcript is fresh — the lane is actively working; let it be.
-          } else {
-            const silentS = Math.round((now() - entry.lastPongAt) / 1000);
-            log(`sweep: lane ${entry.sessionKey} alive but silent ${silentS}s (shim wedged); recycling`);
-            // #4 monitoring: a wedge is the "bot stopped answering but looks alive" case
-            // the user otherwise only finds by probing. Alert (best-effort DM) so it's
-            // visible; the recycle below auto-recovers it. Rare event → not spammy.
-            try {
-              onAlert?.(entry.sessionKey, `wedged — shim silent ${silentS}s; auto-recovering`);
-            } catch {
-              // an alert callback must never take down the sweep
-            }
-            pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
+          const silentS = Math.round((now() - entry.lastPongAt) / 1000);
+          log(`sweep: lane ${entry.sessionKey} alive but silent ${silentS}s (shim wedged); recycling`);
+          try {
+            onAlert?.(entry.sessionKey, `wedged — shim silent ${silentS}s; auto-recovering`);
+          } catch {
+            // an alert callback must never take down the sweep
           }
+          pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
         }
         // Reply-SLA watchdog: a live connected lane that owes a reply (oldest open
         // inbox row older than replySlaMs) AND whose transcript has been silent for

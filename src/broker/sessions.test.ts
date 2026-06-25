@@ -1015,14 +1015,14 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(compareVersionDirs("1.0.0-beta", "1.0.0-alpha")).toBeGreaterThan(0);
   });
 
-  test("reply-SLA: unanswered + transcript stale past N → status + recycle; fresh transcript → no trip", async () => {
+  test("reply-SLA: pong fresh but transcript silent past N while owing a reply → status + recycle; working lane → no trip", async () => {
     let clock = 9_000_000;
     let txMtime = clock;
     let unanswered: number | null = null;
     const statuses: Array<{ sk: string; text: string }> = [];
     const { sup, calls } = makeSup({
       now: () => clock,
-      sweepIntervalMs: 0,
+      sweepIntervalMs: 30_000, // advance in ~this-sized steps so no suspend-gap is detected
       replySlaMs: 300_000,
       staleLanePongMs: 90_000,
       suspendGraceMs: 30_000,
@@ -1035,19 +1035,27 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.sweep(); // baseline
     const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
 
-    // A message arrives and the lane keeps working (transcript fresh) → NO trip
-    unanswered = clock;            // owes a reply since now
-    clock += 400_000;              // > 5 min later
-    txMtime = clock;               // but transcript was just written
-    await sup.sweep();
+    // Phase 1 — message arrives, lane WORKS: shim pongs + transcript advances → NO trip.
+    unanswered = clock;
+    for (let i = 0; i < 12; i++) {
+      clock += 30_000;
+      sup.markPong("workspace:sla"); // shim alive (pongs regardless of claude busyness)
+      txMtime = clock;               // claude is producing
+      await sup.sweep();
+    }
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
     expect(statuses).toHaveLength(0);
 
-    // Now it wedges: transcript goes silent past N while still owing a reply → trip
-    clock += 400_000;              // txMtime now ~400s stale, unanswered ~800s old
-    await sup.sweep();
-    expect(statuses[0]?.sk).toBe("workspace:sla");
-    expect(statuses[0]?.text.startsWith("🔄")).toBe(true); // no selector in fake pane
+    // Phase 2 — claude WEDGES: shim STILL pongs (connected-but-mute), transcript frozen,
+    // reply still owed → SLA trips (pong-wedge can't see it, pong is fresh).
+    const txFrozen = clock;
+    for (let i = 0; i < 12; i++) {
+      clock += 30_000;
+      sup.markPong("workspace:sla"); // pong stays fresh → pong-wedge must NOT fire
+      txMtime = txFrozen;            // transcript frozen → stale
+      await sup.sweep();
+    }
+    expect(statuses.some((s) => s.sk === "workspace:sla" && s.text.startsWith("🔄"))).toBe(true);
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
     await sup.shutdown();
   });
