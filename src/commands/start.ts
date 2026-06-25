@@ -1041,6 +1041,7 @@ export async function start(args: string[] = []) {
       markPong: (sessionKey) => supervisor.markPong(sessionKey),
       markDisconnect: (sessionKey) => supervisor.markDisconnect(sessionKey),
       laneState: (sessionKey) => supervisor.get(sessionKey)?.state,
+      tryRelayInbound: (sessionKey, text) => supervisor.tryRelayInbound(sessionKey, text),
     });
 
     brokerIpc = ipc;
