@@ -35,6 +35,7 @@ test("transcriptPathFor uses the [^a-zA-Z0-9]→- encoder; transcriptMtimeMs rea
   const t = Math.floor(Date.UTC(2026, 0, 1) / 1000);
   utimesSync(p, t, t);
   expect(transcriptMtimeMs(cwd, uuid, home)).toBe(t * 1000);
+  rmSync(home, { recursive: true, force: true });
 });
 
 interface SpawnCall {

@@ -1264,7 +1264,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           oldestUnansweredAt &&
           now() > suspendGraceUntil &&
           alive &&
-          entry.connected !== false // a dropped socket is conn-count's job
+          entry.connected !== false && // a dropped socket is conn-count's job
+          now() - entry.lastPongAt <= staleLanePongMs // pong fresh: this is the connected-but-mute case; a stale pong is the wedge's job (avoids a double recycle)
         ) {
           const owedAt = oldestUnansweredAt(entry.sessionKey);
           const tx = laneTranscriptMtime(entry);
@@ -1274,10 +1275,18 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
             const owedS = Math.round((now() - owedAt) / 1000);
             if (hasInteractiveSelector(pane)) {
               const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
-              onStatus?.(entry.sessionKey, `⚠️ ${tail}`);
+              try {
+                onStatus?.(entry.sessionKey, `⚠️ ${tail}`);
+              } catch {
+                // an egress callback must never take down the sweep
+              }
               log(`sweep: lane ${entry.sessionKey} SLA breach at an interactive prompt (owed ${owedS}s); surfacing + recycling`);
             } else {
-              onStatus?.(entry.sessionKey, "🔄");
+              try {
+                onStatus?.(entry.sessionKey, "🔄");
+              } catch {
+                // an egress callback must never take down the sweep
+              }
               log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling`);
             }
             pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
