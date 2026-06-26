@@ -1,4 +1,5 @@
 import { mkdir, unlink, writeFile } from "fs/promises";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
@@ -27,8 +28,9 @@ import {
   setBrokerIpc,
 } from "../runner";
 import type { BrokerIpc } from "../broker/ipc";
-import type { InboxMeta } from "../broker/inbox";
-import { WORKFLOW_COMPLETE_MSG_PREFIX } from "../broker/inbox";
+import type { InboxMeta, MessageSource } from "../broker/inbox";
+import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, logMessage } from "../broker/inbox";
+import { egressTarget } from "./start-egress";
 import { type StateData, writeState } from "../statusline";
 import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
@@ -618,14 +620,20 @@ export async function start(args: string[] = []) {
   const restartGuard = createRestartGuard({ path: restartGuardFile() });
 
   // --- Telegram ---
+  // Outbound-only handle for the metered/forward path (heartbeat + job result
+  // forwards). INBOUND is broker-only now: Task 5 removed the legacy metered
+  // `startPolling` loop, so the getUpdates gateway is started from inside
+  // startBroker() (where brokerIpc.sendInbound + the inbox db are in scope),
+  // gated on settings.telegram.useBrokerSessions. initTelegram therefore only
+  // wires the direct `sendTelegramMessage` sender — it must NOT reference the
+  // removed startPolling (that was the Task-5 reviewer's daemon-breaking bug).
   let telegramSend: ((chatId: number, text: string) => Promise<void>) | null = null;
   let telegramToken = "";
 
   async function initTelegram(token: string) {
     if (token && token !== telegramToken) {
-      const { startPolling, sendMessage } = await import("./telegram");
-      startPolling(debugFlag);
-      telegramSend = (chatId, text) => sendMessage(token, chatId, text);
+      const { sendTelegramMessage } = await import("./telegram");
+      telegramSend = (chatId, text) => sendTelegramMessage(token, chatId, text);
       telegramToken = token;
       console.log(`[${ts()}] Telegram: enabled`);
     } else if (!token && telegramToken) {
@@ -740,11 +748,25 @@ export async function start(args: string[] = []) {
       makeStatusPoster,
       discordStatusTransport,
     } = await import("./discord");
+    // Telegram egress (Task 4) + inbound gateway (Task 5). The source router
+    // below picks the Telegram path when latestChatSource() says "telegram";
+    // the gateway is started further down (behind the telegram broker flag).
+    const {
+      brokerTelegramReply,
+      brokerTelegramProgress,
+      brokerTelegramSendTyping,
+      clearTelegramStatus,
+    } = await import("./telegram-egress");
+    const { startTelegramGateway } = await import("./telegram");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
     // high-effort) turn. Started on inbound delivery, refreshed every 8s (Discord
-    // typing auto-expires ~10s), stopped on the turn-final reply or a safety
-    // deadline so a turn that never finals can't pin the indicator forever.
+    // typing auto-expires ~10s; TG typing ~5s), stopped on the turn-final reply or
+    // a safety deadline so a turn that never finals can't pin the indicator forever.
+    // SOURCE-AWARE: a Telegram inbound must NOT fire Discord typing POSTs at a
+    // Telegram chat id (wrong API). startTyping resolves the per-chat send fn from
+    // the inbound's source; the 8s refresh reuses it. stopTyping is platform-agnostic
+    // (just clears the timer map entry) so it can run on the final reply for BOTH.
     const typingTimers = new Map<string, ReturnType<typeof setInterval>>();
     const typingDeadline = new Map<string, number>();
     const TYPING_MAX_MS = 5 * 60_000;
@@ -754,20 +776,23 @@ export async function start(args: string[] = []) {
     // and edits the chat's status line with "N/M agents done". One relay per chat
     // — a new watch supersedes the old one (stops it first) so a second workflow
     // in the same channel doesn't fight over the status message. All stopped on
-    // broker shutdown. (Only Discord egress exists on this branch; postProgress is
-    // a single function so a platform router can be slotted in later without
-    // touching the watcher.)
+    // broker shutdown. postProgress is source-aware (Telegram-origin workflows edit
+    // their TG status line; Discord keeps brokerProgress) — see armWorkflowWatch.
     const workflowWatchers = new Map<string, WorkflowWatcher>();
-    function startTyping(chatId: string): void {
+    function startTyping(chatId: string, source: MessageSource = "discord"): void {
+      // Pick the platform typing-send ONCE from the inbound's source; the Discord
+      // path stays exactly `brokerSendTyping(chatId)` as before.
+      const sendTypingFor =
+        egressTarget(source) === "telegram" ? brokerTelegramSendTyping : brokerSendTyping;
       typingDeadline.set(chatId, Date.now() + TYPING_MAX_MS);
-      void brokerSendTyping(chatId);
+      void sendTypingFor(chatId);
       if (typingTimers.has(chatId)) return;
       const t = setInterval(() => {
         if (Date.now() > (typingDeadline.get(chatId) ?? 0)) {
           stopTyping(chatId);
           return;
         }
-        void brokerSendTyping(chatId);
+        void sendTypingFor(chatId);
       }, 8000);
       t.unref?.();
       typingTimers.set(chatId, t);
@@ -967,7 +992,15 @@ export async function start(args: string[] = []) {
         label: wfLabel,
         startedAt,
         postProgress: (cid, text) => {
-          void brokerProgress(wfSessionKey, cid, text).catch(() => {});
+          // Route the workflow's live status to the platform the originating chat
+          // came from — mirrors how onProgress branches. A Telegram-origin workflow
+          // must edit its TG status line, not POST to discord.com with a TG chat id.
+          const wfSource = latestChatSource(inboxDb, wfSessionKey, cid);
+          if (egressTarget(wfSource) === "telegram") {
+            void brokerTelegramProgress(wfSessionKey, cid, text).catch(() => {});
+          } else {
+            void brokerProgress(wfSessionKey, cid, text).catch(() => {});
+          }
         },
         // On GENUINE completion, inject a durable synthetic inbound so the LANE
         // (which has the `reply` tool — the forked background session that RAN the
@@ -994,6 +1027,10 @@ export async function start(args: string[] = []) {
             user_id: "",
             ts: new Date().toISOString(),
             cwd: laneCwd,
+            // Stamp the originating chat's source so the synthesized reply routes to
+            // the right platform via latestChatSource→onReply even if message_log has
+            // rotated by the time the lane replies (the inbox meta_json is the fallback).
+            source: latestChatSource(inboxDb, wfSessionKey, wfChatId),
           };
           void brokerIpc?.sendInbound(wfSessionKey, prompt, meta).catch((e) => {
             console.error(
@@ -1009,43 +1046,73 @@ export async function start(args: string[] = []) {
       inboxDb,
       onReply: async ({ sessionKey, chatId, text, replyTo, files, final }) => {
         // Egress = the lane is mid-turn, not idle — keep the idle-reap away (#1).
+        // Bump activity for BOTH platforms BEFORE routing so a Telegram turn is
+        // protected from the reaper exactly like a Discord one.
         supervisor.markActivity(sessionKey);
-        // Turn done → remove the live status message BEFORE posting the answer, so
-        // the user sees the answer land (not a stale "🔍 …" lingering above it).
-        if (final) {
-          clearBrokerStatus(chatId);
-          // Clear the supervisor-posted symbol status (edit-in-place) BEFORE
-          // brokerReply so a slow Discord send can't leave the symbol lingering
-          // above an already-delivered reply (Task 8 review fix).
-          void statusPoster.clearFor(chatId).catch(() => {});
-          // Stop the opt-in activity feed watcher and delete its message.
-          disarmFeed(chatId);
-        }
-        try {
-          await brokerReply(sessionKey, chatId, text, replyTo, files);
-        } finally {
-          // Turn done → drop the typing indicator (progress replies keep it on) and
-          // retire any mid-turn thread redirect so the NEXT message routes normally.
-          if (final) {
-            stopTyping(chatId);
-            clearChatRedirect(chatId);
+        const source = latestChatSource(inboxDb, sessionKey, chatId);
+        if (egressTarget(source) === "telegram") {
+          if (final) clearTelegramStatus(chatId);
+          try {
+            await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
+          } finally {
+            if (final) stopTyping(chatId);
           }
+        } else {
+          // Turn done → remove the live status message BEFORE posting the answer.
+          if (final) {
+            clearBrokerStatus(chatId);
+            void statusPoster.clearFor(chatId).catch(() => {});
+            disarmFeed(chatId);
+          }
+          try {
+            await brokerReply(sessionKey, chatId, text, replyTo, files);
+          } finally {
+            if (final) {
+              stopTyping(chatId);
+              clearChatRedirect(chatId);
+            }
+          }
+        }
+        // Outbound side of the recall log (mirrors the inbound logMessage). Only
+        // reached after a SUCCESSFUL send — a throw above skips it so the log
+        // never records a reply that didn't land. Best-effort: a log failure must
+        // not turn a delivered reply into a failed egress (the lane already sent).
+        try {
+          logMessage(inboxDb, {
+            source,
+            chatId,
+            sessionKey,
+            direction: "out",
+            content: text,
+            ts: Date.now(),
+          });
+        } catch (err) {
+          console.error(`[${ts()}] [broker] out-log failed for ${sessionKey}: ${String(err)}`);
         }
       },
       onInbound: ({ sessionKey, chatId }) => {
         // A NEW turn is starting: delete any status message stranded by a prior
         // un-finalized turn, so this turn's first progress call posts a FRESH
         // message at the bottom instead of editing one far up-thread (#34).
-        clearBrokerStatus(chatId);
-        // Also clear any stranded symbol status from a lane recycled mid-turn
-        // (Task 8 review fix — mirrors clearBrokerStatus above).
+        const source = latestChatSource(inboxDb, sessionKey, chatId);
+        if (egressTarget(source) === "telegram") {
+          clearTelegramStatus(chatId);
+        } else {
+          clearBrokerStatus(chatId);
+        }
         void statusPoster.clearFor(chatId).catch(() => {});
         disarmFeed(chatId);
-        startTyping(chatId);
+        startTyping(chatId, source);
         armFeed(sessionKey, chatId);
       },
       onProgress: ({ sessionKey, chatId, text }) => {
         supervisor.markActivity(sessionKey); // mid-turn signal — see onReply (#1)
+        // Same source split as onReply: a Telegram chat's status line is edited
+        // in place by brokerTelegramProgress; Discord keeps its existing path.
+        const source = latestChatSource(inboxDb, sessionKey, chatId);
+        if (egressTarget(source) === "telegram") {
+          return brokerTelegramProgress(sessionKey, chatId, text);
+        }
         return brokerProgress(sessionKey, chatId, text);
       },
       onCreateThread: async ({ sessionKey, parentChatId, name, seedText }) => {
@@ -1093,6 +1160,21 @@ export async function start(args: string[] = []) {
       // the lane can't write arbitrary text into an arbitrary channel.
       onWorkflowWatch: (sessionKey, chatId, runDir, label) =>
         armWorkflowWatch(sessionKey, chatId, runDir, label),
+      // fetch_history tool: read the lane's OWN message_log for a chat.
+      // The broker passes the AUTHED sessionKey (c.sessionKey) — the lane can
+      // only read its own chats. Scoped to the lane's source via the inbox DB;
+      // v1 reads the (source, chatId) log where source is derived from the
+      // latest message_log / inbox row for this lane. Read-only, best-effort.
+      onFetchHistory: async (sessionKey, chatId, limit) => {
+        try {
+          const source = latestChatSource(inboxDb, sessionKey, chatId);
+          const rows = readMessageLog(inboxDb, source, chatId, limit, sessionKey);
+          return rows.map((r) => ({ direction: r.direction, content: r.content, ts: r.ts }));
+        } catch (err) {
+          console.error(`[${ts()}] fetch_history failed for ${sessionKey}: ${String(err)}`);
+          return [];
+        }
+      },
       ensureSession: (sessionKey, cwd) => supervisor.ensureSession(sessionKey, cwd),
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),
       verifyToken: (sessionKey, token) => supervisor.verifyToken(sessionKey, token),
@@ -1104,6 +1186,39 @@ export async function start(args: string[] = []) {
 
     brokerIpc = ipc;
     setBrokerIpc(ipc);
+
+    // --- Telegram inbound gateway (broker-only) ---
+    // Task 5 removed the legacy metered `startPolling` loop, so Telegram inbound
+    // now flows ONLY through the broker: start the getUpdates gateway here, where
+    // ipc.sendInbound + the inbox db are in scope, behind the telegram broker
+    // flag. Task 7 added `groupDirectories` + `useBrokerSessions` to TelegramConfig,
+    // so we read them from the typed `currentSettings.telegram` — no raw file read
+    // needed. The gateway is an infinite long-poll loop, so it's fired-and-forget
+    // (NOT awaited — awaiting would block broker bring-up).
+    {
+      const tg = currentSettings.telegram;
+      const tgToken = tg.token;
+      const tgAllowed = tg.allowedUserIds;
+      const tgUseBroker = tg.useBrokerSessions === true;
+      const tgGroupDirs = tg.groupDirectories ?? {};
+      if (tgToken && tgUseBroker) {
+        console.log(`[${ts()}] [broker] starting Telegram inbound gateway`);
+        void startTelegramGateway(
+          {
+            token: tgToken,
+            allowedUserIds: tgAllowed,
+            groupDirectories: tgGroupDirs,
+            respondToAllGroupMessages: tg.respondToAllGroupMessages,
+          },
+          (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
+          (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
+          inboxDb,
+        ).catch((err) => {
+          console.error(`[${ts()}] [broker] Telegram gateway exited: ${String(err)}`);
+        });
+      }
+    }
+
     // Re-arm any workflow-completion watches a prior daemon left unfinished (#55).
     // Completion is keyed on the durable result file, so a re-armed watcher injects
     // immediately if the workflow already finished while we were down; otherwise it
@@ -1361,6 +1476,18 @@ export async function start(args: string[] = []) {
         console.log(`[${ts()}] Discord allowlist changed → clearing DM/trigger auth caches`);
         const { clearDiscordAuthCaches } = await import("./discord");
         clearDiscordAuthCaches();
+      }
+
+      // Telegram allowlist changed → log the change so operators can confirm
+      // it took effect immediately (#26 parity). Telegram egress uses
+      // `getSettings().telegram.allowedUserIds` at call time, so there is no
+      // per-boot cache to flush — the new allowlist is effective on the next
+      // egress/inbound check without further action.
+      if (
+        newSettings.telegram.allowedUserIds.join(",") !==
+        currentSettings.telegram.allowedUserIds.join(",")
+      ) {
+        console.log(`[${ts()}] Telegram allowlist changed → new list effective immediately`);
       }
 
       if (secChanged) {

@@ -37,6 +37,8 @@ export interface InboxRow {
   answeredAt: number | null;
 }
 
+export type MessageSource = "discord" | "telegram";
+
 export interface InboxMeta {
   chat_id: string;
   message_id: string;
@@ -45,6 +47,17 @@ export interface InboxMeta {
   ts: string;
   thread_id?: string;
   cwd: string;
+  /**
+   * Which platform the inbound came from. A row persisted before telegram
+   * existed has no `source` in its meta_json, so a reader MUST treat an absent
+   * value as "discord" — use metaSource().
+   */
+  source?: MessageSource;
+}
+
+/** Read an InboxMeta's source, defaulting a legacy (sourceless) row to discord. */
+export function metaSource(meta: { source?: MessageSource } | null | undefined): MessageSource {
+  return meta?.source === "telegram" ? "telegram" : "discord";
 }
 
 /**
@@ -80,6 +93,16 @@ CREATE TABLE IF NOT EXISTS workflow_watches (
   lane_cwd    TEXT    NOT NULL,
   started_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS message_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  source      TEXT    NOT NULL,
+  chat_id     TEXT    NOT NULL,
+  session_key TEXT    NOT NULL,
+  direction   TEXT    NOT NULL CHECK (direction IN ('in','out')),
+  content     TEXT    NOT NULL,
+  ts          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_message_log_chat ON message_log (source, chat_id, session_key, id);
 `;
 
 /**
@@ -282,6 +305,84 @@ export function loadWorkflowWatches(db: Database, sinceMs: number): WorkflowWatc
 export function pruneAnsweredRows(db: Database, cutoffMs: number): number {
   const r = db.run(`DELETE FROM inbox WHERE state = 'answered' AND answered_at < ?`, [cutoffMs]);
   return r.changes;
+}
+
+/** Per-(source,chat) row cap — message_log is bounded by COUNT, not age. */
+export const MESSAGE_LOG_CHAT_CAP = 2000;
+
+export interface MessageLogRow {
+  source: MessageSource;
+  chatId: string;
+  sessionKey: string;
+  direction: "in" | "out";
+  content: string;
+  ts: number;
+}
+
+export function logMessage(db: Database, m: MessageLogRow): void {
+  db.run(
+    `INSERT INTO message_log (source, chat_id, session_key, direction, content, ts) VALUES (?, ?, ?, ?, ?, ?)`,
+    [m.source, m.chatId, m.sessionKey, m.direction, m.content, m.ts],
+  );
+  // Trim oldest beyond the cap for this (source, chat).
+  db.run(
+    `DELETE FROM message_log WHERE source = ? AND chat_id = ? AND id NOT IN (
+       SELECT id FROM message_log WHERE source = ? AND chat_id = ? ORDER BY id DESC LIMIT ?
+     )`,
+    [m.source, m.chatId, m.source, m.chatId, MESSAGE_LOG_CHAT_CAP],
+  );
+}
+
+/**
+ * Newest `limit` rows for a (source, chat, sessionKey), returned oldest-first
+ * (chronological). The `sessionKey` parameter enforces the invariant that a
+ * lane can only read its OWN history: a spoofed chat_id belonging to another
+ * session simply returns no rows, preventing cross-lane history exfiltration.
+ */
+export function readMessageLog(db: Database, source: MessageSource, chatId: string, limit: number, sessionKey: string): MessageLogRow[] {
+  const rows = db
+    .query(`SELECT * FROM message_log WHERE source = ? AND chat_id = ? AND session_key = ? ORDER BY id DESC LIMIT ?`)
+    .all(source, chatId, sessionKey, limit) as Array<{ source: string; chat_id: string; session_key: string; direction: string; content: string; ts: number }>;
+  return rows
+    .reverse()
+    .map((r) => ({ source: r.source as MessageSource, chatId: r.chat_id, sessionKey: r.session_key, direction: r.direction as "in" | "out", content: r.content, ts: r.ts }));
+}
+
+/**
+ * Resolve the source (discord | telegram) most recently used by a lane for a
+ * given chatId. Scans the message_log for the latest row with this session_key
+ * and chat_id; if none exists, falls back to the latest inbox row's meta_json.
+ * Defaults to "discord" for legacy rows with no source field.
+ * Used by `onFetchHistory` in start.ts to pick the right (source, chatId) log.
+ */
+export function latestChatSource(
+  db: Database,
+  sessionKey: string,
+  chatId: string,
+): MessageSource {
+  // Prefer the message_log source (reflects the actual logged source).
+  const logRow = db
+    .query(
+      `SELECT source FROM message_log WHERE session_key = ? AND chat_id = ? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(sessionKey, chatId) as { source: string } | null;
+  if (logRow?.source === "telegram") return "telegram";
+  if (logRow?.source === "discord") return "discord";
+  // Fall back to the inbox meta_json for this lane + chat.
+  const inboxRow = db
+    .query(
+      `SELECT meta_json FROM inbox WHERE session_key = ? AND chat_id = ? ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(sessionKey, chatId) as { meta_json: string } | null;
+  if (inboxRow) {
+    try {
+      const meta = JSON.parse(inboxRow.meta_json) as InboxMeta;
+      return metaSource(meta);
+    } catch {
+      // fall through
+    }
+  }
+  return "discord";
 }
 
 /**

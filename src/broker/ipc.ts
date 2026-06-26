@@ -34,20 +34,16 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import {
-  getRow,
-  getRowByMsgId,
-  markAnsweredThrough,
-  markDelivered,
-  recordInbound,
-  replayFor,
-  REPLAY_MAX_DELIVERED_AGE_MS,
-} from "./inbox";
+import { getRow, getRowByMsgId, markAnsweredThrough, markDelivered, readMessageLog, recordInbound, replayFor, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
 export const PING_INTERVAL_MS = 10_000;
 /** Consecutive missed pongs (>= ~30s wedged) before the lane is recycled. */
 export const MAX_MISSED_PONGS = 3;
+/** Default page size when `fetch_history` omits `limit`. */
+export const FETCH_HISTORY_DEFAULT = 30;
+/** Hard cap on a single `fetch_history` page — clamps any oversized request. */
+export const FETCH_HISTORY_MAX = 100;
 /**
  * Grace for a freshly-accepted socket to send a valid `hello` before it is
  * reaped. An unauthenticated conn (sessionKey still null) never enters `conns`,
@@ -251,6 +247,18 @@ export interface BrokerIpcOptions {
    * gated progress path. Optional — when absent the shim's tool acks ok:false.
    */
   onWorkflowWatch?: (sessionKey: string, chatId: string, runDir: string, label?: string) => void;
+  /**
+   * Read the lane's OWN message_log for the shim's `fetch_history` tool —
+   * returns newest-`limit` rows for the chat, oldest-first. The broker passes
+   * c.sessionKey (the AUTHED key from hello), never a key from the frame body,
+   * so the lane can only ever read its own chats. Optional — when absent the
+   * shim's tool acks ok:false (fail-closed). Best-effort: errors → ok:false.
+   */
+  onFetchHistory?: (
+    sessionKey: string,
+    chatId: string,
+    limit: number,
+  ) => Promise<Array<{ direction: string; content: string; ts: number }>>;
   /** Lazily spawns the tmux+claude+shim lane for a sessionKey (supervisor). */
   ensureSession: (sessionKey: string, cwd: string) => Promise<void>;
   /** Kills + respawns ONE lane (per-session isolation; never touches others). */
@@ -951,6 +959,60 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     }
   }
 
+  // ---- fetch_history: read-only message_log recall (own-lane only) ----
+  // Same auth gate as reply: only a hello-bound socket may read, and the
+  // sessionKey is taken from the CONNECTION (c.sessionKey, never the frame body)
+  // so an unbound socket can't read another lane's chats. Read-only: no DB
+  // writes, no Discord egress.
+  async function handleFetchHistory(c: Conn, msg: Record<string, unknown>): Promise<void> {
+    if (c.sessionKey === null) {
+      logErr(`fetch_history from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    const chatId = asString(msg.chat_id);
+    if (rpcId === null) {
+      logErr(`fetch_history from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    if (chatId === null) {
+      safeWrite(c, { type: "fetch_history_ack", sessionKey, rpcId, ok: false, error: "chat_id missing" });
+      return;
+    }
+    // Clamp limit to [1, FETCH_HISTORY_MAX] (default FETCH_HISTORY_DEFAULT).
+    const rawLimit = asNumber(msg.limit);
+    const limit =
+      rawLimit === null ? FETCH_HISTORY_DEFAULT : Math.max(1, Math.min(rawLimit, FETCH_HISTORY_MAX));
+    if (!opts.onFetchHistory) {
+      safeWrite(c, {
+        type: "fetch_history_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: "fetch_history not supported",
+      });
+      return;
+    }
+    try {
+      const messages = await withTimeout(
+        opts.onFetchHistory(sessionKey, chatId, limit),
+        egressTimeoutMs,
+        `onFetchHistory(${sessionKey})`,
+      );
+      safeWrite(c, { type: "fetch_history_ack", sessionKey, rpcId, ok: true, messages });
+    } catch (e) {
+      logErr(`fetch_history for ${sessionKey} chat ${chatId} failed: ${String(e)}`);
+      safeWrite(c, {
+        type: "fetch_history_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: `fetch_history failed: ${String(e)}`,
+      });
+    }
+  }
+
   // ---- pong: heartbeat liveness ----
   function handlePong(c: Conn, msg: Record<string, unknown>): void {
     void msg;
@@ -1025,6 +1087,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
             case "workflow_watch":
               // fire-and-forget ack; the background relay lives in start.ts.
               handleWorkflowWatch(conn, msg);
+              break;
+            case "fetch_history":
+              // Read-only; no DB writes, no egress. fire-and-forget (error acks ok:false).
+              void handleFetchHistory(conn, msg);
               break;
             case "pong":
               handlePong(conn, msg);

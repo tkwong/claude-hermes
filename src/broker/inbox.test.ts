@@ -6,11 +6,15 @@ import {
   getRow,
   getRowByMsgId,
   latestChatFor,
+  latestChatSource,
+  logMessage,
   markAnswered,
   markAnsweredThrough,
   markDelivered,
+  MESSAGE_LOG_CHAT_CAP,
   openInbox,
   pruneAnsweredRows,
+  readMessageLog,
   recordInbound,
   replayFor,
   saveWorkflowWatch,
@@ -19,6 +23,8 @@ import {
   unansweredSince,
   WORKFLOW_COMPLETE_MSG_PREFIX,
   type InboxMeta,
+  metaSource,
+  type MessageSource,
 } from "./inbox";
 
 function meta(chatId: string): InboxMeta {
@@ -292,5 +298,135 @@ describe("latestChatFor — resolve session's channel for status posts", () => {
     recordInbound(db, { sessionKey: "s:b", discordMsgId: "m2", chatId: "chan-NEW", threadId: null, content: "y", meta: metaFor("s:b", "m2") });
     expect(latestChatFor(db, "s:b")).toBe("chan-NEW");
     db.close();
+  });
+});
+
+describe("message_log — unified recall store", () => {
+  test("logs in/out rows and reads them back newest-last per chat", () => {
+    const db = openInbox(":memory:");
+    logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "in", content: "hi", ts: 1000 });
+    logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "out", content: "yo", ts: 1001 });
+    logMessage(db, { source: "discord", chatId: "c2", sessionKey: "workspace:b", direction: "in", content: "other", ts: 1002 });
+    const got = readMessageLog(db, "telegram", "c1", 10, "workspace:a");
+    expect(got.map((m) => m.content)).toEqual(["hi", "yo"]); // chronological, only c1
+    closeInbox(db);
+  });
+
+  test("caps rows per (source,chat) at MESSAGE_LOG_CHAT_CAP", () => {
+    const db = openInbox(":memory:");
+    for (let i = 0; i < MESSAGE_LOG_CHAT_CAP + 5; i++) {
+      logMessage(db, { source: "telegram", chatId: "c", sessionKey: "s", direction: "in", content: `m${i}`, ts: i });
+    }
+    expect(readMessageLog(db, "telegram", "c", MESSAGE_LOG_CHAT_CAP + 10, "s").length).toBe(MESSAGE_LOG_CHAT_CAP);
+    closeInbox(db);
+  });
+
+  describe("SECURITY: session_key isolation in readMessageLog", () => {
+    test("session A cannot read session B's chat history (cross-lane exfiltration blocked)", () => {
+      const db = openInbox(":memory:");
+
+      // Session A logs messages in chat "cA"
+      logMessage(db, { source: "telegram", chatId: "cA", sessionKey: "session:A", direction: "in", content: "A user message", ts: 1000 });
+      logMessage(db, { source: "telegram", chatId: "cA", sessionKey: "session:A", direction: "out", content: "A bot reply", ts: 1001 });
+
+      // Session B logs messages in chat "cB"
+      logMessage(db, { source: "telegram", chatId: "cB", sessionKey: "session:B", direction: "in", content: "B user message", ts: 2000 });
+      logMessage(db, { source: "telegram", chatId: "cB", sessionKey: "session:B", direction: "out", content: "B bot reply", ts: 2001 });
+
+      // Session A tries to read session B's chat "cB" — must return empty (blocked)
+      const stolen = readMessageLog(db, "telegram", "cB", 10, "session:A");
+      expect(stolen).toEqual([]); // A cannot read B's chat
+
+      // Session A reads its OWN chat "cA" — must return A's rows correctly
+      const own = readMessageLog(db, "telegram", "cA", 10, "session:A");
+      expect(own.map((m) => m.content)).toEqual(["A user message", "A bot reply"]);
+
+      // Session B reads its OWN chat "cB" — must return B's rows correctly
+      const ownB = readMessageLog(db, "telegram", "cB", 10, "session:B");
+      expect(ownB.map((m) => m.content)).toEqual(["B user message", "B bot reply"]);
+
+      closeInbox(db);
+    });
+
+    test("spoofed chat_id from another session returns no rows (not a partial match)", () => {
+      const db = openInbox(":memory:");
+
+      // Only session B has rows for chat "shared-chat"
+      logMessage(db, { source: "discord", chatId: "shared-chat", sessionKey: "session:B", direction: "in", content: "secret", ts: 1000 });
+
+      // Session A queries "shared-chat" — must be empty even though the chat_id exists in DB
+      const result = readMessageLog(db, "discord", "shared-chat", 10, "session:A");
+      expect(result).toEqual([]);
+
+      closeInbox(db);
+    });
+  });
+});
+
+describe("metaSource — #telegram source discriminator", () => {
+  test("returns telegram when set", () => {
+    expect(metaSource({ source: "telegram" })).toBe("telegram");
+  });
+  test("defaults a legacy (sourceless) meta to discord", () => {
+    expect(metaSource({})).toBe("discord");
+    expect(metaSource(null)).toBe("discord");
+    expect(metaSource(undefined)).toBe("discord");
+  });
+});
+
+describe("latestChatSource — source resolution for fetch_history", () => {
+  const SK = "workspace:lat";
+  const CHAT = "c-lat";
+
+  test("returns 'telegram' when the newest message_log row has source=telegram", () => {
+    const db = openInbox(":memory:");
+    logMessage(db, { source: "telegram", chatId: CHAT, sessionKey: SK, direction: "in", content: "hi", ts: 1000 });
+    expect(latestChatSource(db, SK, CHAT)).toBe("telegram");
+    closeInbox(db);
+  });
+
+  test("returns 'discord' when the newest message_log row has source=discord", () => {
+    const db = openInbox(":memory:");
+    logMessage(db, { source: "discord", chatId: CHAT, sessionKey: SK, direction: "in", content: "hi", ts: 1000 });
+    expect(latestChatSource(db, SK, CHAT)).toBe("discord");
+    closeInbox(db);
+  });
+
+  test("falls back to inbox meta_json source=telegram when no message_log row exists", () => {
+    const db = openInbox(":memory:");
+    // Insert an inbox row whose meta_json has source: "telegram"
+    const metaWithTelegram: InboxMeta = {
+      chat_id: CHAT,
+      message_id: "m1",
+      user: "u",
+      user_id: "uid",
+      ts: "t",
+      cwd: "/tmp",
+      source: "telegram",
+    };
+    db.run(
+      `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
+      [SK, "msg-lat-1", CHAT, "x", JSON.stringify(metaWithTelegram), Date.now()],
+    );
+    expect(latestChatSource(db, SK, CHAT)).toBe("telegram");
+    closeInbox(db);
+  });
+
+  test("returns 'discord' when neither message_log nor inbox row exists (default)", () => {
+    const db = openInbox(":memory:");
+    expect(latestChatSource(db, SK, CHAT)).toBe("discord");
+    closeInbox(db);
+  });
+
+  test("returns 'discord' when the inbox row has malformed meta_json and no message_log (try/catch path)", () => {
+    const db = openInbox(":memory:");
+    db.run(
+      `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
+      [SK, "msg-lat-bad", CHAT, "x", "not-valid-json{{{", Date.now()],
+    );
+    expect(latestChatSource(db, SK, CHAT)).toBe("discord");
+    closeInbox(db);
   });
 });
