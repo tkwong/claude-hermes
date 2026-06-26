@@ -2033,6 +2033,25 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
       return;
     }
 
+    if (interaction.data.name === "peek" || interaction.data.name === "watch") {
+      const channelId = interaction.channel_id;
+      if (!brokerSupervisor || !config.useBrokerSessions || !channelId) {
+        await respondToInteraction(interaction, { content: "ℹ️ /peek only works in broker mode.", flags: 64 });
+        return;
+      }
+      const cwd = resolveChannelCwd(channelId);
+      const sessionKey = knownThreads.has(channelId) ? threadKey("discord", channelId) : workspaceKey(cwd);
+      const pane = brokerSupervisor.capturePane(sessionKey);
+      if (!pane || !pane.trim()) {
+        await respondToInteraction(interaction, { content: "👀 No live lane / empty pane for this channel.", flags: 64 });
+        return;
+      }
+      // Discord content cap is 2000; reserve room for the code fence. Show the TAIL (most recent).
+      const body = pane.slice(-1900);
+      await respondToInteraction(interaction, { content: "```\n" + body + "\n```" });
+      return;
+    }
+
     // Skill fallthrough: names registered from discovered SKILL.md files are
     // resolved here. Anything that neither matches a hardcoded handler nor
     // resolves to a skill body gets the legacy "Unknown command" reply so

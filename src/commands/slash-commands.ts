@@ -56,6 +56,16 @@ export const HARDCODED_COMMANDS: SlashCommandSpec[] = [
     description: "Manually recycle the broker lane for this channel (clears circuit breaker)",
     type: 1,
   },
+  {
+    name: "peek",
+    description: "Show a snapshot of this channel's Claude lane terminal (full pane).",
+    type: 1,
+  },
+  {
+    name: "watch",
+    description: "Show a snapshot of this channel's Claude lane terminal (alias of /peek).",
+    type: 1,
+  },
 ];
 
 function slugifyCommandName(raw: string): string {

@@ -1048,7 +1048,7 @@ describe("session supervisor (stubbed spawn)", () => {
     for (let i = 0; i < 12; i++) {
       clock += 30_000;
       sup.markPong("workspace:sla"); // shim alive (pongs regardless of claude busyness)
-      txMtime = clock;               // claude is producing
+      txMtime = clock; // claude is producing
       await sup.sweep();
     }
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
@@ -1060,7 +1060,7 @@ describe("session supervisor (stubbed spawn)", () => {
     for (let i = 0; i < 12; i++) {
       clock += 30_000;
       sup.markPong("workspace:sla"); // pong stays fresh → pong-wedge must NOT fire
-      txMtime = txFrozen;            // transcript frozen → stale
+      txMtime = txFrozen; // transcript frozen → stale
       await sup.sweep();
     }
     expect(statuses.some((s) => s.sk === "workspace:sla" && s.text.startsWith("🔄"))).toBe(true);
@@ -1092,12 +1092,18 @@ describe("session supervisor (stubbed spawn)", () => {
 
   test("reply-SLA at a selector arms a relay (no recycle) then recycles past relayBoundMs", async () => {
     let clock = 9_000_000;
-    let txMtime = clock; let unanswered: number | null = null;
+    let txMtime = clock;
+    let unanswered: number | null = null;
     const statuses: Array<{ sk: string; text: string }> = [];
     const { sup, calls } = makeSup({
-      now: () => clock, sweepIntervalMs: 30_000, replySlaMs: 300_000, relayBoundMs: 600_000,
-      staleLanePongMs: 90_000, suspendGraceMs: 30_000,
-      transcriptMtimeMs: () => txMtime, oldestUnansweredAt: () => unanswered,
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 300_000,
+      relayBoundMs: 600_000,
+      staleLanePongMs: 90_000,
+      suspendGraceMs: 30_000,
+      transcriptMtimeMs: () => txMtime,
+      oldestUnansweredAt: () => unanswered,
       onStatus: (sk, text) => statuses.push({ sk, text }),
       capturePaneText: () => "❯ 1. Yes\n  2. Not now\nEnter to confirm · Esc to cancel", // selector
     });
@@ -1107,14 +1113,32 @@ describe("session supervisor (stubbed spawn)", () => {
     const kills0 = calls.filter((c) => c.args[0] === "kill-session").length;
     unanswered = clock;
     // breach: pong fresh + transcript stale + owes a reply, selector on pane
-    for (let i = 0; i < 12; i++) { clock += 30_000; sup.markPong("workspace:rs"); txMtime = unanswered; await sup.sweep(); }
+    for (let i = 0; i < 12; i++) {
+      clock += 30_000;
+      sup.markPong("workspace:rs");
+      txMtime = unanswered;
+      await sup.sweep();
+    }
     // relay armed, prompt surfaced, NOT recycled
     expect(sup.get("workspace:rs")?.relayPending).toBeDefined();
     expect(statuses.some((s) => s.text.startsWith("⚠️"))).toBe(true);
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(kills0);
     // human never answers → past relayBoundMs (10min) → recycle
-    for (let i = 0; i < 24; i++) { clock += 30_000; sup.markPong("workspace:rs"); await sup.sweep(); }
+    for (let i = 0; i < 24; i++) {
+      clock += 30_000;
+      sup.markPong("workspace:rs");
+      await sup.sweep();
+    }
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(kills0);
+    await sup.shutdown();
+  });
+
+  test("capturePane returns the pane for a live lane, null for unknown/non-live", async () => {
+    const { sup } = makeSup();
+    expect(sup.capturePane("workspace:nope")).toBeNull(); // unknown
+    await sup.ensureSession("workspace:pk", "/tmp/p");
+    sup.markPong("workspace:pk"); // → live
+    expect(typeof sup.capturePane("workspace:pk")).toBe("string"); // live → string (fake spawn returns "")
     await sup.shutdown();
   });
 
@@ -1139,5 +1163,7 @@ test("hasInteractiveSelector matches known blocking prompts, not normal output",
   expect(hasInteractiveSelector("Reading file, recalled 1 memory\n⏺ done")).toBe(false);
   expect(hasInteractiveSelector("")).toBe(false);
   expect(hasInteractiveSelector("Options:\n1. Yes, do the thing\n2. No, skip it")).toBe(false);
-  expect(hasInteractiveSelector("the installer printed (y/n) earlier in the log\nthen continued building")).toBe(false);
+  expect(
+    hasInteractiveSelector("the installer printed (y/n) earlier in the log\nthen continued building")
+  ).toBe(false);
 });

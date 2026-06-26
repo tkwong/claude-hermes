@@ -316,6 +316,12 @@ export interface SessionSupervisor {
    * lane is unknown/not-live, or the tmux is gone.
    */
   tryRelayInbound(sessionKey: string, text: string): boolean;
+  /**
+   * Capture the current pane contents of a live lane's tmux session. Returns null
+   * if the lane is unknown, not live, or the tmux session is gone. Used by
+   * /peek and /watch slash commands to snapshot the terminal.
+   */
+  capturePane(sessionKey: string): string | null;
 }
 
 const DEFAULT_BACKOFF_BASE_MS = 1000;
@@ -1408,6 +1414,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return true;
   }
 
+  function capturePane(sessionKey: string): string | null {
+    const entry = registry.get(sessionKey);
+    if (!entry || entry.state !== "live") return null;
+    if (!tmuxHasSession(entry.tmuxName)) return null;
+    return tmuxCapturePane(entry.tmuxName);
+  }
+
   return {
     ensureSession,
     recycleSession,
@@ -1422,6 +1435,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     sweep: sweepOnce,
     shutdown,
     tryRelayInbound,
+    capturePane,
   };
 }
 
