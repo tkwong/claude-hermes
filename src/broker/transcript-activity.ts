@@ -43,6 +43,49 @@ export function extractLastToolActivity(transcriptPath: string): string | null {
   return null;
 }
 
+/**
+ * Parse the rendered tmux pane text and return a compact activity status string,
+ * or null if no Claude Code status line is visible (idle / between turns).
+ *
+ * Format returned:
+ *   ✶ <Verb>… (<elapsed>[· ↓ <tokens>])
+ *     ○ <agentType> <desc> <elapsed> · <tokens>   ← one line per subagent, if any
+ */
+export function parsePaneStatus(paneText: string): string | null {
+  const lines = paneText.split("\n");
+
+  // Match the native Claude Code status line, e.g.:
+  //   ✶ Cogitating… (1m 17s · ↓ 4.9k tokens)
+  //   ✻ Pondering... (4s)
+  const statusRe = /([A-Z][a-zA-Z]+)(?:…|\.\.\.)\s*\(([^)]*)\)/;
+
+  // Take the LAST matching line (closest to input box = live one).
+  let statusLine: string | null = null;
+  for (const line of lines) {
+    const m = statusRe.exec(line);
+    if (m) {
+      // Normalise: fixed ✶ spinner, U+2026 ellipsis.
+      statusLine = `✶ ${m[1]}… (${m[2]})`;
+    }
+  }
+
+  if (!statusLine) return null;
+
+  // Collect subagent lines, e.g.:
+  //   ○ general-purpose Build /peek 16s · ↓ 65.2k tokens
+  const subRe = /^\s*[○●◯]\s+(.+?)\s+(\d+m\s*\d+s|\d+s)\s*·\s*(.+?)\s*$/;
+  const subLines: string[] = [];
+  for (const line of lines) {
+    const m = subRe.exec(line);
+    if (m) {
+      subLines.push(`  ○ ${m[1]} ${m[2]} · ${m[3]}`);
+    }
+  }
+
+  const result = [statusLine, ...subLines].join("\n");
+  return result.slice(0, 600);
+}
+
 export interface ActivityWatcher { stop: () => void; }
 
 export function watchTranscriptActivity(opts: {

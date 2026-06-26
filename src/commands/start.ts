@@ -723,8 +723,8 @@ export async function start(args: string[] = []) {
       unansweredSince,
       latestChatFor,
     } = await import("../broker/inbox");
-    const { createSessionSupervisor, installChannelShim, transcriptPathFor, sessionUuidFor } = await import("../broker/sessions");
-    const { watchTranscriptActivity, extractLastToolActivity } = await import("../broker/transcript-activity");
+    const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
+    const { watchTranscriptActivity, parsePaneStatus } = await import("../broker/transcript-activity");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
     const {
       brokerReply,
@@ -850,12 +850,13 @@ export async function start(args: string[] = []) {
     }
     function armFeed(sessionKey: string, chatId: string): void {
       if (!streamKeyFor(chatId)) return;
-      const entry = supervisor.get(sessionKey);
-      if (!entry) return;
-      const path = transcriptPathFor(entry.cwd, entry.freshSessionId ?? sessionUuidFor(sessionKey));
+      if (!supervisor.get(sessionKey)) return;
       streamWatchers.set(chatId, watchTranscriptActivity({
-        readActivity: () => extractLastToolActivity(path),
-        postActivity: (t) => void feedStatus(chatId, `⏳ ${t}`),
+        readActivity: () => {
+          const pane = supervisor.capturePane(sessionKey);
+          return pane ? parsePaneStatus(pane) : null;
+        },
+        postActivity: (t) => void feedStatus(chatId, t),
       }));
     }
     const supervisor = createSessionSupervisor({
