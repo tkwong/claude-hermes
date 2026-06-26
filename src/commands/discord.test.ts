@@ -17,7 +17,9 @@ import {
   makeStatusPoster,
   maybeRedirectThreadedTurn,
   noteChannelTurn,
+  pendingRelayButtons,
   registerTriggeredChannel,
+  routeRelayButtonClick,
   sendMessage,
   sendReaction,
   snowflakeAt,
@@ -817,7 +819,7 @@ describe("buildSelectorButtons", () => {
     const { components, register } = buildSelectorButtons("workspace:x", [
       { label: "Yes", keys: "y", enter: true },
       { label: "No", keys: "n", enter: true },
-    ]);
+    ], 0);
     expect(components).toHaveLength(1);
     const row = components[0] as { type: number; components: unknown[] };
     expect(row.type).toBe(1);
@@ -845,7 +847,7 @@ describe("buildSelectorButtons", () => {
       keys: String(i + 1),
       enter: false,
     }));
-    const { components } = buildSelectorButtons("workspace:y", opts);
+    const { components } = buildSelectorButtons("workspace:y", opts, 0);
     expect(components).toHaveLength(2);
     const r1 = components[0] as { type: number; components: unknown[] };
     const r2 = components[1] as { type: number; components: unknown[] };
@@ -857,7 +859,7 @@ describe("buildSelectorButtons", () => {
     const longLabel = "A".repeat(100);
     const { components } = buildSelectorButtons("workspace:z", [
       { label: longLabel, keys: "1", enter: false },
-    ]);
+    ], 0);
     const row = components[0] as { type: number; components: Array<{ label: string }> };
     expect(row.components[0].label.length).toBe(80);
   });
@@ -868,7 +870,7 @@ describe("buildSelectorButtons", () => {
       keys: String(i + 1),
       enter: false,
     }));
-    const { components, register } = buildSelectorButtons("workspace:cap", opts);
+    const { components, register } = buildSelectorButtons("workspace:cap", opts, 0);
     const total = (components as Array<{ components: unknown[] }>).reduce(
       (s, r) => s + r.components.length,
       0,
@@ -883,7 +885,7 @@ describe("disableButtonRows", () => {
     const { components } = buildSelectorButtons("workspace:d", [
       { label: "Alpha", keys: "1", enter: false },
       { label: "Beta", keys: "2", enter: false },
-    ]);
+    ], 0);
     const disabled = disableButtonRows(components);
     const row = disabled[0] as { type: number; components: Array<{ disabled: boolean; label: string; custom_id: string }> };
     expect(row.components[0].disabled).toBe(true);
@@ -898,9 +900,90 @@ describe("disableButtonRows", () => {
   test("does not mutate the original components array", () => {
     const { components } = buildSelectorButtons("workspace:e", [
       { label: "X", keys: "x", enter: true },
-    ]);
+    ], 0);
     disableButtonRows(components);
     const orig = (components[0] as { components: Array<{ disabled?: boolean }> }).components;
     expect(orig[0].disabled).toBeUndefined();
+  });
+});
+
+describe("routeRelayButtonClick", () => {
+  afterEach(() => {
+    // Clean up any pending relay buttons from the module-level map.
+    for (const [t] of pendingRelayButtons) {
+      if (t.startsWith("relay:")) pendingRelayButtons.delete(t);
+    }
+  });
+
+  test("registered token → relaySelectorKeys called with armedAt, returns type 7, buttons disabled, all tokens purged", () => {
+    const ARMED_AT = 12_345_678;
+    const { components, register } = buildSelectorButtons(
+      "workspace:rbc",
+      [
+        { label: "Yes", keys: "y", enter: true },
+        { label: "No", keys: "n", enter: true },
+      ],
+      ARMED_AT,
+    );
+    for (const [t, spec] of register) pendingRelayButtons.set(t, spec);
+    const [[firstToken]] = register;
+
+    const calls: Array<{ sk: string; keys: string; enter: boolean; armedAt?: number }> = [];
+    const fakeSupervisor = {
+      relaySelectorKeys(sk: string, keys: string, enter: boolean, armedAt?: number) {
+        calls.push({ sk, keys, enter, armedAt });
+        return true;
+      },
+    };
+
+    const result = routeRelayButtonClick(firstToken, components, fakeSupervisor);
+
+    // relaySelectorKeys received the correct args including armedAt
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ sk: "workspace:rbc", keys: "y", enter: true, armedAt: ARMED_AT });
+
+    // type 7 = UPDATE_MESSAGE
+    expect(result.type).toBe(7);
+
+    // content includes the success label
+    expect(result.data.content).toContain("✅ Sent: Yes");
+
+    // buttons are disabled
+    const row = (result.data.components as Array<{ components: Array<{ disabled: boolean }> }>)?.[0];
+    expect(row?.components[0].disabled).toBe(true);
+    expect(row?.components[1].disabled).toBe(true);
+
+    // ALL tokens for that sessionKey are purged from the map
+    for (const [, s] of pendingRelayButtons) {
+      expect(s.sessionKey).not.toBe("workspace:rbc");
+    }
+  });
+
+  test("unknown token → type 4 ephemeral expired message, supervisor not called", () => {
+    const calls: string[] = [];
+    const fakeSupervisor = {
+      relaySelectorKeys(sk: string) {
+        calls.push(sk);
+        return false;
+      },
+    };
+
+    const result = routeRelayButtonClick("relay:99999_nonexistent", [], fakeSupervisor);
+
+    expect(result.type).toBe(4);
+    expect(result.data.flags).toBe(64);
+    expect(result.data.content).toContain("expired");
+    expect(calls).toHaveLength(0);
+  });
+
+  test("originalContent is prepended to the status line in type 7 response", () => {
+    const ARMED_AT = 42;
+    const { register } = buildSelectorButtons("workspace:oc-test", [{ label: "Ok", keys: "o", enter: false }], ARMED_AT);
+    for (const [t, spec] of register) pendingRelayButtons.set(t, spec);
+    const [[tok]] = register;
+
+    const result = routeRelayButtonClick(tok, [], { relaySelectorKeys: () => true }, "Original prompt text");
+    expect(result.data.content).toContain("Original prompt text");
+    expect(result.data.content).toContain("✅ Sent: Ok");
   });
 });

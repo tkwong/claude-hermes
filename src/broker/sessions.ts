@@ -213,7 +213,7 @@ export interface SessionSupervisorOptions {
    * If provided and the pane has parseable options, this is called instead of
    * onStatus so the user can answer by clicking a button.
    */
-  onPrompt?: (sessionKey: string, promptText: string, options: SelectorOption[]) => void;
+  onPrompt?: (sessionKey: string, promptText: string, options: SelectorOption[], armedAt: number) => void;
   onAlert?: (sessionKey: string, msg: string) => void;
   /**
    * Fleet-IPC watchdog threshold: if NO lane has ponged for this long (whole-fleet
@@ -341,7 +341,7 @@ export interface SessionSupervisor {
    *   enter=false → NO Enter is sent (numbered-menu digit self-confirms).
    *   keys="" + enter=true → ONLY Enter is sent (no -l flag to tmux).
    */
-  relaySelectorKeys(sessionKey: string, keys: string, enter: boolean): boolean;
+  relaySelectorKeys(sessionKey: string, keys: string, enter: boolean, armedAt?: number): boolean;
   /**
    * Capture the current pane contents of a live lane's tmux session. Returns null
    * if the lane is unknown, not live, or the tmux session is gone. Used by
@@ -582,7 +582,8 @@ export function parseSelectorOptions(
   const promptParts: string[] = [];
   for (let i = firstOptIdx - 1; i >= 0; i--) {
     const line = lines[i].trim();
-    if (!line || SEPARATOR_LINE_RE.test(line) || optIdxSet.has(i)) continue;
+    if (!line || SEPARATOR_LINE_RE.test(line)) break;
+    if (optIdxSet.has(i)) continue;
     promptParts.unshift(line);
   }
 
@@ -1462,7 +1463,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 entry.relayPending = { since: now(), promptTail: tail };
                 const parsed = parseSelectorOptions(pane);
                 if (parsed && parsed.options.length > 0 && onPrompt) {
-                  try { onPrompt(entry.sessionKey, parsed.prompt || tail, parsed.options); } catch { /* never crash the sweep */ }
+                  try { onPrompt(entry.sessionKey, parsed.prompt || tail, parsed.options, entry.relayPending.since); } catch { /* never crash the sweep */ }
                 } else {
                   try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`); } catch { /* never crash the sweep */ }
                 }
@@ -1543,10 +1544,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return true;
   }
 
-  function relaySelectorKeys(sessionKey: string, keys: string, enter: boolean): boolean {
+  function relaySelectorKeys(sessionKey: string, keys: string, enter: boolean, armedAt?: number): boolean {
     const entry = registry.get(sessionKey);
     if (!entry || !entry.relayPending || entry.state !== "live") return false;
     if (!tmuxHasSession(entry.tmuxName)) return false;
+    if (armedAt !== undefined && entry.relayPending.since !== armedAt) return false;
     sendKeysFn(entry.tmuxName, keys, { enter });
     entry.relayPending = undefined;
     entry.lastActivityAt = now();

@@ -1203,6 +1203,45 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-SLA at a selector calls onPrompt with armedAt (not onStatus)", async () => {
+    let clock = 9_000_000;
+    let txMtime = clock;
+    let unanswered: number | null = null;
+    const prompts: Array<{ sk: string; promptText: string; options: unknown[]; armedAt: number }> = [];
+    const statuses: Array<{ sk: string; text: string }> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 300_000,
+      relayBoundMs: 600_000,
+      staleLanePongMs: 90_000,
+      suspendGraceMs: 30_000,
+      transcriptMtimeMs: () => txMtime,
+      oldestUnansweredAt: () => unanswered,
+      onPrompt: (sk, promptText, options, armedAt) => prompts.push({ sk, promptText, options, armedAt }),
+      onStatus: (sk, text) => statuses.push({ sk, text }),
+      capturePaneText: () => "❯ 1. Yes\n  2. Not now\nEnter to confirm · Esc to cancel",
+    });
+    await sup.ensureSession("workspace:prompt-test", "/tmp/p");
+    sup.markPong("workspace:prompt-test");
+    unanswered = clock;
+    // breach: pong fresh + transcript stale + owes a reply, selector on pane
+    for (let i = 0; i < 12; i++) {
+      clock += 30_000;
+      sup.markPong("workspace:prompt-test");
+      txMtime = unanswered;
+      await sup.sweep();
+    }
+    // onPrompt was called once with 2 options and a numeric armedAt
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].sk).toBe("workspace:prompt-test");
+    expect(prompts[0].options).toHaveLength(2);
+    expect(typeof prompts[0].armedAt).toBe("number");
+    // onStatus must NOT have been called (buttons take over)
+    expect(statuses.filter((s) => s.sk === "workspace:prompt-test")).toHaveLength(0);
+    await sup.shutdown();
+  });
+
   test("capturePane returns the pane for a live lane, null for unknown/non-live", async () => {
     const { sup } = makeSup();
     expect(sup.capturePane("workspace:nope")).toBeNull(); // unknown

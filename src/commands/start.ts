@@ -642,7 +642,7 @@ export async function start(args: string[] = []) {
   let discordSendToChannel: ((channelId: string, text: string) => Promise<void>) | null = null;
   let discordSendToUser: ((userId: string, text: string) => Promise<void>) | null = null;
   let discordPostButtons: (
-    (channelId: string, sessionKey: string, text: string, options: Array<{ label: string; keys: string; enter: boolean }>) => Promise<void>
+    (channelId: string, sessionKey: string, text: string, options: Array<{ label: string; keys: string; enter: boolean }>, armedAt: number) => Promise<void>
   ) | null = null;
   let discordToken = "";
 
@@ -685,8 +685,8 @@ export async function start(args: string[] = []) {
       discordStopGateway = stopGateway;
       discordSendToChannel = (channelId, text) => sendMessage(token, channelId, text);
       discordSendToUser = (userId, text) => sendMessageToUser(token, userId, text);
-      discordPostButtons = (channelId, sessionKey, text, options) =>
-        postSelectorButtons(token, channelId, text, sessionKey, options);
+      discordPostButtons = (channelId, sessionKey, text, options, armedAt) =>
+        postSelectorButtons(token, channelId, text, sessionKey, options, armedAt);
       discordToken = token;
       console.log(`[${ts()}] Discord: enabled`);
     } else if (!token && discordToken) {
@@ -922,12 +922,13 @@ export async function start(args: string[] = []) {
         if (chatId) void statusPoster.status(chatId, text).catch(() => {});
       },
       // Prompt egress: post a structured selector as Discord buttons so the user
-      // can click to answer instead of typing. Falls back to onStatus if
-      // discordPostButtons is not available (Telegram-only or not yet initialized).
-      onPrompt: (sk, promptText, options) => {
+      // can click to answer instead of typing. No-ops when Discord isn't wired
+      // (Telegram-only or not yet initialized) — the SLA branch chose buttons over
+      // the onStatus text path.
+      onPrompt: (sk, promptText, options, armedAt) => {
         const chatId = latestChatFor(inboxDb, sk);
         if (chatId && discordPostButtons) {
-          void discordPostButtons(chatId, sk, promptText, options).catch(() => {});
+          void discordPostButtons(chatId, sk, promptText, options, armedAt).catch(() => {});
         }
       },
     });

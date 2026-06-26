@@ -378,9 +378,10 @@ interface RelayButtonSpec {
   keys: string;
   enter: boolean;
   label: string;
+  armedAt: number;
 }
 
-const pendingRelayButtons = new Map<string, RelayButtonSpec>();
+export const pendingRelayButtons = new Map<string, RelayButtonSpec>();
 let relayButtonCounter = 0;
 
 /**
@@ -395,6 +396,7 @@ let relayButtonCounter = 0;
 export function buildSelectorButtons(
   sessionKey: string,
   options: Array<{ label: string; keys: string; enter: boolean }>,
+  armedAt: number,
 ): { components: unknown[]; register: Array<[string, RelayButtonSpec]> } {
   const capped = options.slice(0, 9);
   const register: Array<[string, RelayButtonSpec]> = [];
@@ -405,7 +407,7 @@ export function buildSelectorButtons(
     const token = `relay:${relayButtonCounter++}`;
     register.push([
       token,
-      { sessionKey, keys: opt.keys, enter: opt.enter, label: opt.label },
+      { sessionKey, keys: opt.keys, enter: opt.enter, label: opt.label, armedAt },
     ]);
     rowButtons.push({
       type: 2,
@@ -435,12 +437,18 @@ export async function postSelectorButtons(
   promptText: string,
   sessionKey: string,
   options: Array<{ label: string; keys: string; enter: boolean }>,
+  armedAt: number,
 ): Promise<void> {
-  const { components, register } = buildSelectorButtons(sessionKey, options);
+  // Purge any prior buttons for this session so stale armings can't mis-fire.
+  for (const [t, s] of pendingRelayButtons) {
+    if (s.sessionKey === sessionKey) pendingRelayButtons.delete(t);
+  }
+  const { components, register } = buildSelectorButtons(sessionKey, options, armedAt);
   for (const [t, spec] of register) {
     pendingRelayButtons.set(t, spec);
   }
-  await sendMessage(token, channelId, promptText.slice(0, 1900), components);
+  const hint = "\n（或者直接 reply 文字答都得 / or just reply with text）";
+  await sendMessage(token, channelId, (promptText + hint).slice(0, 1900), components);
 }
 
 /**
@@ -453,6 +461,33 @@ export function disableButtonRows(components: unknown[]): unknown[] {
     ...row,
     components: (row.components ?? []).map((btn) => ({ ...(btn as object), disabled: true })),
   }));
+}
+
+/**
+ * Pure decision function for a relay button click: looks up the spec, calls
+ * relaySelectorKeys, purges all tokens for the session, and returns the
+ * interaction response payload. Extracted from the handler so it is testable
+ * without a live Discord interaction.
+ */
+export function routeRelayButtonClick(
+  customId: string,
+  messageComponents: unknown[],
+  supervisor: { relaySelectorKeys(sk: string, keys: string, enter: boolean, armedAt?: number): boolean } | null,
+  originalContent?: string,
+): { type: number; data: { content: string; flags?: number; components?: unknown[] } } {
+  const spec = pendingRelayButtons.get(customId);
+  if (!spec) return { type: 4, data: { content: "⌛ These buttons expired (the lane was recycled).", flags: 64 } };
+  const ok = supervisor?.relaySelectorKeys(spec.sessionKey, spec.keys, spec.enter, spec.armedAt) ?? false;
+  for (const [t, s] of pendingRelayButtons) if (s.sessionKey === spec.sessionKey) pendingRelayButtons.delete(t);
+  const statusLine = ok ? `✅ Sent: ${spec.label}` : "⚠️ The lane is no longer waiting for this answer.";
+  const content = [originalContent, statusLine].filter(Boolean).join("\n");
+  return {
+    type: 7,
+    data: {
+      content,
+      components: disableButtonRows(messageComponents),
+    },
+  };
 }
 
 // Broker live-progress: chatId -> the message id of the current turn's editable
@@ -2261,30 +2296,13 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
   if (interaction.type === 3 && interaction.data?.custom_id) {
     const cid = interaction.data.custom_id;
     if (cid.startsWith("relay:")) {
-      const spec = pendingRelayButtons.get(cid);
-      if (!spec) {
-        await respondToInteraction(interaction, {
-          content: "⌛ These buttons expired (the lane was recycled).",
-          flags: 64,
-        });
-        return;
-      }
-      const ok = brokerSupervisor?.relaySelectorKeys(spec.sessionKey, spec.keys, spec.enter) ?? false;
-      // Drop ALL tokens for this sessionKey — one answer closes the prompt.
-      for (const [t, s] of pendingRelayButtons) {
-        if (s.sessionKey === spec.sessionKey) pendingRelayButtons.delete(t);
-      }
-      const original = (interaction.message?.components as unknown[]) ?? [];
-      await respondToInteraction(
-        interaction,
-        {
-          content: ok
-            ? `✅ Sent: ${spec.label}`
-            : "⚠️ The lane is no longer waiting for this answer.",
-          components: disableButtonRows(original),
-        },
-        7, // UPDATE_MESSAGE — edit the button message in place
+      const result = routeRelayButtonClick(
+        cid,
+        (interaction.message?.components as unknown[]) ?? [],
+        brokerSupervisor,
+        interaction.message?.content,
       );
+      await respondToInteraction(interaction, result.data, result.type);
       return;
     }
     await respondToInteraction(interaction, { content: "OK", flags: 64 });
