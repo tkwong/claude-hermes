@@ -207,6 +207,13 @@ export interface SessionSupervisorOptions {
   sendKeys?: (tmuxName: string, keys: string, opts: { enter: boolean }) => void;
   /** Post a language-neutral symbol status to the lane's channel (egress). */
   onStatus?: (sessionKey: string, text: string) => void;
+  /**
+   * Post a selector prompt as interactive buttons to the lane's channel. Called
+   * when an SLA breach finds a structured selector (numbered-menu, y/n, Enter).
+   * If provided and the pane has parseable options, this is called instead of
+   * onStatus so the user can answer by clicking a button.
+   */
+  onPrompt?: (sessionKey: string, promptText: string, options: SelectorOption[]) => void;
   onAlert?: (sessionKey: string, msg: string) => void;
   /**
    * Fleet-IPC watchdog threshold: if NO lane has ponged for this long (whole-fleet
@@ -621,6 +628,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sendKeysFn = opts.sendKeys ?? tmuxSendKeysRaw;
   const oldestUnansweredAt = opts.oldestUnansweredAt;
   const onStatus = opts.onStatus;
+  const onPrompt = opts.onPrompt;
   const onAlert = opts.onAlert;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
@@ -1452,7 +1460,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               if (hasInteractiveSelector(pane)) {
                 const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
                 entry.relayPending = { since: now(), promptTail: tail };
-                try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`); } catch { /* never crash the sweep */ }
+                const parsed = parseSelectorOptions(pane);
+                if (parsed && parsed.options.length > 0 && onPrompt) {
+                  try { onPrompt(entry.sessionKey, parsed.prompt || tail, parsed.options); } catch { /* never crash the sweep */ }
+                } else {
+                  try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`); } catch { /* never crash the sweep */ }
+                }
                 log(`sweep: lane ${entry.sessionKey} SLA breach at a prompt (owed ${owedS}s); surfacing + awaiting a human answer`);
               } else {
                 try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }

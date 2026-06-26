@@ -93,6 +93,8 @@ interface DiscordMessage {
   sticker_items?: Array<{ id: string; name: string }>;
   flags?: number;
   type: number;
+  /** Action-row components attached to the message (present for button messages). */
+  components?: unknown[];
 }
 
 interface DiscordInteraction {
@@ -367,6 +369,90 @@ let brokerSupervisor: SessionSupervisor | null = null;
 
 export function setBrokerSupervisor(s: SessionSupervisor | null): void {
   brokerSupervisor = s;
+}
+
+// --- Button-based prompt relay state ---
+
+interface RelayButtonSpec {
+  sessionKey: string;
+  keys: string;
+  enter: boolean;
+  label: string;
+}
+
+const pendingRelayButtons = new Map<string, RelayButtonSpec>();
+let relayButtonCounter = 0;
+
+/**
+ * Build Discord message component rows for a selector prompt. Pure — no I/O,
+ * no side-effects. Returns the `components` array (for the message body) and a
+ * `register` array of [token, spec] pairs the caller must insert into
+ * `pendingRelayButtons`.
+ *
+ * Layout: rows of ≤5 buttons; capped at 9 options total (Discord allows 5 rows
+ * of 5 components = 25, but 9 is enough for numbered menus and keeps the UI compact).
+ */
+export function buildSelectorButtons(
+  sessionKey: string,
+  options: Array<{ label: string; keys: string; enter: boolean }>,
+): { components: unknown[]; register: Array<[string, RelayButtonSpec]> } {
+  const capped = options.slice(0, 9);
+  const register: Array<[string, RelayButtonSpec]> = [];
+  const rows: unknown[] = [];
+  let rowButtons: unknown[] = [];
+
+  for (const opt of capped) {
+    const token = `relay:${relayButtonCounter++}`;
+    register.push([
+      token,
+      { sessionKey, keys: opt.keys, enter: opt.enter, label: opt.label },
+    ]);
+    rowButtons.push({
+      type: 2,
+      style: 1, // PRIMARY (blurple)
+      label: opt.label.slice(0, 80),
+      custom_id: token,
+    });
+    if (rowButtons.length === 5) {
+      rows.push({ type: 1, components: rowButtons });
+      rowButtons = [];
+    }
+  }
+  if (rowButtons.length > 0) {
+    rows.push({ type: 1, components: rowButtons });
+  }
+
+  return { components: rows, register };
+}
+
+/**
+ * Post a selector prompt to a Discord channel as buttons and register the specs
+ * so the click handler can relay the chosen keystroke.
+ */
+export async function postSelectorButtons(
+  token: string,
+  channelId: string,
+  promptText: string,
+  sessionKey: string,
+  options: Array<{ label: string; keys: string; enter: boolean }>,
+): Promise<void> {
+  const { components, register } = buildSelectorButtons(sessionKey, options);
+  for (const [t, spec] of register) {
+    pendingRelayButtons.set(t, spec);
+  }
+  await sendMessage(token, channelId, promptText.slice(0, 1900), components);
+}
+
+/**
+ * Return a deep-ish copy of a component row array with every button marked
+ * `disabled: true`. Used to update the button message after a click so the user
+ * can't click the same prompt twice (the lane's relay is already cleared).
+ */
+export function disableButtonRows(components: unknown[]): unknown[] {
+  return (components as Array<{ type: number; components?: unknown[] }>).map((row) => ({
+    ...row,
+    components: (row.components ?? []).map((btn) => ({ ...(btn as object), disabled: true })),
+  }));
 }
 
 // Broker live-progress: chatId -> the message id of the current turn's editable
@@ -1358,6 +1444,7 @@ async function registerSlashCommands(token: string): Promise<void> {
 async function respondToInteraction(
   interaction: DiscordInteraction,
   data: { content: string; flags?: number; components?: unknown[] },
+  type = 4, // 4=CHANNEL_MESSAGE_WITH_SOURCE, 7=UPDATE_MESSAGE
 ): Promise<void> {
   const res = await watchdogFetch(
     `${DISCORD_API}/interactions/${interaction.id}/${interaction.token}/callback`,
@@ -1365,7 +1452,7 @@ async function respondToInteraction(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
+        type,
         data,
       }),
       // A hung callback = Discord shows a permanent "application did not respond".
@@ -2170,9 +2257,36 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
     return;
   }
 
-  // Button interactions (type 3): no patterns are handled today, just ack
-  // ephemerally so Discord stops the spinner.
+  // Button interactions (type 3): route relay buttons; ack unknown ones.
   if (interaction.type === 3 && interaction.data?.custom_id) {
+    const cid = interaction.data.custom_id;
+    if (cid.startsWith("relay:")) {
+      const spec = pendingRelayButtons.get(cid);
+      if (!spec) {
+        await respondToInteraction(interaction, {
+          content: "⌛ These buttons expired (the lane was recycled).",
+          flags: 64,
+        });
+        return;
+      }
+      const ok = brokerSupervisor?.relaySelectorKeys(spec.sessionKey, spec.keys, spec.enter) ?? false;
+      // Drop ALL tokens for this sessionKey — one answer closes the prompt.
+      for (const [t, s] of pendingRelayButtons) {
+        if (s.sessionKey === spec.sessionKey) pendingRelayButtons.delete(t);
+      }
+      const original = (interaction.message?.components as unknown[]) ?? [];
+      await respondToInteraction(
+        interaction,
+        {
+          content: ok
+            ? `✅ Sent: ${spec.label}`
+            : "⚠️ The lane is no longer waiting for this answer.",
+          components: disableButtonRows(original),
+        },
+        7, // UPDATE_MESSAGE — edit the button message in place
+      );
+      return;
+    }
     await respondToInteraction(interaction, { content: "OK", flags: 64 });
     return;
   }

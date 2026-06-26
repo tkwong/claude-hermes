@@ -641,11 +641,14 @@ export async function start(args: string[] = []) {
   // --- Discord ---
   let discordSendToChannel: ((channelId: string, text: string) => Promise<void>) | null = null;
   let discordSendToUser: ((userId: string, text: string) => Promise<void>) | null = null;
+  let discordPostButtons: (
+    (channelId: string, sessionKey: string, text: string, options: Array<{ label: string; keys: string; enter: boolean }>) => Promise<void>
+  ) | null = null;
   let discordToken = "";
 
   async function initDiscord(token: string) {
     if (token && token !== discordToken) {
-      const { startGateway, sendMessage, sendMessageToUser, stopGateway } = await import("./discord");
+      const { startGateway, sendMessage, sendMessageToUser, postSelectorButtons, stopGateway } = await import("./discord");
       // Self-recovery for a wedged Discord REST connection pool (the proven
       // 2026-06-10 outage): once discordApi has thrown connect/timeout errors on
       // ~12 consecutive calls with no successful response in between, the pool is
@@ -682,6 +685,8 @@ export async function start(args: string[] = []) {
       discordStopGateway = stopGateway;
       discordSendToChannel = (channelId, text) => sendMessage(token, channelId, text);
       discordSendToUser = (userId, text) => sendMessageToUser(token, userId, text);
+      discordPostButtons = (channelId, sessionKey, text, options) =>
+        postSelectorButtons(token, channelId, text, sessionKey, options);
       discordToken = token;
       console.log(`[${ts()}] Discord: enabled`);
     } else if (!token && discordToken) {
@@ -689,6 +694,7 @@ export async function start(args: string[] = []) {
       discordStopGateway = null;
       discordSendToChannel = null;
       discordSendToUser = null;
+      discordPostButtons = null;
       discordToken = "";
       console.log(`[${ts()}] Discord: disabled`);
     }
@@ -914,6 +920,15 @@ export async function start(args: string[] = []) {
       onStatus: (sk, text) => {
         const chatId = latestChatFor(inboxDb, sk);
         if (chatId) void statusPoster.status(chatId, text).catch(() => {});
+      },
+      // Prompt egress: post a structured selector as Discord buttons so the user
+      // can click to answer instead of typing. Falls back to onStatus if
+      // discordPostButtons is not available (Telegram-only or not yet initialized).
+      onPrompt: (sk, promptText, options) => {
+        const chatId = latestChatFor(inboxDb, sk);
+        if (chatId && discordPostButtons) {
+          void discordPostButtons(chatId, sk, promptText, options).catch(() => {});
+        }
       },
     });
 

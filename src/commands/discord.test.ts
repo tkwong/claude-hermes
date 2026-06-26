@@ -11,7 +11,9 @@ import {
   brokerCreateThread,
   brokerProgress,
   brokerReply,
+  buildSelectorButtons,
   clearChatRedirect,
+  disableButtonRows,
   makeStatusPoster,
   maybeRedirectThreadedTurn,
   noteChannelTurn,
@@ -805,5 +807,100 @@ describe("snowflakeAt — #18 backfill cursor", () => {
 
   test("orders correctly: a later timestamp yields a larger snowflake", () => {
     expect(BigInt(snowflakeAt(2_000_000_000_000)) > BigInt(snowflakeAt(1_999_999_999_999))).toBe(true);
+  });
+});
+
+// Task 3: buildSelectorButtons + disableButtonRows — pure helpers for the
+// button-based prompt relay (Discord component builder + disabler).
+describe("buildSelectorButtons", () => {
+  test("2 options → 1 action row with 2 buttons, correct structure", () => {
+    const { components, register } = buildSelectorButtons("workspace:x", [
+      { label: "Yes", keys: "y", enter: true },
+      { label: "No", keys: "n", enter: true },
+    ]);
+    expect(components).toHaveLength(1);
+    const row = components[0] as { type: number; components: unknown[] };
+    expect(row.type).toBe(1);
+    expect(row.components).toHaveLength(2);
+    const [b1, b2] = row.components as Array<{ type: number; style: number; label: string; custom_id: string }>;
+    expect(b1.type).toBe(2);
+    expect(b1.style).toBe(1);
+    expect(b1.label).toBe("Yes");
+    expect(b2.label).toBe("No");
+    // custom_ids must be distinct and start with "relay:"
+    expect(b1.custom_id.startsWith("relay:")).toBe(true);
+    expect(b2.custom_id.startsWith("relay:")).toBe(true);
+    expect(b1.custom_id).not.toBe(b2.custom_id);
+    // register carries correct specs
+    expect(register).toHaveLength(2);
+    expect(register[0][1]).toMatchObject({ sessionKey: "workspace:x", keys: "y", enter: true, label: "Yes" });
+    expect(register[1][1]).toMatchObject({ sessionKey: "workspace:x", keys: "n", enter: true, label: "No" });
+    expect(register[0][0]).toBe(b1.custom_id);
+    expect(register[1][0]).toBe(b2.custom_id);
+  });
+
+  test("7 options → 2 action rows (5 + 2)", () => {
+    const opts = Array.from({ length: 7 }, (_, i) => ({
+      label: `Option ${i + 1}`,
+      keys: String(i + 1),
+      enter: false,
+    }));
+    const { components } = buildSelectorButtons("workspace:y", opts);
+    expect(components).toHaveLength(2);
+    const r1 = components[0] as { type: number; components: unknown[] };
+    const r2 = components[1] as { type: number; components: unknown[] };
+    expect(r1.components).toHaveLength(5);
+    expect(r2.components).toHaveLength(2);
+  });
+
+  test("label > 80 chars is truncated to 80", () => {
+    const longLabel = "A".repeat(100);
+    const { components } = buildSelectorButtons("workspace:z", [
+      { label: longLabel, keys: "1", enter: false },
+    ]);
+    const row = components[0] as { type: number; components: Array<{ label: string }> };
+    expect(row.components[0].label.length).toBe(80);
+  });
+
+  test("caps at 9 options", () => {
+    const opts = Array.from({ length: 12 }, (_, i) => ({
+      label: `Opt ${i + 1}`,
+      keys: String(i + 1),
+      enter: false,
+    }));
+    const { components, register } = buildSelectorButtons("workspace:cap", opts);
+    const total = (components as Array<{ components: unknown[] }>).reduce(
+      (s, r) => s + r.components.length,
+      0,
+    );
+    expect(total).toBe(9);
+    expect(register).toHaveLength(9);
+  });
+});
+
+describe("disableButtonRows", () => {
+  test("sets disabled:true on all buttons, preserves labels and custom_ids", () => {
+    const { components } = buildSelectorButtons("workspace:d", [
+      { label: "Alpha", keys: "1", enter: false },
+      { label: "Beta", keys: "2", enter: false },
+    ]);
+    const disabled = disableButtonRows(components);
+    const row = disabled[0] as { type: number; components: Array<{ disabled: boolean; label: string; custom_id: string }> };
+    expect(row.components[0].disabled).toBe(true);
+    expect(row.components[1].disabled).toBe(true);
+    // labels and custom_ids must be unchanged
+    const orig = (components[0] as { components: Array<{ label: string; custom_id: string }> }).components;
+    expect(row.components[0].label).toBe(orig[0].label);
+    expect(row.components[0].custom_id).toBe(orig[0].custom_id);
+    expect(row.components[1].label).toBe(orig[1].label);
+  });
+
+  test("does not mutate the original components array", () => {
+    const { components } = buildSelectorButtons("workspace:e", [
+      { label: "X", keys: "x", enter: true },
+    ]);
+    disableButtonRows(components);
+    const orig = (components[0] as { components: Array<{ disabled?: boolean }> }).components;
+    expect(orig[0].disabled).toBeUndefined();
   });
 });
