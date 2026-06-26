@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { extractLastToolActivity } from "./transcript-activity";
+import { watchTranscriptActivity } from "./transcript-activity";
 
 function tx(lines: object[]): string {
   const p = join(mkdtempSync(join(tmpdir(), "hermes-ta-")), "t.jsonl");
@@ -20,4 +21,27 @@ test("extractLastToolActivity returns the last tool_use label, basename for file
   expect(extractLastToolActivity(mcp)).toBe("reply");
   const noTool = tx([{ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }]);
   expect(extractLastToolActivity(noTool)).toBeNull();
+});
+
+test("watchTranscriptActivity posts only on change, stops cleanly", async () => {
+  const posts: string[] = [];
+  let activity: string | null = "Bash";
+  const w = watchTranscriptActivity({
+    readActivity: () => activity,
+    postActivity: (t) => posts.push(t),
+    pollMs: 5,
+  });
+  await new Promise((r) => setTimeout(r, 20));   // a few ticks, same value → ONE post
+  expect(posts).toEqual(["Bash"]);
+  activity = "Read x.ts";
+  await new Promise((r) => setTimeout(r, 20));   // changed → another post
+  expect(posts).toEqual(["Bash", "Read x.ts"]);
+  activity = null;                                // null → no post, keeps last
+  await new Promise((r) => setTimeout(r, 20));
+  expect(posts).toEqual(["Bash", "Read x.ts"]);
+  w.stop();
+  const n = posts.length;
+  activity = "Edit y.ts";
+  await new Promise((r) => setTimeout(r, 20));    // stopped → no further posts
+  expect(posts.length).toBe(n);
 });

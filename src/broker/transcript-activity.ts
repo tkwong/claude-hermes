@@ -42,3 +42,31 @@ export function extractLastToolActivity(transcriptPath: string): string | null {
   }
   return null;
 }
+
+export interface ActivityWatcher { stop: () => void; }
+
+export function watchTranscriptActivity(opts: {
+  readActivity: () => string | null;
+  postActivity: (text: string) => void;
+  pollMs?: number;
+  now?: () => number;
+}): ActivityWatcher {
+  const pollMs = opts.pollMs ?? 3000;
+  let stopped = false;
+  let last: string | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  function tick(): void {
+    if (stopped) return;
+    try {
+      const a = opts.readActivity();
+      if (a && a !== last) { last = a; opts.postActivity(a); }
+    } catch { /* a transient read/parse error must not kill the watcher */ }
+    timer = setTimeout(tick, pollMs);
+    timer.unref?.();
+  }
+  timer = setTimeout(tick, pollMs);
+  timer.unref?.();
+  return {
+    stop() { stopped = true; if (timer) { clearTimeout(timer); timer = null; } },
+  };
+}
