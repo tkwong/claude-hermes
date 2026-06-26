@@ -259,8 +259,9 @@ export interface SessionSupervisorOptions {
    */
   claudeSessionExists?: (cwd: string, uuid: string) => boolean;
   /** Injectable transcript-mtime probe (epoch-ms or null). Default = real statSync
-   *  of the lane's .jsonl. Idle-reap treats a freshly-written transcript
-   *  as "actively working" so a silent long job is never reaped. */
+   *  of the lane's .jsonl. Idle-reap AND the reply-SLA treat a freshly-written
+   *  transcript as "actively working" so a silent long job is never reaped or
+   *  recycled. */
   transcriptMtimeMs?: (cwd: string, uuid: string) => number | null;
 }
 
@@ -1230,8 +1231,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
             const e = registry.get(reapKey);
             if (!e || e.state !== "live") return;
             const txr = laneTranscriptMtime(e);
-            if (now() - Math.max(e.lastActivityAt, txr ?? 0) <= idleReapMs) return;
-            const idleMin = Math.round((now() - Math.max(e.lastActivityAt, txr ?? 0)) / 60_000);
+            const idleSinceR = Math.max(e.lastActivityAt, txr ?? 0);
+            if (now() - idleSinceR <= idleReapMs) return;
+            const idleMin = Math.round((now() - idleSinceR) / 60_000);
             log(`sweep: reaping idle lane ${reapKey} (idle ${idleMin}m) — tmux killed, will cold-start on next message`);
             if (tmuxHasSession(e.tmuxName)) tmuxKillSession(e.tmuxName);
             registry.delete(reapKey);
@@ -1311,8 +1313,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           now() - entry.lastPongAt <= staleLanePongMs // pong fresh: this is the connected-but-mute case; a stale pong is the wedge's job (avoids a double recycle)
         ) {
           const owedAt = oldestUnansweredAt(entry.sessionKey);
-          const tx = laneTranscriptMtime(entry);
-          const txStale = tx === null ? Infinity : now() - tx;
+          const slaTx = laneTranscriptMtime(entry);
+          const txStale = slaTx === null ? Infinity : now() - slaTx;
           if (owedAt !== null && now() - owedAt > replySlaMs && txStale > replySlaMs) {
             const owedS = Math.round((now() - owedAt) / 1000);
             if (entry.relayPending) {
