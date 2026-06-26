@@ -716,7 +716,8 @@ export async function start(args: string[] = []) {
       unansweredSince,
       latestChatFor,
     } = await import("../broker/inbox");
-    const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
+    const { createSessionSupervisor, installChannelShim, transcriptPathFor, sessionUuidFor } = await import("../broker/sessions");
+    const { watchTranscriptActivity, extractLastToolActivity } = await import("../broker/transcript-activity");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
     const {
       brokerReply,
@@ -815,6 +816,24 @@ export async function start(args: string[] = []) {
       edit: (chatId, msgId, text) => statusTransport.patchMessage(chatId, msgId, text),
       del: (chatId, msgId) => statusTransport.deleteMessage(chatId, msgId),
     });
+    // Dedicated feed poster for the opt-in activity feed (⏳ <tool>). Uses its
+    // OWN message-id map — separate from statusPoster — so it never clobbers the
+    // supervisor's wedge/SLA symbol or the lane's progress status.
+    const feedPoster = makeStatusPoster({
+      now: () => Date.now(),
+      debounceMs: 0, // feed is already throttled by the poll cadence
+      post: (chatId, text) => statusTransport.postMessage(chatId, text).then((r) => r.id),
+      edit: (chatId, msgId, text) => statusTransport.patchMessage(chatId, msgId, text),
+      del: (chatId, msgId) => statusTransport.deleteMessage(chatId, msgId),
+    });
+    // Keyed by chatId. Armed on turn-start, stopped+cleared on final reply or shutdown.
+    const streamWatchers = new Map<string, import("../broker/transcript-activity").ActivityWatcher>();
+    const streamSet = new Set(currentSettings.discord.streamChannels ?? []);
+    // knownThreads is not in scope here; gate on the chatId directly.
+    // A thread-level chatId must be added to streamChannels explicitly.
+    function streamKeyFor(chatId: string): boolean {
+      return streamSet.has(chatId);
+    }
     const supervisor = createSessionSupervisor({
       sockPath,
       // Run lanes at the daemon's configured model/effort (e.g. opus / max). Without
@@ -964,6 +983,10 @@ export async function start(args: string[] = []) {
           // brokerReply so a slow Discord send can't leave the symbol lingering
           // above an already-delivered reply (Task 8 review fix).
           void statusPoster.clearFor(chatId).catch(() => {});
+          // Stop the opt-in activity feed watcher and delete its message.
+          streamWatchers.get(chatId)?.stop();
+          streamWatchers.delete(chatId);
+          void feedPoster.clearFor(chatId).catch(() => {});
         }
         try {
           await brokerReply(sessionKey, chatId, text, replyTo, files);
@@ -976,7 +999,7 @@ export async function start(args: string[] = []) {
           }
         }
       },
-      onInbound: ({ chatId }) => {
+      onInbound: ({ sessionKey, chatId }) => {
         // A NEW turn is starting: delete any status message stranded by a prior
         // un-finalized turn, so this turn's first progress call posts a FRESH
         // message at the bottom instead of editing one far up-thread (#34).
@@ -985,6 +1008,18 @@ export async function start(args: string[] = []) {
         // (Task 8 review fix — mirrors clearBrokerStatus above).
         void statusPoster.clearFor(chatId).catch(() => {});
         startTyping(chatId);
+        // Opt-in activity feed: arm a transcript-tail watcher for this turn.
+        if (streamKeyFor(chatId) && !streamWatchers.has(chatId)) {
+          const entry = supervisor.get(sessionKey);
+          if (entry) {
+            const uuid = entry.freshSessionId ?? sessionUuidFor(sessionKey);
+            const path = transcriptPathFor(entry.cwd, uuid);
+            streamWatchers.set(chatId, watchTranscriptActivity({
+              readActivity: () => extractLastToolActivity(path),
+              postActivity: (t) => void feedPoster.status(chatId, `⏳ ${t}`).catch(() => {}),
+            }));
+          }
+        }
       },
       onProgress: ({ sessionKey, chatId, text }) => {
         supervisor.markActivity(sessionKey); // mid-turn signal — see onReply (#1)
@@ -1093,6 +1128,9 @@ export async function start(args: string[] = []) {
       // background journal-tail running against a killed lane.
       for (const w of workflowWatchers.values()) w.stop();
       workflowWatchers.clear();
+      // Stop every live activity-feed watcher (opt-in streamChannels).
+      for (const w of streamWatchers.values()) w.stop();
+      streamWatchers.clear();
       // Delete any live "⏳ …" status messages so a restart that kills in-flight
       // lanes doesn't leave them stranded (the killed lane can't clear its own).
       await clearAllBrokerStatus().catch(() => {});
