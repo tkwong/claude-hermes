@@ -54,7 +54,7 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToDiscord: false,
   },
   telegram: { token: "", allowedUserIds: [] },
-  discord: { token: "", allowedUserIds: [], listenChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false },
+  discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "" },
   plugins: { preflightOnStart: false },
@@ -87,6 +87,7 @@ export interface DiscordConfig {
   token: string;
   allowedUserIds: string[]; // Discord snowflake IDs exceed Number.MAX_SAFE_INTEGER
   listenChannels: string[]; // Channel IDs where bot responds to all messages (no mention needed)
+  streamChannels?: string[]; // Channel IDs that get the opt-in live activity feed (⏳ <tool>)
   statusChannelId?: string; // Channel ID where live job/heartbeat status messages are posted
   channelDirectories?: Record<string, string>; // Channel ID → project working directory (cwd) for that channel's Claude runs
   /**
@@ -358,6 +359,9 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
           : [],
       listenChannels: Array.isArray(raw.discord?.listenChannels)
         ? raw.discord.listenChannels.map(String)
+        : [],
+      streamChannels: Array.isArray(raw.discord?.streamChannels)
+        ? raw.discord.streamChannels.map(String)
         : [],
       statusChannelId: typeof raw.discord?.statusChannelId === "string"
         ? raw.discord.statusChannelId.trim()
