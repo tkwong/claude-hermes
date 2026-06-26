@@ -199,6 +199,12 @@ export interface SessionSupervisorOptions {
    * can drive the selector branch without encoding pane text in the fake spawn.
    */
   capturePaneText?: (tmuxName: string) => string;
+  /**
+   * Injectable send-keys executor. In production, defaults to calling the real
+   * tmux send-keys subcommands. Tests inject a recorder so they can assert the
+   * exact keys (and enter flag) sent without touching a real tmux.
+   */
+  sendKeys?: (tmuxName: string, keys: string, opts: { enter: boolean }) => void;
   /** Post a language-neutral symbol status to the lane's channel (egress). */
   onStatus?: (sessionKey: string, text: string) => void;
   onAlert?: (sessionKey: string, msg: string) => void;
@@ -316,6 +322,19 @@ export interface SessionSupervisor {
    * lane is unknown/not-live, or the tmux is gone.
    */
   tryRelayInbound(sessionKey: string, text: string): boolean;
+  /**
+   * Phase B relay — button-path: send an exact key sequence (and optionally
+   * Enter) into the lane's tmux pane and clear the relay flag. Used by the
+   * Discord button handler after the user clicks a button from the selector
+   * prompt. Returns true if the send succeeded (the ipc must then close the
+   * inbox row). Returns false if no relay is pending, the lane is unknown/
+   * not-live, or the tmux is gone.
+   *
+   * CRITICAL semantics:
+   *   enter=false → NO Enter is sent (numbered-menu digit self-confirms).
+   *   keys="" + enter=true → ONLY Enter is sent (no -l flag to tmux).
+   */
+  relaySelectorKeys(sessionKey: string, keys: string, enter: boolean): boolean;
   /**
    * Capture the current pane contents of a live lane's tmux session. Returns null
    * if the lane is unknown, not live, or the tmux session is gone. Used by
@@ -599,6 +618,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const replySlaMs = opts.replySlaMs ?? 300_000;
   const relayBoundMs = opts.relayBoundMs ?? 600_000;
   const capturePaneFn = opts.capturePaneText ?? tmuxCapturePane;
+  const sendKeysFn = opts.sendKeys ?? tmuxSendKeysRaw;
   const oldestUnansweredAt = opts.oldestUnansweredAt;
   const onStatus = opts.onStatus;
   const onAlert = opts.onAlert;
@@ -738,11 +758,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return tmux(["capture-pane", "-p", "-t", tmuxName]).stdout;
   }
 
+  function tmuxSendKeysRaw(tmuxName: string, keys: string, sendOpts: { enter: boolean }): void {
+    // -l = literal (so the text isn't parsed as tmux key names). Skip when
+    // keys is empty (Press-Enter case: only Enter should be sent, no -l call).
+    if (keys.length > 0) tmux(["send-keys", "-t", tmuxName, "-l", keys]);
+    if (sendOpts.enter) tmux(["send-keys", "-t", tmuxName, "Enter"]);
+  }
+
   function tmuxSendKeys(tmuxName: string, keys: string): void {
-    // Type the literal answer, then a separate Enter keypress to submit it.
-    // -l = literal (so the text isn't parsed as tmux key names).
-    tmux(["send-keys", "-t", tmuxName, "-l", keys]);
-    tmux(["send-keys", "-t", tmuxName, "Enter"]);
+    // Delegate to the injectable send-keys function (always literal+Enter).
+    sendKeysFn(tmuxName, keys, { enter: true });
   }
 
   /**
@@ -1505,6 +1530,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return true;
   }
 
+  function relaySelectorKeys(sessionKey: string, keys: string, enter: boolean): boolean {
+    const entry = registry.get(sessionKey);
+    if (!entry || !entry.relayPending || entry.state !== "live") return false;
+    if (!tmuxHasSession(entry.tmuxName)) return false;
+    sendKeysFn(entry.tmuxName, keys, { enter });
+    entry.relayPending = undefined;
+    entry.lastActivityAt = now();
+    log(`relay: sent selector keys ${JSON.stringify(keys)}${enter ? "+Enter" : ""} into ${sessionKey}`);
+    return true;
+  }
+
   function capturePane(sessionKey: string): string | null {
     const entry = registry.get(sessionKey);
     if (!entry || entry.state !== "live") return null;
@@ -1526,6 +1562,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     sweep: sweepOnce,
     shutdown,
     tryRelayInbound,
+    relaySelectorKeys,
     capturePane,
   };
 }

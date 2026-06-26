@@ -1091,6 +1091,75 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("relaySelectorKeys: sends digit key without Enter, clears relayPending", async () => {
+    const sent: Array<{ keys: string; enter: boolean }> = [];
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+    });
+    await sup.ensureSession("workspace:sk1", "/tmp/p");
+    sup.markPong("workspace:sk1");
+    const e = sup.get("workspace:sk1")!;
+
+    e.relayPending = { since: 1, promptTail: "❯ 1. Yes\n  2. No" };
+    expect(sup.relaySelectorKeys("workspace:sk1", "2", false)).toBe(true);
+    expect(sup.get("workspace:sk1")?.relayPending).toBeUndefined();
+    expect(sent).toEqual([{ keys: "2", enter: false }]);
+    await sup.shutdown();
+  });
+
+  test("relaySelectorKeys: sends key with Enter when enter=true", async () => {
+    const sent: Array<{ keys: string; enter: boolean }> = [];
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+    });
+    await sup.ensureSession("workspace:sk2", "/tmp/p");
+    sup.markPong("workspace:sk2");
+    const e = sup.get("workspace:sk2")!;
+
+    e.relayPending = { since: 1, promptTail: "Trust? (y/n)" };
+    expect(sup.relaySelectorKeys("workspace:sk2", "y", true)).toBe(true);
+    expect(sent[sent.length - 1]).toEqual({ keys: "y", enter: true });
+    await sup.shutdown();
+  });
+
+  test("relaySelectorKeys: empty keys + enter=true sends only Enter (no -l)", async () => {
+    const sent: Array<{ keys: string; enter: boolean }> = [];
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+    });
+    await sup.ensureSession("workspace:sk3", "/tmp/p");
+    sup.markPong("workspace:sk3");
+    const e = sup.get("workspace:sk3")!;
+
+    e.relayPending = { since: 1, promptTail: "Press Enter to continue" };
+    expect(sup.relaySelectorKeys("workspace:sk3", "", true)).toBe(true);
+    expect(sent[sent.length - 1]).toEqual({ keys: "", enter: true });
+    await sup.shutdown();
+  });
+
+  test("relaySelectorKeys: returns false for unknown session, non-live lane, or no relayPending", async () => {
+    const sent: Array<{ keys: string; enter: boolean }> = [];
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+    });
+
+    // Unknown session.
+    expect(sup.relaySelectorKeys("workspace:nope", "1", false)).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    // Spawning but not live (no markPong yet).
+    await sup.ensureSession("workspace:sk4", "/tmp/p");
+    expect(sup.relaySelectorKeys("workspace:sk4", "1", false)).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    // Live but no relayPending.
+    sup.markPong("workspace:sk4");
+    expect(sup.relaySelectorKeys("workspace:sk4", "1", false)).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    await sup.shutdown();
+  });
+
   test("reply-SLA at a selector arms a relay (no recycle) then recycles past relayBoundMs", async () => {
     let clock = 9_000_000;
     let txMtime = clock;
