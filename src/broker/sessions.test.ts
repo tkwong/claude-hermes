@@ -15,6 +15,7 @@ import {
   compareVersionDirs,
   createSessionSupervisor,
   hasInteractiveSelector,
+  parseSelectorOptions,
   sanitizeTmuxName,
   sessionUuidFor,
   transcriptMtimeMs,
@@ -1166,4 +1167,69 @@ test("hasInteractiveSelector matches known blocking prompts, not normal output",
   expect(
     hasInteractiveSelector("the installer printed (y/n) earlier in the log\nthen continued building")
   ).toBe(false);
+});
+
+// ── parseSelectorOptions ──────────────────────────────────────────────────────
+
+test("parseSelectorOptions: real fixture with ❯ cursor yields 2 numbered options, enter:false", () => {
+  const pane = "❯ 1. Yes, use my browser\n  2. No, keep browser tools off\nEnter to confirm · Esc to keep browser tools off";
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options).toHaveLength(2);
+  expect(result!.options[0]).toEqual({ label: "Yes, use my browser", keys: "1", enter: false });
+  expect(result!.options[1]).toEqual({ label: "No, keep browser tools off", keys: "2", enter: false });
+});
+
+test("parseSelectorOptions: plain numbered lines without ❯ cursor → 2 options, keys 1/2, enter:false", () => {
+  const pane = "1. Yes\n2. No";
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options).toHaveLength(2);
+  expect(result!.options[0]).toEqual({ label: "Yes", keys: "1", enter: false });
+  expect(result!.options[1]).toEqual({ label: "No", keys: "2", enter: false });
+});
+
+test("parseSelectorOptions: (y/n) line → Yes/No with enter:true", () => {
+  const pane = "Are you sure you want to proceed with building the project (y/n)";
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options).toEqual([
+    { label: "Yes", keys: "y", enter: true },
+    { label: "No", keys: "n", enter: true },
+  ]);
+  expect(result!.prompt).toBe("Are you sure you want to proceed with building the project (y/n)");
+});
+
+test("parseSelectorOptions: Press Enter to continue → 1 option, keys '', enter:true", () => {
+  const pane = "Press Enter to continue";
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options).toHaveLength(1);
+  expect(result!.options[0]).toEqual({ label: "Continue ⏎", keys: "", enter: true });
+  expect(result!.prompt).toBe("Press Enter to continue");
+});
+
+test("parseSelectorOptions: plain prose → null", () => {
+  expect(parseSelectorOptions("Reading file, recalled 1 memory\n⏺ done")).toBeNull();
+  expect(parseSelectorOptions("")).toBeNull();
+  expect(parseSelectorOptions("Running tests... 3 passed")).toBeNull();
+});
+
+test("parseSelectorOptions: menu with 11 options → capped at 9 (keys 1..9)", () => {
+  const lines = Array.from({ length: 11 }, (_, i) => `${i + 1}. Option ${i + 1}`).join("\n");
+  const pane = `Pick one:\n${lines}`;
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options).toHaveLength(9);
+  expect(result!.options[0].keys).toBe("1");
+  expect(result!.options[8].keys).toBe("9");
+});
+
+test("parseSelectorOptions: invariant — every numbered option in fixture-1 has enter === false", () => {
+  const pane = "❯ 1. Yes, use my browser\n  2. No, keep browser tools off\nEnter to confirm · Esc to keep browser tools off";
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  for (const opt of result!.options) {
+    expect(opt.enter).toBe(false);
+  }
 });

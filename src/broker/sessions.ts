@@ -474,6 +474,97 @@ export function hasInteractiveSelector(paneText: string): boolean {
   return SELECTOR_SIGNATURES.some((re) => re.test(paneText));
 }
 
+export interface SelectorOption {
+  label: string;
+  keys: string;
+  enter: boolean;
+}
+
+/** Matches a single-digit numbered option line (with or without ❯ cursor). */
+const NUMBERED_OPT_RE = /^[ \t]*❯?[ \t]*([1-9])\.[ \t]+(.+)/;
+
+/** Matches separator / box-drawing lines to exclude from the prompt. */
+const SEPARATOR_LINE_RE = /[─-╿]/;
+
+/**
+ * Parse a captured tmux pane showing a Claude Code selector into a structured
+ * option list for rendering as Discord buttons.
+ *
+ * Returns null if no recognisable selector is present.
+ * Pure function — no I/O, no side effects.
+ */
+export function parseSelectorOptions(
+  paneText: string,
+): { prompt: string; options: SelectorOption[] } | null {
+  // 1. "Press Enter to continue" (case-insensitive) — highest priority
+  if (/press enter to continue/i.test(paneText)) {
+    return {
+      prompt: "Press Enter to continue",
+      options: [{ label: "Continue ⏎", keys: "", enter: true }],
+    };
+  }
+
+  // 2. (y/n) at end of a line
+  const ynLineMatch = paneText.match(/^(.*\(y\/n\)[ \t]*)$/im);
+  if (ynLineMatch) {
+    return {
+      prompt: ynLineMatch[1].trim().slice(0, 300),
+      options: [
+        { label: "Yes", keys: "y", enter: true },
+        { label: "No", keys: "n", enter: true },
+      ],
+    };
+  }
+
+  // 3. Numbered menu — single-digit options 1..9, contiguous from 1
+  const lines = paneText.split(/\r?\n/);
+  const optionEntries: Array<{ lineIdx: number; num: number; label: string }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(NUMBERED_OPT_RE);
+    if (m) {
+      optionEntries.push({ lineIdx: i, num: parseInt(m[1], 10), label: m[2].trim() });
+    }
+  }
+
+  if (optionEntries.length === 0 || optionEntries[0].num !== 1) return null;
+
+  // Keep only entries contiguous from 1
+  const contiguous: typeof optionEntries = [optionEntries[0]];
+  for (let i = 1; i < optionEntries.length; i++) {
+    if (optionEntries[i].num === contiguous[contiguous.length - 1].num + 1) {
+      contiguous.push(optionEntries[i]);
+    } else {
+      break;
+    }
+  }
+
+  // Cap at 9 — a digit keypress selects+confirms; never send trailing Enter
+  const capped = contiguous.slice(0, 9);
+
+  // Numbered options ALWAYS have enter:false — a digit keypress already
+  // selects+confirms a Claude Code menu; a trailing Enter would mis-fire.
+  const options: SelectorOption[] = capped.map((e) => ({
+    label: e.label,
+    keys: String(e.num),
+    enter: false,
+  }));
+
+  // Extract prompt from lines immediately above the first option
+  const firstOptIdx = capped[0].lineIdx;
+  const optIdxSet = new Set(capped.map((e) => e.lineIdx));
+  const promptParts: string[] = [];
+  for (let i = firstOptIdx - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line || SEPARATOR_LINE_RE.test(line) || optIdxSet.has(i)) continue;
+    promptParts.unshift(line);
+  }
+
+  const prompt = promptParts.join(" ").trim().slice(0, 300) || "Choose an option";
+
+  return { prompt, options };
+}
+
 export function createSessionSupervisor(opts: SessionSupervisorOptions): SessionSupervisor {
   const shimPath = opts.shimPath ?? defaultShimPath();
   const sockPath = opts.sockPath;
