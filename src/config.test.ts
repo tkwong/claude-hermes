@@ -166,6 +166,24 @@ describe("loadSettings / reloadSettings", () => {
     expect(defaults.discord.channelDirectories).toEqual({});
   });
 
+  test("parses discord.listenChannels and streamChannels as string arrays, defaulting to []", async () => {
+    await writeSettings(JSON.stringify({
+      discord: {
+        token: "",
+        listenChannels: ["111222333444555666", "777888999000111222"],
+        streamChannels: ["aaa111bbb222ccc333", "ddd444eee555fff666"],
+      },
+    }));
+    const settings = await config.reloadSettings();
+    expect(settings.discord.listenChannels).toEqual(["111222333444555666", "777888999000111222"]);
+    expect(settings.discord.streamChannels).toEqual(["aaa111bbb222ccc333", "ddd444eee555fff666"]);
+
+    await writeSettings(`{ "discord": { "token": "" } }`);
+    const defaults = await config.reloadSettings();
+    expect(defaults.discord.listenChannels).toEqual([]);
+    expect(defaults.discord.streamChannels).toEqual([]);
+  });
+
   test("parses top-level effort only for valid levels, else undefined", async () => {
     await writeSettings(`{ "effort": "max" }`);
     expect((await config.reloadSettings()).effort).toBe("max");

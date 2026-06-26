@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { extractLastToolActivity } from "./transcript-activity";
 import { watchTranscriptActivity } from "./transcript-activity";
 
+async function waitUntil(pred: () => boolean, timeoutMs = 500): Promise<void> {
+  const start = Date.now();
+  while (!pred() && Date.now() - start < timeoutMs) await new Promise((r) => setTimeout(r, 5));
+}
+
 function tx(lines: object[]): string {
   const p = join(mkdtempSync(join(tmpdir(), "hermes-ta-")), "t.jsonl");
   writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
@@ -31,17 +36,17 @@ test("watchTranscriptActivity posts only on change, stops cleanly", async () => 
     postActivity: (t) => posts.push(t),
     pollMs: 5,
   });
-  await new Promise((r) => setTimeout(r, 20));   // a few ticks, same value → ONE post
+  await waitUntil(() => posts.length >= 1);       // a few ticks, same value → ONE post
   expect(posts).toEqual(["Bash"]);
   activity = "Read x.ts";
-  await new Promise((r) => setTimeout(r, 20));   // changed → another post
+  await waitUntil(() => posts.length >= 2);       // changed → another post
   expect(posts).toEqual(["Bash", "Read x.ts"]);
   activity = null;                                // null → no post, keeps last
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 30));
   expect(posts).toEqual(["Bash", "Read x.ts"]);
   w.stop();
   const n = posts.length;
   activity = "Edit y.ts";
-  await new Promise((r) => setTimeout(r, 20));    // stopped → no further posts
+  await new Promise((r) => setTimeout(r, 30));    // stopped → no further posts
   expect(posts.length).toBe(n);
 });

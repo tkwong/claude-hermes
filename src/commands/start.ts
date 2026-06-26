@@ -38,6 +38,7 @@ import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
 import { toFtsMatchQuery } from "../memory/scoring";
 import { watchWorkflow, type WorkflowWatcher } from "./workflow-progress";
+import type { ActivityWatcher } from "../broker/transcript-activity";
 import { getDayAndMinuteAtOffset } from "../timezone";
 import {
   detectFirstRun,
@@ -816,23 +817,40 @@ export async function start(args: string[] = []) {
       edit: (chatId, msgId, text) => statusTransport.patchMessage(chatId, msgId, text),
       del: (chatId, msgId) => statusTransport.deleteMessage(chatId, msgId),
     });
-    // Dedicated feed poster for the opt-in activity feed (⏳ <tool>). Uses its
-    // OWN message-id map — separate from statusPoster — so it never clobbers the
-    // supervisor's wedge/SLA symbol or the lane's progress status.
-    const feedPoster = makeStatusPoster({
-      now: () => Date.now(),
-      debounceMs: 0, // feed is already throttled by the poll cadence
-      post: (chatId, text) => statusTransport.postMessage(chatId, text).then((r) => r.id),
-      edit: (chatId, msgId, text) => statusTransport.patchMessage(chatId, msgId, text),
-      del: (chatId, msgId) => statusTransport.deleteMessage(chatId, msgId),
-    });
-    // Keyed by chatId. Armed on turn-start, stopped+cleared on final reply or shutdown.
-    const streamWatchers = new Map<string, import("../broker/transcript-activity").ActivityWatcher>();
+    // Opt-in activity feed: a DEDICATED post-first/edit-after status message
+    // (NOT makeStatusPoster — its first call only arms a debounce, which would
+    // swallow a single-tool turn). Own message id map, separate from statusPoster
+    // and brokerStatusMsg.
+    const feedMsg = new Map<string, string>();
+    async function feedStatus(chatId: string, text: string): Promise<void> {
+      const id = feedMsg.get(chatId);
+      try {
+        if (id) await statusTransport.patchMessage(chatId, id, text);
+        else feedMsg.set(chatId, (await statusTransport.postMessage(chatId, text)).id);
+      } catch { feedMsg.delete(chatId); } // lost the message → forget it; next post re-creates
+    }
+    async function feedClear(chatId: string): Promise<void> {
+      const id = feedMsg.get(chatId);
+      feedMsg.delete(chatId);
+      if (id) await statusTransport.deleteMessage(chatId, id).catch(() => {});
+    }
+    const streamWatchers = new Map<string, ActivityWatcher>();
     const streamSet = new Set(currentSettings.discord.streamChannels ?? []);
-    // knownThreads is not in scope here; gate on the chatId directly.
-    // A thread-level chatId must be added to streamChannels explicitly.
-    function streamKeyFor(chatId: string): boolean {
-      return streamSet.has(chatId);
+    const streamKeyFor = (chatId: string): boolean => streamSet.has(chatId);
+    function disarmFeed(chatId: string): void {
+      streamWatchers.get(chatId)?.stop();
+      streamWatchers.delete(chatId);
+      void feedClear(chatId).catch(() => {});
+    }
+    function armFeed(sessionKey: string, chatId: string): void {
+      if (!streamKeyFor(chatId)) return;
+      const entry = supervisor.get(sessionKey);
+      if (!entry) return;
+      const path = transcriptPathFor(entry.cwd, entry.freshSessionId ?? sessionUuidFor(sessionKey));
+      streamWatchers.set(chatId, watchTranscriptActivity({
+        readActivity: () => extractLastToolActivity(path),
+        postActivity: (t) => void feedStatus(chatId, `⏳ ${t}`),
+      }));
     }
     const supervisor = createSessionSupervisor({
       sockPath,
@@ -984,9 +1002,7 @@ export async function start(args: string[] = []) {
           // above an already-delivered reply (Task 8 review fix).
           void statusPoster.clearFor(chatId).catch(() => {});
           // Stop the opt-in activity feed watcher and delete its message.
-          streamWatchers.get(chatId)?.stop();
-          streamWatchers.delete(chatId);
-          void feedPoster.clearFor(chatId).catch(() => {});
+          disarmFeed(chatId);
         }
         try {
           await brokerReply(sessionKey, chatId, text, replyTo, files);
@@ -1007,19 +1023,9 @@ export async function start(args: string[] = []) {
         // Also clear any stranded symbol status from a lane recycled mid-turn
         // (Task 8 review fix — mirrors clearBrokerStatus above).
         void statusPoster.clearFor(chatId).catch(() => {});
+        disarmFeed(chatId);
         startTyping(chatId);
-        // Opt-in activity feed: arm a transcript-tail watcher for this turn.
-        if (streamKeyFor(chatId) && !streamWatchers.has(chatId)) {
-          const entry = supervisor.get(sessionKey);
-          if (entry) {
-            const uuid = entry.freshSessionId ?? sessionUuidFor(sessionKey);
-            const path = transcriptPathFor(entry.cwd, uuid);
-            streamWatchers.set(chatId, watchTranscriptActivity({
-              readActivity: () => extractLastToolActivity(path),
-              postActivity: (t) => void feedPoster.status(chatId, `⏳ ${t}`).catch(() => {}),
-            }));
-          }
-        }
+        armFeed(sessionKey, chatId);
       },
       onProgress: ({ sessionKey, chatId, text }) => {
         supervisor.markActivity(sessionKey); // mid-turn signal — see onReply (#1)
@@ -1131,6 +1137,7 @@ export async function start(args: string[] = []) {
       // Stop every live activity-feed watcher (opt-in streamChannels).
       for (const w of streamWatchers.values()) w.stop();
       streamWatchers.clear();
+      await Promise.all([...feedMsg.keys()].map((c) => feedClear(c)));
       // Delete any live "⏳ …" status messages so a restart that kills in-flight
       // lanes doesn't leave them stranded (the killed lane can't clear its own).
       await clearAllBrokerStatus().catch(() => {});
