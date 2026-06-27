@@ -53,7 +53,7 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToTelegram: false,
     forwardToDiscord: false,
   },
-  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false },
+  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, streamChannels: [] },
   discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "" },
@@ -101,6 +101,8 @@ export interface TelegramConfig {
    * The allowlist still gates WHO. Default false = the conservative mention gate.
    */
   respondToAllGroupMessages?: boolean;
+  /** Chat IDs (as strings) that get the opt-in live activity feed (native status line + subagent tree). */
+  streamChannels?: string[];
 }
 
 export interface DiscordConfig {
@@ -376,6 +378,9 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
           : {},
       useBrokerSessions: raw.telegram?.useBrokerSessions === true,
       respondToAllGroupMessages: raw.telegram?.respondToAllGroupMessages === true,
+      streamChannels: Array.isArray(raw.telegram?.streamChannels)
+        ? raw.telegram.streamChannels.map(String)
+        : [],
     },
     discord: {
       token: typeof raw.discord?.token === "string" ? raw.discord.token.trim() : "",

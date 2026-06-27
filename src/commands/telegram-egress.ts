@@ -407,6 +407,32 @@ export function clearTelegramStatus(chatId: string): void {
 }
 
 /**
+ * Raw Telegram transport for the opt-in activity feed — a SEPARATE editable
+ * message from brokerTelegramProgress's status line (the feed keeps its own
+ * message id map in start.ts). Mirrors discordStatusTransport's {post,edit,del}
+ * shape so feedStatus can pick a transport by source.
+ */
+export function telegramFeedTransport(token: string): {
+  post: (chatId: string, text: string) => Promise<string>;
+  edit: (chatId: string, msgId: string, text: string) => Promise<unknown>;
+  del: (chatId: string, msgId: string) => Promise<unknown>;
+} {
+  const clip = (t: string): string => t.slice(0, TELEGRAM_MAX_LEN) || "⏳ …";
+  return {
+    post: async (chatId, text) => {
+      const res = await callApi<{ ok: boolean; result: { message_id: number } }>(token, "sendMessage", {
+        chat_id: chatId,
+        text: clip(text),
+      });
+      return String(res.result.message_id);
+    },
+    edit: (chatId, msgId, text) =>
+      callApi(token, "editMessageText", { chat_id: chatId, message_id: Number(msgId), text: clip(text) }),
+    del: (chatId, msgId) => callApi(token, "deleteMessage", { chat_id: chatId, message_id: Number(msgId) }),
+  };
+}
+
+/**
  * Read-access gate for the `fetch_history` tool, Telegram side: resolves if
  * `sessionKey` may read `chatId`'s message_log, rejects otherwise. Wired by
  * start.ts to onCanAccessChat — the SAME gate as the reply egress (a lane may

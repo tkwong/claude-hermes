@@ -756,6 +756,7 @@ export async function start(args: string[] = []) {
       brokerTelegramProgress,
       brokerTelegramSendTyping,
       clearTelegramStatus,
+      telegramFeedTransport,
     } = await import("./telegram-egress");
     const { startTelegramGateway } = await import("./telegram");
 
@@ -841,6 +842,7 @@ export async function start(args: string[] = []) {
     // Uses the same REST primitives as brokerProgress (POST/PATCH/DELETE via the
     // discordStatusTransport helper) so no new Discord surface is introduced.
     const statusTransport = discordStatusTransport(currentSettings.discord.token ?? "");
+    const tgFeedTx = telegramFeedTransport(currentSettings.telegram.token ?? "");
     const statusPoster = makeStatusPoster({
       now: () => Date.now(),
       debounceMs: 2500,
@@ -852,21 +854,39 @@ export async function start(args: string[] = []) {
     // (NOT makeStatusPoster — its first call only arms a debounce, which would
     // swallow a single-tool turn). Own message id map, separate from statusPoster
     // and brokerStatusMsg.
-    const feedMsg = new Map<string, string>();
-    async function feedStatus(chatId: string, text: string): Promise<void> {
-      const id = feedMsg.get(chatId);
+    // Unified feed transport per source — Discord uses the REST status helper,
+    // Telegram its sendMessage/editMessageText. The feed keeps its OWN message
+    // (separate from statusPoster / brokerTelegramProgress), and remembers each
+    // chat's source so feedClear deletes via the right API.
+    const feedTx = {
+      discord: {
+        post: (c: string, t: string) => statusTransport.postMessage(c, t).then((r) => r.id),
+        edit: (c: string, id: string, t: string) => statusTransport.patchMessage(c, id, t),
+        del: (c: string, id: string) => statusTransport.deleteMessage(c, id),
+      },
+      telegram: { post: tgFeedTx.post, edit: tgFeedTx.edit, del: tgFeedTx.del },
+    };
+    const feedFor = (source: MessageSource) =>
+      egressTarget(source) === "telegram" ? feedTx.telegram : feedTx.discord;
+    const feedMsg = new Map<string, { id: string; source: MessageSource }>();
+    async function feedStatus(chatId: string, text: string, source: MessageSource): Promise<void> {
+      const tx = feedFor(source);
+      const entry = feedMsg.get(chatId);
       try {
-        if (id) await statusTransport.patchMessage(chatId, id, text);
-        else feedMsg.set(chatId, (await statusTransport.postMessage(chatId, text)).id);
+        if (entry) await tx.edit(chatId, entry.id, text);
+        else feedMsg.set(chatId, { id: await tx.post(chatId, text), source });
       } catch { feedMsg.delete(chatId); } // lost the message → forget it; next post re-creates
     }
     async function feedClear(chatId: string): Promise<void> {
-      const id = feedMsg.get(chatId);
+      const entry = feedMsg.get(chatId);
       feedMsg.delete(chatId);
-      if (id) await statusTransport.deleteMessage(chatId, id).catch(() => {});
+      if (entry) await feedFor(entry.source).del(chatId, entry.id).catch(() => {});
     }
     const streamWatchers = new Map<string, ActivityWatcher>();
-    const streamSet = new Set(currentSettings.discord.streamChannels ?? []);
+    const streamSet = new Set([
+      ...(currentSettings.discord.streamChannels ?? []),
+      ...(currentSettings.telegram.streamChannels ?? []),
+    ]);
     const streamKeyFor = (chatId: string): boolean => streamSet.has(chatId);
     function disarmFeed(chatId: string): void {
       streamWatchers.get(chatId)?.stop();
@@ -876,12 +896,15 @@ export async function start(args: string[] = []) {
     function armFeed(sessionKey: string, chatId: string): void {
       if (!streamKeyFor(chatId)) return;
       if (!supervisor.get(sessionKey)) return;
+      const source = latestChatSource(inboxDb, sessionKey, chatId);
       streamWatchers.set(chatId, watchTranscriptActivity({
         readActivity: () => {
           const pane = supervisor.capturePane(sessionKey);
           return pane ? parsePaneStatus(pane) : null;
         },
-        postActivity: (t) => void feedStatus(chatId, t),
+        postActivity: (t) => void feedStatus(chatId, t, source),
+        // Telegram editMessageText is flood-limited tighter than Discord → poll slower.
+        pollMs: egressTarget(source) === "telegram" ? 5000 : 3000,
       }));
     }
     const supervisor = createSessionSupervisor({
