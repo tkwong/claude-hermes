@@ -366,8 +366,15 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
       forwardToDiscord: raw.heartbeat?.forwardToDiscord === true,
     },
     telegram: {
-      token: raw.telegram?.token ?? "",
-      allowedUserIds: raw.telegram?.allowedUserIds ?? [],
+      // #91: trim (a trailing newline from a keychain copy-paste silently breaks
+      // every Bot API URL) and coerce ids (string entries in settings.json
+      // otherwise fail the === allowlist check → silent inbound mute).
+      token: typeof raw.telegram?.token === "string" ? raw.telegram.token.trim() : "",
+      allowedUserIds: Array.isArray(raw.telegram?.allowedUserIds)
+        ? raw.telegram.allowedUserIds
+            .map((v: unknown) => Number(v))
+            .filter((n: number) => Number.isFinite(n))
+        : [],
       groupDirectories:
         raw.telegram?.groupDirectories && typeof raw.telegram.groupDirectories === "object"
           ? Object.fromEntries(

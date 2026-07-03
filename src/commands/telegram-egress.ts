@@ -278,6 +278,19 @@ async function sendDocumentToChat(token: string, chatId: string, filePath: strin
   }
 }
 
+/**
+ * Resolve a Telegram reply-target message id from either a bare numeric id or
+ * the inbox composite form `tg:<chat_id>:<message_id>`. #88: meta.message_id is
+ * stamped composite, so `Number(replyTo)` was NaN for every broker reply —
+ * quote-replies and `[react:]` reactions were silently dropped.
+ */
+export function parseTelegramMsgId(replyTo: string | undefined): number | undefined {
+  if (replyTo === undefined) return undefined;
+  const raw = replyTo.startsWith("tg:") ? replyTo.split(":")[2] : replyTo;
+  const n = Number(raw);
+  return Number.isFinite(n) && raw !== "" ? n : undefined;
+}
+
 /** Post `text` in surrogate-safe ≤4096 chunks; `replyTo` rides only the first chunk. */
 async function sendTelegramText(
   token: string,
@@ -285,8 +298,7 @@ async function sendTelegramText(
   text: string,
   replyTo?: string,
 ): Promise<void> {
-  const replyMsgId =
-    replyTo !== undefined && Number.isFinite(Number(replyTo)) ? Number(replyTo) : undefined;
+  const replyMsgId = parseTelegramMsgId(replyTo);
   const chunks = chunkTelegramText(text);
   for (let i = 0; i < chunks.length; i++) {
     const body: Record<string, unknown> = { chat_id: chatId, text: chunks[i] };
@@ -322,8 +334,8 @@ export async function brokerTelegramReply(
   // React to the replied-to message (best-effort — TG only allows reactions on
   // an existing message, and only a subset of emoji; a failure just drops it).
   if (reactionEmoji && replyTo) {
-    const replyMsgId = Number(replyTo);
-    if (Number.isFinite(replyMsgId)) {
+    const replyMsgId = parseTelegramMsgId(replyTo); // #88: composite-aware
+    if (replyMsgId !== undefined) {
       await callApi(token, "setMessageReaction", {
         chat_id: chatId,
         message_id: replyMsgId,

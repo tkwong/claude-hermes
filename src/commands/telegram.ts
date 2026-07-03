@@ -139,11 +139,25 @@ export async function writeOffset(offset: number, cwd?: string): Promise<void> {
 
 const API_BASE = "https://api.telegram.org/bot";
 
-async function callApi<T>(token: string, method: string, body?: Record<string, unknown>): Promise<T> {
+// #68: every gateway call gets an abort deadline. A half-open socket after
+// macOS sleep/wake left the bare fetch waiting on OS TCP timeouts indefinitely —
+// Telegram intake went silently mute with zero log output (telegram-egress.ts
+// already did this; the inbound gateway had no timeout at all). getUpdates
+// long-polls with timeout:30, so its deadline gets a margin on top.
+const CALL_TIMEOUT_MS = 15_000;
+const LONG_POLL_TIMEOUT_MS = 45_000;
+
+async function callApi<T>(
+  token: string,
+  method: string,
+  body?: Record<string, unknown>,
+  timeoutMs: number = CALL_TIMEOUT_MS,
+): Promise<T> {
   const res = await fetch(`${API_BASE}${token}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     throw new Error(`Telegram API ${method}: ${res.status} ${res.statusText}`);
@@ -325,6 +339,8 @@ export function telegramMessageToInbound(
     ...(threadId !== undefined ? { thread_id: String(threadId) } : {}),
     cwd,
     source: "telegram",
+    // #69: undecorated user text for the prompt-relay (mirrors DiscordRunContext.rawText).
+    raw: text.trim() || undefined,
   };
 
   return { sessionKey, cwd, content, meta };
@@ -399,6 +415,10 @@ export async function startTelegramGateway(
   process.on("SIGTERM", () => { running = false; });
   process.on("SIGINT", () => { running = false; });
 
+  // #68: exponential backoff on consecutive poll errors (was a fixed 5s cadence
+  // that spammed one identical error line every 5s for entire sleep windows).
+  let pollFailures = 0;
+  let lastPollError = "";
   while (running) {
     try {
       const data = await callApi<{ ok: boolean; result: TelegramUpdate[] }>(
@@ -409,7 +429,13 @@ export async function startTelegramGateway(
           timeout: 30,
           allowed_updates: ["message", "my_chat_member", "callback_query"],
         },
+        LONG_POLL_TIMEOUT_MS,
       );
+      if (pollFailures > 0) {
+        console.log(`[Telegram] Poll recovered after ${pollFailures} failure(s)`);
+        pollFailures = 0;
+        lastPollError = "";
+      }
 
       if (!data.ok || !data.result.length) continue;
 
@@ -486,10 +512,11 @@ export async function startTelegramGateway(
             console.error(
               `[Telegram] broker lane error for ${sessionKey}: ${err instanceof Error ? err.message : err}`,
             );
+            // #66: the row was NOT saved in this branch — don't claim it was.
             await sendMessage(
               config.token,
               msg.chat.id,
-              "⚠️ Message saved — will answer when the session recovers.",
+              "⚠️ Temporary intake hiccup — I'll retry this message automatically.",
               msg.message_thread_id,
             ).catch(() => {});
           }
@@ -511,6 +538,16 @@ export async function startTelegramGateway(
         if (allPersisted) {
           offset = candidateOffset;
           await writeOffset(offset, workCwd);
+        } else {
+          // B2: a message in THIS update failed to persist. STOP processing the
+          // rest of the batch. If we continued and a LATER update succeeded, its
+          // writeOffset would advance PAST this failed update — and Telegram never
+          // re-delivers an update_id below the offset, so the message is lost
+          // forever (while the user was told "⚠️ saved"). Breaking leaves the
+          // offset un-advanced; the next poll re-delivers from here and the inbox
+          // message_id UNIQUE dedup turns replayed already-persisted rows into
+          // no-ops.
+          break;
         }
       }
     } catch (err) {

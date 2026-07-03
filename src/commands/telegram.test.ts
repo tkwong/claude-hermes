@@ -137,6 +137,66 @@ describe("getUpdates offset durability", () => {
     expect(persistedOffset).toBe(0);
   });
 
+  // B2 regression: a batch [U1000 (fails to persist), U1001 (succeeds)] must NOT
+  // let U1001's success advance the offset past the failed U1000. Telegram never
+  // re-delivers an update_id below the offset, so advancing past U1000 loses it
+  // forever (and the user was told "⚠️ saved"). The existing tests only cover
+  // single-update batches, which is why this slipped.
+  test("offset does NOT advance past a failed update when a LATER update in the same batch succeeds", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+    };
+
+    const updates = [
+      {
+        update_id: 1000,
+        message: {
+          message_id: 55,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "first (will fail to persist)",
+        },
+      },
+      {
+        update_id: 1001,
+        message: {
+          message_id: 56,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "second (would persist)",
+        },
+      },
+    ];
+
+    globalThis.fetch = makeMockFetch(updates) as typeof fetch;
+
+    // First update's push throws; a LATER update in the SAME batch would succeed.
+    let calls = 0;
+    const sendInbound = async () => {
+      calls++;
+      if (calls === 1) throw new Error("DB insert failed: disk full");
+      return { seq: 7, inserted: true };
+    };
+
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+
+    const offsetPath = join(tempDir, ".claude", "hermes", "telegram-offset.json");
+    let persistedOffset = 0;
+    try {
+      const raw = await readFile(offsetPath, "utf8");
+      const parsed = JSON.parse(raw) as { offset?: unknown };
+      persistedOffset = typeof parsed.offset === "number" ? parsed.offset : 0;
+    } catch {
+      persistedOffset = 0;
+    }
+
+    // Must NOT have advanced to 1002 (U1001 + 1). Breaking the batch loop on the
+    // first failure leaves the offset un-advanced so the next poll re-delivers.
+    expect(persistedOffset).toBe(0);
+  });
+
   test("offset IS advanced when sendInbound returns inserted:false (dedup — durably handled)", async () => {
     const config: TelegramGatewayConfig = {
       token: "fake-token",
