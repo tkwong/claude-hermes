@@ -53,6 +53,14 @@ export interface InboxMeta {
    * value as "discord" — use metaSource().
    */
   source?: MessageSource;
+  /**
+   * The user's UNDECORATED message text (no `[Discord from …]` header, no
+   * `Message:` prefix, no reply-marker/attachment lines). The prompt-relay
+   * types THIS into a wedged lane's pane — relaying the decorated `content`
+   * would smash multi-line scaffolding into a TUI prompt as keystrokes (#69).
+   * Absent on rows persisted before this field existed → relay is skipped.
+   */
+  raw?: string;
 }
 
 /** Read an InboxMeta's source, defaulting a legacy (sourceless) row to discord. */

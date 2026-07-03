@@ -8,7 +8,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -159,17 +159,27 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(joined).toContain("--channels");
     expect(joined).toContain("plugin:discord@claude-plugins-official");
     expect(joined).toContain("--dangerously-skip-permissions");
-    // The channel only spawns if the plugin is enabled in the lane scope, so the
-    // launch must enable it per-lane via --settings (not user/project settings).
+    // #59: the settings JSON + no-TTY doctrine go as FILE PATHS (argv previously
+    // exposed the full multi-KB prompt in `ps` for every lane). The argv carries
+    // the paths; the CONTENT lives in the files next to the broker sock.
     expect(joined).toContain("--settings");
-    expect(joined).toContain("enabledPlugins");
-    expect(joined).toContain('"discord@claude-plugins-official":true');
+    expect(joined).toContain("lane-settings.json");
+    expect(joined).toContain("--append-system-prompt-file");
+    expect(joined).toContain("lane-append-prompt.txt");
+    expect(joined).not.toContain("enabledPlugins"); // content must NOT be inline argv
+    const settingsFile = JSON.parse(readFileSync(join(dir, "lane-settings.json"), "utf8"));
+    // The channel only spawns if the plugin is enabled in the lane scope, so the
+    // launch must enable it per-lane via the settings file (not user/project settings).
+    expect(settingsFile.enabledPlugins["discord@claude-plugins-official"]).toBe(true);
     // The lane MUST pin the line-based renderer ("tui":"default"). A no-TTY lane
     // that falls through to Claude Code's fullscreen-renderer upsell prompt
     // ("Try the new fullscreen renderer? 1.Yes 2.Not now") wedges forever — nobody
     // can answer it. "default" is also scrape-safe (no alternate-screen buffer),
     // so capture-pane keeps working. Regression guard for the 2026-06-24 wedge.
-    expect(joined).toContain('"tui":"default"');
+    expect(settingsFile.tui).toBe("default");
+    // #60: lanes must never auto-update at spawn (the 2026-07-03 boot stall) —
+    // the pane env gets DISABLE_AUTOUPDATER via tmux -e.
+    expect(args).toContain("DISABLE_AUTOUPDATER=1");
     // HERMES_* MUST be injected via tmux `-e` so the pane (not just the tmux
     // client) inherits them — otherwise the shim falls back to POC mode.
     expect(args).toContain("-e");
@@ -1004,11 +1014,13 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("lane prompt carries the reply-SLA cadence belt", async () => {
+  test("lane prompt carries the reply-SLA cadence belt (in the prompt FILE, not argv)", async () => {
     const { sup, calls } = makeSup();
     await sup.ensureSession("workspace:cad", "/tmp/projA");
     const joined = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
-    expect(joined).toContain("every ~4 min");
+    expect(joined).toContain("--append-system-prompt-file"); // #59: path, not content
+    expect(joined).not.toContain("every ~4 min");            // content must NOT be in ps
+    expect(readFileSync(join(dir, "lane-append-prompt.txt"), "utf8")).toContain("every ~4 min");
   });
 
   test("compareVersionDirs sorts numerically (10.0.0 > 9.0.0), ascending for Array.sort", () => {
@@ -1094,7 +1106,7 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: sends digit key without Enter, clears relayPending", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
     });
     await sup.ensureSession("workspace:sk1", "/tmp/p");
     sup.markPong("workspace:sk1");
@@ -1110,7 +1122,7 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: sends key with Enter when enter=true", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
     });
     await sup.ensureSession("workspace:sk2", "/tmp/p");
     sup.markPong("workspace:sk2");
@@ -1125,7 +1137,7 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: empty keys + enter=true sends only Enter (no -l)", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
     });
     await sup.ensureSession("workspace:sk3", "/tmp/p");
     sup.markPong("workspace:sk3");
@@ -1140,7 +1152,7 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: returns false for unknown session, non-live lane, or no relayPending", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => sent.push({ keys, enter: opts.enter }),
+      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
     });
 
     // Unknown session.
@@ -1251,6 +1263,133 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("#70: tryRelayInbound refuses a row created BEFORE the relay was armed (hello-replay guard)", async () => {
+    const { sup, calls } = makeSup();
+    await sup.ensureSession("workspace:rg", "/tmp/p");
+    sup.markPong("workspace:rg");
+    const e = sup.get("workspace:rg")!;
+    e.relayPending = { since: 1000, promptTail: "Trust? (y/n)" };
+    // A replayed row (the lane's own owed question) predates the arming → refuse.
+    expect(sup.tryRelayInbound("workspace:rg", "what is the plan?", 500)).toBe(false);
+    expect(sup.get("workspace:rg")?.relayPending).toBeDefined(); // still armed
+    expect(calls.some((c) => c.args[0] === "send-keys")).toBe(false);
+    // A row created after arming IS the human's answer.
+    expect(sup.tryRelayInbound("workspace:rg", "y", 2000)).toBe(true);
+    expect(sup.get("workspace:rg")?.relayPending).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  test("#69: a single digit relayed into a NUMBERED menu is sent WITHOUT Enter", async () => {
+    const sent: Array<{ keys: string; enter: boolean }> = [];
+    const { sup } = makeSup({ sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); } });
+    await sup.ensureSession("workspace:nm", "/tmp/p");
+    sup.markPong("workspace:nm");
+    const e = sup.get("workspace:nm")!;
+    e.relayPending = { since: 1, promptTail: "❯ 1. Yes  2. No", numbered: true };
+    expect(sup.tryRelayInbound("workspace:nm", "2", 999_999)).toBe(true);
+    expect(sent).toEqual([{ keys: "2", enter: false }]); // digit self-confirms
+    // Non-digit text into a numbered prompt still gets Enter (free-text answer).
+    e.relayPending = { since: 1, promptTail: "❯ 1. Yes  2. No", numbered: true };
+    expect(sup.tryRelayInbound("workspace:nm", "yes please", 999_999)).toBe(true);
+    expect(sent[sent.length - 1]).toEqual({ keys: "yes please", enter: true });
+    await sup.shutdown();
+  });
+
+  test("#75: a failed send-keys keeps the relay armed and returns false (row must not close)", async () => {
+    const { sup } = makeSup({ sendKeys: () => false }); // tmux layer fails
+    await sup.ensureSession("workspace:sf", "/tmp/p");
+    sup.markPong("workspace:sf");
+    const e = sup.get("workspace:sf")!;
+    e.relayPending = { since: 1, promptTail: "Trust? (y/n)" };
+    expect(sup.tryRelayInbound("workspace:sf", "y", 999_999)).toBe(false);
+    expect(sup.get("workspace:sf")?.relayPending).toBeDefined(); // armed for retry
+    e.relayPending = { since: 1, promptTail: "❯ 1. Yes" };
+    expect(sup.relaySelectorKeys("workspace:sf", "1", false)).toBe(false);
+    expect(sup.get("workspace:sf")?.relayPending).toBeDefined();
+    await sup.shutdown();
+  });
+
+  test("#76: SLA breach with a live pane status line (busy) defers instead of recycling", async () => {
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      replySlaMs: 300_000,
+      staleLanePongMs: 90_000_000, // pong wedge out of the way
+      transcriptMtimeMs: () => txFrozen, // transcript stale
+      oldestUnansweredAt: () => 9_000_000, // owed since the start
+      capturePaneText: () => "✶ Cogitating… (7m 12s · ↓ 40k tokens)\n○ general-purpose Long build 6m 2s · ↓ 300k tokens\n❯ ",
+    });
+    await sup.ensureSession("workspace:busy", "/tmp/p");
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    for (let i = 0; i < 14; i++) {
+      clock += 30_000;
+      sup.markPong("workspace:busy");
+      await sup.sweep();
+    }
+    // 7 minutes past the SLA with a busy pane → NO recycle.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    await sup.shutdown();
+  });
+
+  test("#71: an expired relay on a lane that no longer owes a reply is disarmed WITHOUT recycle", async () => {
+    let clock = 9_000_000;
+    let owed: number | null = null; // breach already lapsed (claude answered late)
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      replySlaMs: 300_000,
+      relayBoundMs: 600_000,
+      staleLanePongMs: 90_000_000,
+      transcriptMtimeMs: () => clock, // transcript fresh → no breach
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => "",
+    });
+    await sup.ensureSession("workspace:lapse", "/tmp/p");
+    sup.markPong("workspace:lapse");
+    const e = sup.get("workspace:lapse")!;
+    e.relayPending = { since: clock, promptTail: "❯ 1. Yes" };
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    clock += 700_000; // past relayBoundMs
+    sup.markPong("workspace:lapse");
+    await sup.sweep();
+    expect(sup.get("workspace:lapse")?.relayPending).toBeUndefined(); // disarmed (old code leaked it forever)
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore); // no recycle
+    await sup.shutdown();
+  });
+
+  test("#80: sweep kills an OUR-sock hermes-* tmux that is not in the registry; leaves peers alone", async () => {
+    const sockPath = join(dir, "broker.sock");
+    const kills: string[] = [];
+    const orphanOurs = "hermes-workspace-ghost1-abcdef12";
+    const orphanPeer = "hermes-workspace-peer99-deadbee1";
+    const spawn = (bin: string, args: string[]): TmuxResult => {
+      void bin;
+      if (args[0] === "list-sessions") {
+        return { status: 0, stdout: `${orphanOurs}\n${orphanPeer}\nnot-hermes\n`, stderr: "" };
+      }
+      if (args[0] === "show-environment") {
+        const target = args[args.indexOf("-t") + 1];
+        const sock = target === orphanOurs ? sockPath : "/tmp/other-daemon/broker.sock";
+        return { status: 0, stdout: `HERMES_BROKER_SOCK=${sock}\n`, stderr: "" };
+      }
+      if (args[0] === "kill-session") {
+        kills.push(args[args.indexOf("-t") + 1]);
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    const sup = createSessionSupervisor({
+      sockPath,
+      registryPath,
+      spawn,
+      sweepIntervalMs: 0,
+    });
+    await sup.sweep();
+    expect(kills).toContain(orphanOurs);      // ours + unlisted → killed
+    expect(kills).not.toContain(orphanPeer);  // another daemon's sock → untouched
+    await sup.shutdown();
+  });
+
   test("recycleSession clears a stale relayPending (no relay mis-fire after a competing recycle)", async () => {
     const { sup } = makeSup();
     await sup.ensureSession("workspace:rc", "/tmp/p");
@@ -1340,4 +1479,66 @@ test("parseSelectorOptions: invariant — every numbered option in fixture-1 has
   for (const opt of result!.options) {
     expect(opt.enter).toBe(false);
   }
+});
+
+test("#74: chat noise with its own numbered list above a real ❯ selector — buttons come from the cursor block", () => {
+  const pane = [
+    "Here are your options going forward:",
+    "1. Refactor the parser",
+    "2. Add a test harness",
+    "3. Ship as-is",
+    "",
+    "Do you want to proceed?",
+    "❯ 1. Yes",
+    "  2. Not now",
+    "Enter to confirm · Esc to cancel",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options).toHaveLength(2); // NOT the 3-item chat list
+  expect(result!.options[0].label).toBe("Yes");
+  expect(result!.options[1].label).toBe("Not now");
+});
+
+test("#74: stale 'press Enter to continue' in prose ABOVE the tail cannot hijack a bottom numbered selector", () => {
+  const filler = Array.from({ length: 15 }, (_, i) => `log line ${i}`);
+  const pane = [
+    "the installer said press Enter to continue, which I did",
+    ...filler,
+    "Pick one:",
+    "1. Alpha",
+    "2. Beta",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options.map((o) => o.label)).toEqual(["Alpha", "Beta"]);
+});
+
+test("#74: without a cursor, the LAST numbered run wins (selector renders at the pane bottom)", () => {
+  const pane = [
+    "1. an old list in chat",
+    "2. that scrolled past",
+    "some prose in between breaking the run",
+    "1. Yes",
+    "2. Not now",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options.map((o) => o.label)).toEqual(["Yes", "Not now"]);
+});
+
+test("#74/#8: bordered dialog lines (│ ❯ 1. Yes │) parse as options", () => {
+  const pane = [
+    "╭──────────────────────────────╮",
+    "│ Do you trust this folder?    │",
+    "│ ❯ 1. Yes, proceed            │",
+    "│   2. No, exit                │",
+    "╰──────────────────────────────╯",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.options).toHaveLength(2);
+  expect(result!.options[0]).toEqual({ label: "Yes, proceed", keys: "1", enter: false });
+  expect(result!.options[1]).toEqual({ label: "No, exit", keys: "2", enter: false });
+  expect(result!.prompt).toContain("Do you trust this folder?");
 });

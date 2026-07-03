@@ -1,46 +1,17 @@
 // src/broker/transcript-activity.ts
-import { openSync, fstatSync, readSync, closeSync } from "node:fs";
-import { basename } from "node:path";
 
-const TAIL_BYTES = 64 * 1024;
-
-/** Read the last ~64KB of a (possibly huge-lined) file as text, or null. */
-function readTail(path: string): string | null {
-  let fd: number | null = null;
-  try {
-    fd = openSync(path, "r");
-    const size = fstatSync(fd).size;
-    const start = Math.max(0, size - TAIL_BYTES);
-    const len = size - start;
-    if (len <= 0) return "";
-    const buf = Buffer.allocUnsafe(len);
-    readSync(fd, buf, 0, len, start);
-    return buf.toString("utf8");
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) try { closeSync(fd); } catch { /* ignore */ }
-  }
-}
-
-/** Most-recent assistant tool_use as a short label, or null. */
-export function extractLastToolActivity(transcriptPath: string): string | null {
-  const tail = readTail(transcriptPath);
-  if (!tail) return null;
-  // Walk lines newest→oldest; the first complete assistant line with a tool_use wins.
-  const lines = tail.split("\n").filter((l) => l.trim());
-  for (let i = lines.length - 1; i >= 0; i--) {
-    let e: { type?: string; message?: { content?: Array<{ type?: string; name?: string; input?: Record<string, unknown> }> } };
-    try { e = JSON.parse(lines[i]); } catch { continue; } // a partial first line (tail cut mid-line) — skip
-    if (e.type !== "assistant" || !Array.isArray(e.message?.content)) continue;
-    const tu = e.message!.content!.filter((b) => b?.type === "tool_use").at(-1);
-    if (!tu?.name) continue;
-    const name = tu.name.replace(/^mcp__[^_]+(?:_[^_]+)*__/, ""); // strip mcp__<server>__
-    const fp = tu.input?.file_path;
-    if (typeof fp === "string" && fp) return `${name} ${basename(fp)}`;
-    return name;
-  }
-  return null;
+/**
+ * Truncate to at most `max` UTF-16 code units without splitting a surrogate
+ * pair at the boundary (a split pair is a lone surrogate — Telegram rejects it
+ * with a 400, which would put the feed into a repost loop). Exported for tests.
+ */
+export function truncateSurrogateSafe(s: string, max: number): string {
+  if (s.length <= max) return s;
+  let end = max;
+  const last = s.charCodeAt(end - 1);
+  // High surrogate at the cut point → its low half would be dropped; back off one.
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return s.slice(0, end);
 }
 
 /**
@@ -57,7 +28,11 @@ export function parsePaneStatus(paneText: string): string | null {
   // Match the native Claude Code status line, e.g.:
   //   ✶ Cogitating… (1m 17s · ↓ 4.9k tokens)
   //   ✻ Pondering... (4s)
-  const statusRe = /([A-Z][a-zA-Z]+)(?:…|\.\.\.)\s*\(([^)]*)\)/;
+  //   · Boogieing… (44s · thinking some more)
+  // ANCHORED to a spinner glyph at line start (#82): without the anchor, any
+  // "Word… (parenthetical)" in claude's own streamed prose below the real
+  // status line would win the last-match scan and get posted as bogus status.
+  const statusRe = /^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z][a-zA-Z]+)(?:…|\.\.\.)\s*\(([^)]*)\)/;
 
   // Take the LAST matching line (closest to input box = live one).
   let statusLine: string | null = null;
@@ -73,7 +48,8 @@ export function parsePaneStatus(paneText: string): string | null {
 
   // Collect subagent lines, e.g.:
   //   ○ general-purpose Build /peek 16s · ↓ 65.2k tokens
-  const subRe = /^\s*[○●◯]\s+(.+?)\s+(\d+m\s*\d+s|\d+s)\s*·\s*(.+?)\s*$/;
+  //   ○ general-purpose Long migration 1h 12m · ↓ 900k tokens
+  const subRe = /^\s*[○●◯]\s+(.+?)\s+(\d+h\s*\d+m|\d+m\s*\d+s|\d+h|\d+m|\d+s)\s*·\s*(.+?)\s*$/;
   const subLines: string[] = [];
   for (const line of lines) {
     const m = subRe.exec(line);
@@ -83,7 +59,7 @@ export function parsePaneStatus(paneText: string): string | null {
   }
 
   const result = [statusLine, ...subLines].join("\n");
-  return result.slice(0, 600);
+  return truncateSurrogateSafe(result, 600);
 }
 
 export interface ActivityWatcher { stop: () => void; }

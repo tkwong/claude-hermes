@@ -755,8 +755,11 @@ describe("broker ipc (fake shim)", () => {
   // at a prompt awaiting a human answer, deliverRow must NOT frame the inbound to
   // the shim and MUST markAnsweredThrough the row so it can never replay as a
   // fresh prompt to claude on the next reconnect/recycle (double-delivery guard).
-  test("an inbound for a relay-pending lane is typed (not delivered) and marked answered", async () => {
-    const relayed: Array<{ sk: string; text: string }> = [];
+  // #69: what gets typed is the RAW user text from meta.raw — never the decorated
+  // row content. #70: the row's createdAt is passed so the supervisor can refuse
+  // rows created before the relay was armed.
+  test("an inbound for a relay-pending lane is typed (raw text, not decorated content) and marked answered", async () => {
+    const relayed: Array<{ sk: string; text: string; createdAt: number }> = [];
     const ipc2 = await startBrokerIpc({
       sockPath: join(dir, "relay.sock"),
       inboxDb: db,
@@ -764,20 +767,76 @@ describe("broker ipc (fake shim)", () => {
       ensureSession: async () => {},
       recycleSession: async () => {},
       verifyToken: (_sk, t) => t === token,
-      tryRelayInbound: (sk, text) => { relayed.push({ sk, text }); return true; }, // pretend a relay is armed
+      tryRelayInbound: (sk, text, createdAt) => { relayed.push({ sk, text, createdAt }); return true; }, // pretend a relay is armed
     });
     const shim = new FakeShim(join(dir, "relay.sock"));
     await shim.hello("relayk", token, 5);
     await shim.waitFor((m) => m.type === "hello_ack");
     const before = shim.frames.filter((f) => f.type === "inbound").length;
-    await ipc2.sendInbound("relayk", "my answer", metaFor("relayk", "mA"));
+    await ipc2.sendInbound(
+      "relayk",
+      "[Discord from tester]\nMessage: y",                       // decorated content — must NOT be typed
+      { ...metaFor("relayk", "mA"), raw: "y" },
+    );
     await new Promise((r) => setTimeout(r, 50));
-    expect(relayed).toEqual([{ sk: "relayk", text: "my answer" }]);     // typed, not delivered
+    expect(relayed).toHaveLength(1);
+    expect(relayed[0].sk).toBe("relayk");
+    expect(relayed[0].text).toBe("y");                                    // raw, not decorated (#69)
+    expect(relayed[0].createdAt).toBeGreaterThan(0);                      // arm-time guard input (#70)
     expect(shim.frames.filter((f) => f.type === "inbound").length).toBe(before); // no inbound frame
     const row = getRowByMsgId(db, "mA");
     expect(row?.state).toBe("answered");                                  // double-delivery guard
     shim.close();
     await ipc2.close();
+  });
+
+  // #69 fail-safe: a row with NO meta.raw (pre-#69 rows, synthetic nudges) or a
+  // MULTI-LINE raw must never be typed into a prompt — it delivers normally even
+  // though a relay is armed.
+  test("rows without a single-line meta.raw are delivered, never relayed", async () => {
+    const relayed: string[] = [];
+    const sock3 = join(dir, "relay-noraw.sock");
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock3,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      tryRelayInbound: (_sk, text) => { relayed.push(text); return true; }, // armed for everything
+    });
+    const shim = new FakeShim(sock3);
+    await shim.hello("nrk", token, 6);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    await ipc2.sendInbound("nrk", "decorated, no raw", metaFor("nrk", "nr1"));
+    await ipc2.sendInbound("nrk", "decorated", { ...metaFor("nrk", "nr2"), raw: "line1\nline2" });
+    await shim.waitFor((m) => m.type === "inbound" && m.content === "decorated"); // both delivered
+    expect(relayed).toHaveLength(0);                        // relay seam never consulted with text
+    expect(shim.frames.filter((f) => f.type === "inbound").length).toBe(2);
+    shim.close();
+    await ipc2.close();
+  });
+
+  // #77: a FINAL reply that carries no seq (the reply targeted a different chat
+  // than the inbound, so the shim's per-chat FIFO couldn't resolve one) must still
+  // close the lane's oldest open row — otherwise it replays for 48h and the
+  // reply-SLA recycles a lane that did answer.
+  test("final reply with no seq closes the lane's oldest open row", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("xchat", token, 8);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const rec = await ipc.sendInbound("xchat", "question in chan-A", metaFor("xchat", "xc1"));
+    const inbound = await shim.waitFor((m) => m.type === "inbound");
+    shim.send({ type: "inbound_ack", sessionKey: "xchat", seq: inbound.seq });
+    await ipc.awaitDelivered("xchat", "xc1");
+    expect(getRowByMsgId(db, "xc1")?.state).toBe("delivered");
+
+    // Lane answers INTO A DIFFERENT CHAT → shim sends final reply with NO seq.
+    shim.send({ type: "reply", sessionKey: "xchat", rpcId: "r-x", chat_id: "chan-B", text: "answered elsewhere", final: true });
+    await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "r-x");
+    expect(getRowByMsgId(db, "xc1")?.state).toBe("answered");   // closed despite seq-less final
+    void rec;
+    shim.close();
   });
 
   // fetch_history lets a lane recall its OWN past messages from the message_log.

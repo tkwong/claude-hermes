@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import { getRow, getRowByMsgId, markAnsweredThrough, markDelivered, readMessageLog, recordInbound, replayFor, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { getRow, getRowByMsgId, markAnsweredThrough, markDelivered, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
 export const PING_INTERVAL_MS = 10_000;
@@ -289,8 +289,11 @@ export interface BrokerIpcOptions {
   /**
    * Phase B: if the lane is awaiting a human answer to a wedged prompt, type this
    * inbound into its pane instead of delivering it. Returns true if relayed.
+   * `rowCreatedAt` lets the supervisor refuse rows created BEFORE the relay was
+   * armed — a hello-replay of the lane's own owed question, or a queued older
+   * row, must never be typed into the prompt as if it were the answer (#70).
    */
-  tryRelayInbound?: (sessionKey: string, text: string) => boolean;
+  tryRelayInbound?: (sessionKey: string, text: string, rowCreatedAt: number) => boolean;
   pingIntervalMs?: number;
   maxMissedPongs?: number;
   /** Grace for a socket to authenticate (send a valid hello) before it's reaped. */
@@ -480,13 +483,31 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     deliverRow(conn, sessionKey, row);
   }
 
+  /**
+   * The text the prompt-relay may type into a wedged pane for this row, or null
+   * when the row must NOT be relayed: no undecorated `meta.raw` (pre-#69 rows and
+   * synthetic nudges — relaying the decorated content would smash scaffolding
+   * into the TUI), or a multi-line answer (each embedded newline would land as a
+   * literal keystroke mid-prompt).
+   */
+  function relayTextFor(row: InboxRow): string | null {
+    const raw = parseMeta(row).raw;
+    if (typeof raw !== "string") return null;
+    const text = raw.trim();
+    if (!text || text.includes("\n")) return null;
+    return text;
+  }
+
   /** Write one inbound row to a conn exactly once (per-seq idempotent). */
   function deliverRow(conn: Conn, sessionKey: string, row: InboxRow): void {
     // Phase B: if the lane is sitting at a prompt awaiting a human answer, type
     // this inbound into its pane instead of delivering it as a fresh message —
     // and close the row (a relayed answer never gets an inbound_ack, so it would
     // otherwise replay as a new prompt to claude on the next reconnect/recycle).
-    if (opts.tryRelayInbound?.(sessionKey, row.content)) {
+    // Only the RAW single-line user text is ever typed (#69), and the supervisor
+    // rejects rows created before the relay was armed (#70).
+    const relayText = relayTextFor(row);
+    if (relayText !== null && opts.tryRelayInbound?.(sessionKey, relayText, row.createdAt)) {
       try {
         markAnsweredThrough(db, sessionKey, row.seq);
       } catch (e) {
@@ -702,6 +723,22 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           }
           // Row is closed — its delivery cache entry (if any survived) is dead.
           seqToMsgId.delete(seq);
+        } else if (isFinal) {
+          // Final reply with NO resolvable seq: the reply targeted a different
+          // chat than the inbound (redirect into an existing thread, cross-chat
+          // answer), so the shim's per-chat FIFO couldn't supply one. The lane
+          // has still declared its turn DONE — close its oldest open row, else
+          // it replays on every reconnect for 48h and trips the reply-SLA into
+          // recycling a lane that did answer (#77).
+          try {
+            const open = unansweredSince(db, sessionKey);
+            if (open) {
+              markAnsweredThrough(db, sessionKey, open.seq);
+              seqToMsgId.delete(open.seq);
+            }
+          } catch (e) {
+            logErr(`final-no-seq close for ${sessionKey} failed: ${String(e)}`);
+          }
         }
         safeWrite(c, { type: "reply_ack", sessionKey, rpcId, ok: true, id: "sent" });
       } catch (e) {
@@ -1182,26 +1219,31 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   // any lane that has been silent longer than maxMissedPongs * pingIntervalMs.
   const wedgeThresholdMs = maxMissedPongs * pingIntervalMs;
   let lastBeatAt = now();
+  // Deadline of the post-wake grace window opened by a suspend gap. While within
+  // it the wedge check is SKIPPED but every conn's real lastPongAt is left
+  // untouched — the same non-mutating semantics as the supervisor sweep's
+  // window (sessions.ts). The old approach bumped lastPongAt on every gap, which
+  // on a repeatedly-sleeping notebook masked a dead-but-connected shim forever
+  // (the exact clock-mutation T1a rejected on the sweep side) (#78).
+  let suspendGraceUntil = 0;
   const heartbeat = setInterval(() => {
     const beatNow = now();
     // Suspend grace: a beat that arrives far later than the cadence means the
     // MACHINE slept — every lane's pong timestamp is frozen, not evidence of a
-    // wedge. Bump them all and judge from the next beat (2026-06-12 incident:
-    // laptop sleep mass-recycled all 10 lanes and opened every breaker).
+    // wedge. Open a reconnect window and judge after it passes (2026-06-12
+    // incident: laptop sleep mass-recycled all 10 lanes and opened every breaker).
     const sinceLastBeat = beatNow - lastBeatAt;
     lastBeatAt = beatNow;
     if (sinceLastBeat > pingIntervalMs * 3) {
       logErr(
-        `suspend gap detected (${Math.round(sinceLastBeat / 1000)}s since last heartbeat); granting pong grace to ${conns.size} lane(s)`,
+        `suspend gap detected (${Math.round(sinceLastBeat / 1000)}s since last heartbeat); opening a ${Math.round(wedgeThresholdMs / 1000)}s wedge-grace window for ${conns.size} lane(s)`,
       );
-      for (const conn of conns.values()) {
-        conn.lastPongAt = beatNow;
-      }
+      suspendGraceUntil = beatNow + wedgeThresholdMs;
     }
     for (const [sessionKey, conn] of conns) {
       if (!conn.alive || conn.socket.destroyed) continue;
       const silentMs = beatNow - conn.lastPongAt;
-      if (silentMs > wedgeThresholdMs) {
+      if (silentMs > wedgeThresholdMs && beatNow > suspendGraceUntil) {
         logErr(
           `lane ${sessionKey} silent ${Math.round(silentMs / 1000)}s (> ~${Math.round(
             wedgeThresholdMs / 1000,

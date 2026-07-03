@@ -1,32 +1,11 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { extractLastToolActivity, parsePaneStatus } from "./transcript-activity";
+import { parsePaneStatus, truncateSurrogateSafe } from "./transcript-activity";
 import { watchTranscriptActivity } from "./transcript-activity";
 
 async function waitUntil(pred: () => boolean, timeoutMs = 500): Promise<void> {
   const start = Date.now();
   while (!pred() && Date.now() - start < timeoutMs) await new Promise((r) => setTimeout(r, 5));
 }
-
-function tx(lines: object[]): string {
-  const p = join(mkdtempSync(join(tmpdir(), "hermes-ta-")), "t.jsonl");
-  writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-  return p;
-}
-
-test("extractLastToolActivity returns the last tool_use label, basename for files, stripped mcp prefix", () => {
-  expect(extractLastToolActivity("/no/such/file.jsonl")).toBeNull();
-  const bash = tx([{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "ls", description: "list" } }] } }]);
-  expect(extractLastToolActivity(bash)).toBe("Bash");
-  const read = tx([{ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "hi" }, { type: "tool_use", name: "Read", input: { file_path: "/Users/x/Projects/p/src/sessions.ts" } }] } }]);
-  expect(extractLastToolActivity(read)).toBe("Read sessions.ts");
-  const mcp = tx([{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", name: "mcp__hermes-shim__reply", input: { text: "ok" } }] } }]);
-  expect(extractLastToolActivity(mcp)).toBe("reply");
-  const noTool = tx([{ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }]);
-  expect(extractLastToolActivity(noTool)).toBeNull();
-});
 
 // ── parsePaneStatus ──────────────────────────────────────────────────────────
 
@@ -79,6 +58,54 @@ test("parsePaneStatus: two status lines — returns the last (live) one", () => 
     "❯ ",
   ].join("\n");
   expect(parsePaneStatus(pane)).toBe("✶ Cogitating… (1m 5s · ↓ 3k tokens)");
+});
+
+test("parsePaneStatus: status-shaped CONVERSATION text without a spinner glyph is ignored (#82)", () => {
+  // Claude's own streamed prose below the real status line must not win.
+  const pane = [
+    "✶ Cogitating… (12s)",
+    "The build shows Downloading… (3 files) before it settles.",
+    'and the test fixture contains "Pondering... (8s)" as a plain string',
+    "❯ ",
+  ].join("\n");
+  expect(parsePaneStatus(pane)).toBe("✶ Cogitating… (12s)");
+});
+
+test("parsePaneStatus: pane with ONLY status-shaped prose (no glyph anywhere) → null (#82)", () => {
+  const pane = [
+    "Fetching… (retry 2/4) is what the log said",
+    "❯ ",
+  ].join("\n");
+  expect(parsePaneStatus(pane)).toBeNull();
+});
+
+test("parsePaneStatus: dot spinner variant matches (live pane shape)", () => {
+  expect(parsePaneStatus("· Boogieing… (44s · thinking some more)")).toBe(
+    "✶ Boogieing… (44s · thinking some more)",
+  );
+});
+
+test("parsePaneStatus: subagent running >1h (Nh Nm form) stays in the tree (#82)", () => {
+  const pane = [
+    "✶ Cogitating… (1h 2m · ↓ 4.9k tokens)",
+    "○ general-purpose Long migration 1h 12m · ↓ 900k tokens",
+    "❯ ",
+  ].join("\n");
+  const result = parsePaneStatus(pane);
+  expect(result).toContain("Long migration 1h 12m");
+});
+
+// ── truncateSurrogateSafe ────────────────────────────────────────────────────
+
+test("truncateSurrogateSafe never splits a surrogate pair at the boundary (#82)", () => {
+  const s = "a".repeat(599) + "😀"; // 😀 = surrogate pair straddling index 600
+  const cut = truncateSurrogateSafe(s, 600);
+  expect(cut.length).toBe(599); // dropped the whole pair, not half of it
+  expect(cut).toBe("a".repeat(599));
+  // well-formed check: no lone surrogates
+  expect(() => encodeURIComponent(cut)).not.toThrow();
+  // short strings pass through untouched
+  expect(truncateSurrogateSafe("abc", 600)).toBe("abc");
 });
 
 // ── watchTranscriptActivity ──────────────────────────────────────────────────

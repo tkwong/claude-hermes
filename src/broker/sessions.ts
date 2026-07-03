@@ -28,11 +28,12 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { hermesDir } from "../paths";
+import { parsePaneStatus } from "./transcript-activity";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -98,7 +99,7 @@ export interface SessionEntry {
    * chars of the pane text (for context). After `relayBoundMs` with no answer the
    * sweep falls back to recycling the lane.
    */
-  relayPending?: { since: number; promptTail: string };
+  relayPending?: { since: number; promptTail: string; numbered?: boolean };
 }
 
 /**
@@ -203,8 +204,12 @@ export interface SessionSupervisorOptions {
    * Injectable send-keys executor. In production, defaults to calling the real
    * tmux send-keys subcommands. Tests inject a recorder so they can assert the
    * exact keys (and enter flag) sent without touching a real tmux.
+   * Return false when the tmux layer failed to type (#75) — the relay must then
+   * KEEP its armed state and report failure instead of closing the inbox row on
+   * an answer that never reached the pane. A void return counts as success
+   * (keeps existing test recorders valid).
    */
-  sendKeys?: (tmuxName: string, keys: string, opts: { enter: boolean }) => void;
+  sendKeys?: (tmuxName: string, keys: string, opts: { enter: boolean }) => boolean | void;
   /** Post a language-neutral symbol status to the lane's channel (egress). */
   onStatus?: (sessionKey: string, text: string) => void;
   /**
@@ -326,9 +331,12 @@ export interface SessionSupervisor {
    * an interactive prompt), type `text` into its tmux pane via send-keys and clear
    * the relay flag. Returns true if the answer was typed (ipc must then close the
    * inbox row so it does not replay). Returns false if no relay is pending, the
-   * lane is unknown/not-live, or the tmux is gone.
+   * lane is unknown/not-live, the tmux is gone, the send-keys layer failed (#75),
+   * or `rowCreatedAt` predates the arming (#70: a hello-replay of the lane's own
+   * owed question — or any queued OLDER row — must never be typed into the prompt
+   * as if it were the human's answer).
    */
-  tryRelayInbound(sessionKey: string, text: string): boolean;
+  tryRelayInbound(sessionKey: string, text: string, rowCreatedAt?: number): boolean;
   /**
    * Phase B relay — button-path: send an exact key sequence (and optionally
    * Enter) into the lane's tmux pane and clear the relay flag. Used by the
@@ -485,6 +493,23 @@ function realSpawn(
   };
 }
 
+/**
+ * Build the tmux `send-keys` argv(s) to type `keys` (literal) and optionally send
+ * Enter into a lane's pane. Extracted as a pure function so the argv — in
+ * particular the `--` end-of-options guard that stops a `-`-leading answer from
+ * being parsed as a tmux flag — is unit-testable without a real tmux.
+ */
+export function buildSendKeysArgs(
+  tmuxName: string,
+  keys: string,
+  opts: { enter: boolean },
+): string[][] {
+  const cmds: string[][] = [];
+  if (keys.length > 0) cmds.push(["send-keys", "-t", tmuxName, "-l", keys]);
+  if (opts.enter) cmds.push(["send-keys", "-t", tmuxName, "Enter"]);
+  return cmds;
+}
+
 const SELECTOR_SIGNATURES: RegExp[] = [
   /❯\s*\d+\./,                         // numbered selector cursor
   /Enter to confirm\s*·\s*Esc to cancel/i,
@@ -506,15 +531,29 @@ export interface SelectorOption {
   enter: boolean;
 }
 
-/** Matches a single-digit numbered option line (with or without ❯ cursor). */
-const NUMBERED_OPT_RE = /^[ \t]*❯?[ \t]*([1-9])\.[ \t]+(.+)/;
+/** Matches a single-digit numbered option line (with or without ❯ cursor),
+ *  tolerating box-drawing borders around bordered dialogs (`│ ❯ 1. Yes │`). */
+const NUMBERED_OPT_RE = /^[ \t]*(?:[│┃][ \t]*)?(❯[ \t]*)?([1-9])\.[ \t]+(.+?)[ \t]*[│┃]?[ \t]*$/;
 
 /** Matches separator / box-drawing lines to exclude from the prompt. */
 const SEPARATOR_LINE_RE = /[─-╿]/;
 
+/** How many trailing non-empty pane lines the one-line signatures (press-enter,
+ *  y/n) may match against. A LIVE prompt sits at the pane bottom; matching the
+ *  whole pane let stale prose ("press Enter to continue" quoted in claude's own
+ *  output) hijack a real selector (#74). */
+const SIGNATURE_TAIL_LINES = 12;
+
 /**
  * Parse a captured tmux pane showing a Claude Code selector into a structured
  * option list for rendering as Discord buttons.
+ *
+ * Priority (#74): a ❯-cursor-anchored numbered block is the strongest evidence
+ * and wins outright — claude's own chat output is full of numbered lists, so an
+ * unanchored "first run from 1" scan built buttons out of conversation text.
+ * Without a cursor, the one-line signatures are checked against the pane TAIL
+ * only, then the LAST contiguous numbered run (closest to the input box) is the
+ * fallback.
  *
  * Returns null if no recognisable selector is present.
  * Pure function — no I/O, no side effects.
@@ -522,51 +561,75 @@ const SEPARATOR_LINE_RE = /[─-╿]/;
 export function parseSelectorOptions(
   paneText: string,
 ): { prompt: string; options: SelectorOption[] } | null {
-  // 1. "Press Enter to continue" (case-insensitive) — highest priority
-  if (/press enter to continue/i.test(paneText)) {
-    return {
-      prompt: "Press Enter to continue",
-      options: [{ label: "Continue ⏎", keys: "", enter: true }],
-    };
-  }
-
-  // 2. (y/n) at end of a line
-  const ynLineMatch = paneText.match(/^(.*\(y\/n\)[ \t]*)$/im);
-  if (ynLineMatch) {
-    return {
-      prompt: ynLineMatch[1].trim().slice(0, 300),
-      options: [
-        { label: "Yes", keys: "y", enter: true },
-        { label: "No", keys: "n", enter: true },
-      ],
-    };
-  }
-
-  // 3. Numbered menu — single-digit options 1..9, contiguous from 1
   const lines = paneText.split(/\r?\n/);
-  const optionEntries: Array<{ lineIdx: number; num: number; label: string }> = [];
+  const tailText = lines
+    .filter((l) => l.trim())
+    .slice(-SIGNATURE_TAIL_LINES)
+    .join("\n");
 
+  // Collect every numbered-option-shaped line.
+  const optionEntries: Array<{ lineIdx: number; num: number; label: string; cursor: boolean }> = [];
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(NUMBERED_OPT_RE);
     if (m) {
-      optionEntries.push({ lineIdx: i, num: parseInt(m[1], 10), label: m[2].trim() });
+      optionEntries.push({ lineIdx: i, num: parseInt(m[2], 10), label: m[3].trim(), cursor: Boolean(m[1]) });
     }
   }
 
-  if (optionEntries.length === 0 || optionEntries[0].num !== 1) return null;
+  // 1. Cursor-anchored numbered block: expand around the ❯ entry while numbers
+  //    stay consecutive; valid only if the block reaches down to 1.
+  let block: typeof optionEntries | null = null;
+  const cursorIdx = optionEntries.findIndex((e) => e.cursor);
+  if (cursorIdx >= 0) {
+    let start = cursorIdx;
+    while (start > 0 && optionEntries[start - 1].num === optionEntries[start].num - 1) start--;
+    let end = cursorIdx;
+    while (end + 1 < optionEntries.length && optionEntries[end + 1].num === optionEntries[end].num + 1) end++;
+    const candidate = optionEntries.slice(start, end + 1);
+    if (candidate[0].num === 1) block = candidate;
+  }
 
-  // Keep only entries contiguous from 1
-  const contiguous: typeof optionEntries = [optionEntries[0]];
-  for (let i = 1; i < optionEntries.length; i++) {
-    if (optionEntries[i].num === contiguous[contiguous.length - 1].num + 1) {
-      contiguous.push(optionEntries[i]);
-    } else {
-      break;
+  if (!block) {
+    // 2. "Press Enter to continue" — pane tail only.
+    if (/press enter to continue/i.test(tailText)) {
+      return {
+        prompt: "Press Enter to continue",
+        options: [{ label: "Continue ⏎", keys: "", enter: true }],
+      };
     }
+
+    // 3. (y/n) at end of a line — pane tail only.
+    const ynLineMatch = tailText.match(/^(.*\(y\/n\)[ \t]*)$/im);
+    if (ynLineMatch) {
+      return {
+        prompt: ynLineMatch[1].trim().slice(0, 300),
+        options: [
+          { label: "Yes", keys: "y", enter: true },
+          { label: "No", keys: "n", enter: true },
+        ],
+      };
+    }
+
+    // 4. Fallback: the LAST contiguous run starting at 1 (closest to the input
+    //    box — the real selector renders at the bottom; earlier runs are chat).
+    let run: typeof optionEntries | null = null;
+    let current: typeof optionEntries = [];
+    for (const e of optionEntries) {
+      if (e.num === 1) {
+        current = [e];
+      } else if (current.length > 0 && e.num === current[current.length - 1].num + 1) {
+        current.push(e);
+      } else {
+        current = [];
+      }
+      if (current.length > 0) run = current;
+    }
+    if (!run) return null;
+    block = run;
   }
 
   // Cap at 9 — a digit keypress selects+confirms; never send trailing Enter
-  const capped = contiguous.slice(0, 9);
+  const capped = block.slice(0, 9);
 
   // Numbered options ALWAYS have enter:false — a digit keypress already
   // selects+confirms a Claude Code menu; a trailing Enter would mis-fire.
@@ -576,12 +639,16 @@ export function parseSelectorOptions(
     enter: false,
   }));
 
-  // Extract prompt from lines immediately above the first option
+  // Extract prompt from lines immediately above the first option (strip
+  // box-drawing borders so a bordered dialog's question survives the walk).
   const firstOptIdx = capped[0].lineIdx;
   const optIdxSet = new Set(capped.map((e) => e.lineIdx));
   const promptParts: string[] = [];
   for (let i = firstOptIdx - 1; i >= 0; i--) {
-    const line = lines[i].trim();
+    const line = lines[i]
+      .replace(/^[ \t]*[│┃][ \t]?/, "")
+      .replace(/[ \t]*[│┃][ \t]*$/, "")
+      .trim();
     if (!line || SEPARATOR_LINE_RE.test(line)) break;
     if (optIdxSet.has(i)) continue;
     promptParts.unshift(line);
@@ -767,16 +834,47 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return tmux(["capture-pane", "-p", "-t", tmuxName]).stdout;
   }
 
-  function tmuxSendKeysRaw(tmuxName: string, keys: string, sendOpts: { enter: boolean }): void {
-    // -l = literal (so the text isn't parsed as tmux key names). Skip when
-    // keys is empty (Press-Enter case: only Enter should be sent, no -l call).
-    if (keys.length > 0) tmux(["send-keys", "-t", tmuxName, "-l", keys]);
-    if (sendOpts.enter) tmux(["send-keys", "-t", tmuxName, "Enter"]);
+  function tmuxSendKeysRaw(tmuxName: string, keys: string, sendOpts: { enter: boolean }): boolean {
+    // -l = literal (so the text isn't parsed as tmux key names). `--` terminates
+    // option parsing so an answer starting with '-' isn't read as tmux flags
+    // (#75: "-v" previously made tmux exit 1 while the caller still reported
+    // success). Skip when keys is empty (Press-Enter case: only Enter should be
+    // sent, no -l call). Returns false if any tmux subcommand failed.
+    let ok = true;
+    if (keys.length > 0) ok = tmux(["send-keys", "-t", tmuxName, "-l", "--", keys]).status === 0 && ok;
+    if (sendOpts.enter) ok = tmux(["send-keys", "-t", tmuxName, "Enter"]).status === 0 && ok;
+    return ok;
   }
 
-  function tmuxSendKeys(tmuxName: string, keys: string): void {
-    // Delegate to the injectable send-keys function (always literal+Enter).
-    sendKeysFn(tmuxName, keys, { enter: true });
+  function tmuxSendKeys(tmuxName: string, keys: string, sendOpts: { enter: boolean } = { enter: true }): boolean {
+    // Delegate to the injectable send-keys function. A void return from an
+    // injected recorder counts as success (#75).
+    return sendKeysFn(tmuxName, keys, sendOpts) !== false;
+  }
+
+  /**
+   * Write the lane's static claude argv payloads (per-lane settings JSON + the
+   * no-TTY doctrine) to files next to the broker socket, ONCE per supervisor.
+   * Passing them as file paths keeps the multi-KB prompt out of the process
+   * argv — previously every lane's full system prompt and settings JSON were
+   * world-readable in `ps` (#59). Falls back to inline argv if the write fails.
+   */
+  let laneArgFiles: { settings: string; prompt: string } | null | undefined;
+  function ensureLaneArgFiles(settingsJson: string, promptText: string): { settings: string; prompt: string } | null {
+    if (laneArgFiles !== undefined) return laneArgFiles;
+    try {
+      const dir = dirname(sockPath);
+      mkdirSync(dir, { recursive: true });
+      const settings = join(dir, "lane-settings.json");
+      const prompt = join(dir, "lane-append-prompt.txt");
+      writeFileSync(settings, settingsJson, "utf8");
+      writeFileSync(prompt, promptText, "utf8");
+      laneArgFiles = { settings, prompt };
+    } catch (err) {
+      log(`lane arg-file write failed (${err instanceof Error ? err.message : String(err)}); falling back to inline argv`);
+      laneArgFiles = null;
+    }
+    return laneArgFiles;
   }
 
   /**
@@ -790,6 +888,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       HERMES_BROKER_SOCK: sockPath,
       HERMES_SESSION_KEY: entry.sessionKey,
       HERMES_TOKEN: entry.token,
+      // Lanes are headless daemon children: an auto-update download at spawn
+      // time stalled claude past the connect timeout on 2026-07-03 (232MB
+      // download post-wake → no MCP init → no hello for 5+ min). The operator
+      // updates claude deliberately; lanes pick it up on natural respawn (#60).
+      DISABLE_AUTOUPDATER: "1",
     } as Record<string, string>;
 
     // `claude --channels plugin:<channelPlugin> --dangerously-skip-permissions`
@@ -870,6 +973,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const resumeArgs = sessionExists(entry.cwd, sessionId)
       ? ["--resume", sessionId]
       : ["--session-id", sessionId];
+    // #59: pass the settings JSON + the no-TTY doctrine as FILES so `ps` shows
+    // two short paths instead of a multi-KB prompt wall on every lane.
+    const argFiles = ensureLaneArgFiles(enableSettings, noTtyPrompt);
     const claudeCmd = [
       claudeBin,
       "--channels",
@@ -878,11 +984,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       ...(laneModel ? ["--model", laneModel] : []),
       ...(laneEffort ? ["--effort", laneEffort] : []),
       "--settings",
-      enableSettings,
+      argFiles ? argFiles.settings : enableSettings,
       "--disallowed-tools",
       "AskUserQuestion",
-      "--append-system-prompt",
-      noTtyPrompt,
+      ...(argFiles
+        ? ["--append-system-prompt-file", argFiles.prompt]
+        : ["--append-system-prompt", noTtyPrompt]),
       "--dangerously-skip-permissions",
     ]
       .map(shellQuote)
@@ -910,6 +1017,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         `HERMES_SESSION_KEY=${entry.sessionKey}`,
         "-e",
         `HERMES_TOKEN=${entry.token}`,
+        "-e",
+        "DISABLE_AUTOUPDATER=1",
         claudeCmd,
       ],
       entry.cwd,
@@ -972,6 +1081,28 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   /**
+   * Log the tail of a lane's tmux pane BEFORE a kill destroys it. Every no-hello
+   * recycle previously erased its own evidence (the 2026-07-03 boot-stall took
+   * the exact stall screen with it), making the incident class undiagnosable.
+   * Best-effort: capture failures only log. Minimal slice of #50.
+   */
+  function logPaneEvidence(entry: SessionEntry, context: string): void {
+    try {
+      const pane = capturePaneFn(entry.tmuxName);
+      const tail = pane
+        .split("\n")
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim())
+        .slice(-15)
+        .join("\n");
+      if (tail) log(`${context} — pane tail for ${entry.sessionKey}:\n${tail}`);
+      else log(`${context} — pane empty for ${entry.sessionKey}`);
+    } catch (err) {
+      log(`${context} — pane capture failed for ${entry.sessionKey}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
    * If a freshly-spawned lane hasn't said hello (state still 'spawning') after
    * connectTimeoutMs, treat it as a boot failure: recycle it (automatic →
    * backoff/breaker accounting) so a wedged boot doesn't sit "spawning" forever
@@ -985,6 +1116,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // own watchdog; a promotion to live clears the concern).
       if (!cur || cur.bootAt !== bootedAt || cur.state !== "spawning") return;
       log(`lane ${entry.sessionKey} never connected within ${connectTimeoutMs}ms; recycling`);
+      logPaneEvidence(cur, "connect timeout"); // capture BEFORE the kill (#60)
       void recycleSession(entry.sessionKey, "connect timeout (no hello)").catch(() => undefined);
     }, connectTimeoutMs);
     if (typeof t.unref === "function") t.unref();
@@ -1289,6 +1421,24 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return transcriptMtimeFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
   }
 
+  /** #80: kill hermes-* tmux sessions that carry OUR sock in their env but are
+   *  not in the registry (spawn persisted nowhere → invisible to every other
+   *  mechanism). Best-effort; any tmux failure is a silent no-op. */
+  function sweepOrphanTmux(): void {
+    const r = tmux(["list-sessions", "-F", "#{session_name}"]);
+    if (r.status !== 0) return;
+    const known = new Set(Array.from(registry.values()).map((e) => e.tmuxName));
+    for (const raw of r.stdout.split("\n")) {
+      const name = raw.trim();
+      if (!name || !/^hermes-.+-[0-9a-f]{8}$/.test(name) || known.has(name)) continue;
+      const env = tmux(["show-environment", "-t", name, "HERMES_BROKER_SOCK"]);
+      if (env.status === 0 && env.stdout.trim() === `HERMES_BROKER_SOCK=${sockPath}`) {
+        log(`sweep: killing orphan tmux ${name} (ours, not in registry — leaked spawn)`);
+        tmuxKillSession(name);
+      }
+    }
+  }
+
   /**
    * Low-frequency liveness sweep. The IPC heartbeat can only ping CONNECTED
    * shims, so a lane whose claude/tmux dies while IDLE (no traffic) is invisible
@@ -1342,6 +1492,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       onFleetSilence();
       return;
     }
+    // #80: orphan-tmux sweep. A crash between `tmux new-session` and persist()
+    // (or a swallowed persist failure) leaves a hermes-* lane NO mechanism can
+    // see — a full claude session burning the subscription forever, its shim
+    // reconnect-looping on verifyToken. Enumerate tmux and kill any lane that
+    // carries OUR broker sock in its session env (provably spawned by a broker
+    // for this cwd-hash — a peer daemon's lanes carry a different sock path)
+    // but is absent from the registry.
+    sweepOrphanTmux();
     const pending: Promise<void>[] = [];
     for (const entry of registry.values()) {
       // Idle-reap first: a lane with no user activity for idleReapMs is killed
@@ -1430,6 +1588,23 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           }
           pending.push(recycleSession(entry.sessionKey, "shim wedged — no pong (sweep)").catch(() => undefined));
         }
+        // #71: the relay bound-timeout must be checked UNCONDITIONALLY, not nested
+        // under the breach re-evaluation. If the breach lapses after arming (claude
+        // replied late, transcript freshened) the old nesting made the bound
+        // unreachable forever — a healthy lane kept a stale armed relay that would
+        // silently eat the user's next message (typed into the composer, closed,
+        // never answered).
+        if (entry.relayPending && now() - entry.relayPending.since > relayBoundMs) {
+          entry.relayPending = undefined;
+          const boundOwedAt = oldestUnansweredAt?.(entry.sessionKey) ?? null;
+          if (boundOwedAt !== null && now() - boundOwedAt > replySlaMs) {
+            try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
+            log(`sweep: lane ${entry.sessionKey} relay prompt unanswered; recycling`);
+            pending.push(recycleSession(entry.sessionKey, "relay prompt unanswered (sweep)").catch(() => undefined));
+          } else {
+            log(`sweep: lane ${entry.sessionKey} relay prompt expired but lane no longer owes a reply; disarmed without recycle`);
+          }
+        }
         // Reply-SLA watchdog: a live connected lane that owes a reply (oldest open
         // inbox row older than replySlaMs) AND whose transcript has been silent for
         // that long is wedged in a way the pong-age check can't see (it's connected
@@ -1449,25 +1624,35 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           if (owedAt !== null && now() - owedAt > replySlaMs && txStale > replySlaMs) {
             const owedS = Math.round((now() - owedAt) / 1000);
             if (entry.relayPending) {
-              // already awaiting a human answer — don't re-arm/re-recycle; bound-timeout only
-              if (now() - entry.relayPending.since > relayBoundMs) {
-                entry.relayPending = undefined;
-                try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
-                log(`sweep: lane ${entry.sessionKey} relay prompt unanswered; recycling`);
-                pending.push(recycleSession(entry.sessionKey, "relay prompt unanswered (sweep)").catch(() => undefined));
-              }
+              // already awaiting a human answer within the bound — wait (the
+              // bound-timeout is handled unconditionally above, #71)
             } else {
               const pane = capturePaneFn(entry.tmuxName);
+              const busyStatus = parsePaneStatus(pane);
               if (hasInteractiveSelector(pane)) {
                 const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
-                entry.relayPending = { since: now(), promptTail: tail };
                 const parsed = parseSelectorOptions(pane);
+                entry.relayPending = {
+                  since: now(),
+                  promptTail: tail,
+                  // #69: remember whether the armed prompt is a numbered menu — a
+                  // relayed single-digit answer must then NOT carry a trailing Enter.
+                  numbered: parsed !== null && parsed.options.length > 0 && parsed.options.every((o) => !o.enter),
+                };
                 if (parsed && parsed.options.length > 0 && onPrompt) {
                   try { onPrompt(entry.sessionKey, parsed.prompt || tail, parsed.options, entry.relayPending.since); } catch { /* never crash the sweep */ }
                 } else {
                   try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`); } catch { /* never crash the sweep */ }
                 }
                 log(`sweep: lane ${entry.sessionKey} SLA breach at a prompt (owed ${owedS}s); surfacing + awaiting a human answer`);
+              } else if (busyStatus !== null) {
+                // #76: the pane shows the native "working" status line (spinner /
+                // subagent tree) — the lane is legitimately busy (e.g. blocked on a
+                // long background subagent whose work doesn't touch THIS lane's
+                // transcript). Recycling now would kill an active build (live
+                // false-positive 2026-06-26). Defer; a genuinely wedged lane has no
+                // live status line and still recycles.
+                log(`sweep: lane ${entry.sessionKey} SLA breach but pane shows active work (${busyStatus.split("\n")[0]}); deferring recycle`);
               } else {
                 try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
                 log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling`);
@@ -1484,12 +1669,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         // respawn. The old `!tmuxHasSession` gate left the live-but-hung case stuck
         // "spawning" forever. (The connect-timeout setTimeout watchdog is the primary
         // path; this sweep branch is the backup for when that timer is lost/raced.)
-        const why = tmuxHasSession(entry.tmuxName) ? "cold-start hang (no hello)" : "spawn died";
+        const stillUp = tmuxHasSession(entry.tmuxName);
+        const why = stillUp ? "cold-start hang (no hello)" : "spawn died";
         log(
           `sweep: lane ${entry.sessionKey} spawning ${Math.round(
             (now() - entry.bootAt) / 1000,
           )}s without hello (${why}); recycling`,
         );
+        if (stillUp) logPaneEvidence(entry, "cold-start hang"); // capture BEFORE the kill (#60)
         pending.push(recycleSession(entry.sessionKey, `${why} (sweep)`).catch(() => undefined));
       } else if (entry.state === "backoff" && now() - entry.bootAt >= entry.nextBackoffMs) {
         // A lane stuck in `backoff` (a tmux-layer spawn failure left it here with
@@ -1533,11 +1720,25 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     await writeChain.catch(() => undefined);
   }
 
-  function tryRelayInbound(sessionKey: string, text: string): boolean {
+  function tryRelayInbound(sessionKey: string, text: string, rowCreatedAt?: number): boolean {
     const entry = registry.get(sessionKey);
     if (!entry || !entry.relayPending || entry.state !== "live") return false;
+    // #70: only a row created AFTER the relay was armed can be the human's
+    // answer. A hello-replay re-delivers the lane's own owed question (oldest
+    // seq first) — typing that into the prompt would destroy the question AND
+    // mis-answer the selector. Rows without a createdAt (direct callers/tests)
+    // skip the check; ipc always passes it.
+    if (rowCreatedAt !== undefined && rowCreatedAt <= entry.relayPending.since) return false;
     if (!tmuxHasSession(entry.tmuxName)) return false;
-    tmuxSendKeys(entry.tmuxName, text);
+    // #69: a single digit answered into a NUMBERED menu self-confirms — a
+    // trailing Enter would fire again on whatever screen follows.
+    const digitToMenu = entry.relayPending.numbered === true && /^[1-9]$/.test(text);
+    if (!tmuxSendKeys(entry.tmuxName, text, { enter: !digitToMenu })) {
+      // #75: nothing reached the pane — keep the relay armed so the answer can
+      // be retried; the caller must NOT close the inbox row.
+      log(`relay: send-keys FAILED for ${sessionKey}; keeping relay armed`);
+      return false;
+    }
     entry.relayPending = undefined;
     entry.lastActivityAt = now(); // a relayed answer = activity (keep idle-reap away)
     log(`relay: typed user answer into wedged lane ${sessionKey} (was awaiting a prompt)`);
@@ -1549,7 +1750,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (!entry || !entry.relayPending || entry.state !== "live") return false;
     if (!tmuxHasSession(entry.tmuxName)) return false;
     if (armedAt !== undefined && entry.relayPending.since !== armedAt) return false;
-    sendKeysFn(entry.tmuxName, keys, { enter });
+    if (sendKeysFn(entry.tmuxName, keys, { enter }) === false) {
+      // #75: tmux failed — keep the relay armed rather than pretending success.
+      log(`relay: selector send-keys FAILED for ${sessionKey}; keeping relay armed`);
+      return false;
+    }
     entry.relayPending = undefined;
     entry.lastActivityAt = now();
     log(`relay: sent selector keys ${JSON.stringify(keys)}${enter ? "+Enter" : ""} into ${sessionKey}`);
@@ -1560,7 +1765,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const entry = registry.get(sessionKey);
     if (!entry || entry.state !== "live") return null;
     if (!tmuxHasSession(entry.tmuxName)) return null;
-    return tmuxCapturePane(entry.tmuxName);
+    // Same injectable seam as the SLA branch — /peek and the SLA must never
+    // read different panes for the same lane.
+    return capturePaneFn(entry.tmuxName);
   }
 
   return {
