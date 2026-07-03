@@ -71,26 +71,41 @@ const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeou
 // to `process.exit(1)`; launchd's KeepAlive respawns a clean daemon, whose boot
 // reconcile re-joins threads and re-verifies DMs.
 const DEFAULT_PERSISTENT_FAILURE_THRESHOLD = 12;
+// #61: a wedged pool fails RAPIDLY (every call, seconds apart). Failures spread
+// across a large time gap are a different phenomenon — the machine was asleep
+// with the network down (dark-wake heartbeat forwards, reconcile GETs), where
+// the broker layers grant suspend grace but this counter previously kept
+// accruing until the 12th sleep-window failure FATAL'd a healthy daemon
+// (confirmed 2026-06-26 14:43:06: suspend-gap log + [FATAL] in the same second).
+// A gap above this between consecutive failures restarts the count.
+const REST_FAILURE_GAP_RESET_MS = 120_000;
 let restNetFailures = 0;
+let restLastFailureAt = 0;
 let restWatchdogThreshold = DEFAULT_PERSISTENT_FAILURE_THRESHOLD;
 let restWatchdogHook: ((consecutive: number) => void) | null = null;
 let restWatchdogFired = false;
+let restWatchdogNow: () => number = Date.now;
 
 /** Register the self-recovery hook + (optional) threshold. Called once at boot. */
 export function configureRestWatchdog(opts: {
   threshold?: number;
   onPersistentFailure?: ((consecutive: number) => void) | null;
+  /** Clock injection for deterministic gap-reset tests. */
+  now?: () => number;
 }): void {
   if (opts.threshold !== undefined) restWatchdogThreshold = opts.threshold;
   if (opts.onPersistentFailure !== undefined) restWatchdogHook = opts.onPersistentFailure;
+  if (opts.now !== undefined) restWatchdogNow = opts.now;
 }
 
 /** Reset the watchdog to neutral (counter 0, default threshold, no hook). For tests. */
 export function resetRestWatchdog(): void {
   restNetFailures = 0;
+  restLastFailureAt = 0;
   restWatchdogThreshold = DEFAULT_PERSISTENT_FAILURE_THRESHOLD;
   restWatchdogHook = null;
   restWatchdogFired = false;
+  restWatchdogNow = Date.now;
 }
 
 function reportRestSuccess(): void {
@@ -98,6 +113,13 @@ function reportRestSuccess(): void {
 }
 
 function reportRestNetworkFailure(): void {
+  const t = restWatchdogNow();
+  // #61: "consecutive" means rapid succession. A sleep boundary between failures
+  // (no attempts possible while suspended) must not chain them into one wedge.
+  if (restLastFailureAt > 0 && t - restLastFailureAt > REST_FAILURE_GAP_RESET_MS) {
+    restNetFailures = 0;
+  }
+  restLastFailureAt = t;
   restNetFailures += 1;
   if (restNetFailures >= restWatchdogThreshold && !restWatchdogFired && restWatchdogHook) {
     restWatchdogFired = true;

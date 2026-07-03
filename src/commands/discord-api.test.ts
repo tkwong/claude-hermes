@@ -400,6 +400,41 @@ describe("discordApi — REST watchdog (persistent-failure self-recovery)", () =
     expect(fired).toBe(0); // never 3 consecutive
   });
 
+  // #61: failures separated by a sleep boundary are NOT "consecutive". The
+  // 2026-06-26 false positive: dark-wake network errors spread across hours of
+  // sleep chained up to 12 and FATAL'd a healthy daemon in the same second the
+  // broker layers logged their suspend grace.
+  test("a large time gap between failures restarts the count (machine-sleep grace)", async () => {
+    let fired = 0;
+    let clock = 1_000_000;
+    resetRestWatchdog();
+    configureRestWatchdog({
+      threshold: 3,
+      onPersistentFailure: () => {
+        fired++;
+      },
+      now: () => clock,
+    });
+
+    const fail = async () => {
+      const { fetch, recorded } = makeFakeFetch([new Error("Unable to connect")]);
+      await discordApi("t", "GET", "/x", undefined, {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 0,
+      }).catch(() => {});
+    };
+    await fail();
+    await fail();
+    clock += 20 * 60_000; // the machine slept 20 minutes between failures
+    await fail();          // would have been the 3rd "consecutive" — must restart at 1
+    expect(fired).toBe(0);
+    // Rapid failures with no gap still trip the wedge path unchanged.
+    clock += 1000; await fail();
+    clock += 1000; await fail();
+    expect(fired).toBe(1);
+  });
+
   test("HTTP 4xx does NOT count as a network failure (connection works)", async () => {
     let fired = 0;
     resetRestWatchdog();

@@ -4,6 +4,7 @@ import { resetSession, peekSession } from "../sessions";
 import { listThreadSessions, removeThreadSession, peekThreadSession } from "../sessionManager";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { transcribeAudioToText } from "../whisper";
 import { resolveSkillPrompt } from "../skills";
@@ -383,6 +384,13 @@ interface RelayButtonSpec {
 
 export const pendingRelayButtons = new Map<string, RelayButtonSpec>();
 let relayButtonCounter = 0;
+// #73: button custom_ids must be unique ACROSS daemon restarts. Button messages
+// persist in channel history, but the counter restarts at 0 every boot — a click
+// on yesterday's still-visible `relay:0` resolved to whatever spec the CURRENT
+// process registered under `relay:0` (a different lane/prompt), and the armed-id
+// guard passed by construction because it validated the wrong spec. A per-boot
+// random nonce makes stale ids miss the map → the normal "expired" reply.
+const relayButtonBootNonce = randomBytes(4).toString("hex");
 
 /**
  * Build Discord message component rows for a selector prompt. Pure — no I/O,
@@ -404,7 +412,7 @@ export function buildSelectorButtons(
   let rowButtons: unknown[] = [];
 
   for (const opt of capped) {
-    const token = `relay:${relayButtonCounter++}`;
+    const token = `relay:${relayButtonBootNonce}:${relayButtonCounter++}`;
     register.push([
       token,
       { sessionKey, keys: opt.keys, enter: opt.enter, label: opt.label, armedAt },
@@ -1510,6 +1518,19 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   // Ignore bot messages
   if (message.author.bot) return;
 
+  // #62: only DEFAULT (0) and REPLY (19) messages are user content. System
+  // messages — THREAD_CREATED (18) in the parent channel, THREAD_STARTER_MESSAGE
+  // (21) inside a new thread — re-carry a message the channel lane is already
+  // answering: on 2026-07-03 one user message spawned TWO lanes (workspace +
+  // thread) that each ran the same expensive turn and both replied.
+  // maybeRedirectThreadedTurn already routes the channel lane's answer into the
+  // new thread; the system-message copy must not start a second turn.
+  const msgType = (message as { type?: number }).type;
+  if (typeof msgType === "number" && msgType !== 0 && msgType !== 19) {
+    debugLog(`Skip system message type=${msgType} channel=${message.channel_id} id=${message.id}`);
+    return;
+  }
+
   const userId = message.author.id;
   const channelId = message.channel_id;
   const isDM = !message.guild_id;
@@ -1917,6 +1938,8 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       messageId: message.id,
       userId,
       user: message.author.username,
+      // #69: the bare text (no decoration) — what the prompt-relay may type.
+      rawText: cleanContent.trim() || undefined,
     });
 
     if (result.exitCode !== 0) {
@@ -2169,8 +2192,11 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         return;
       }
       // Discord content cap is 2000; reserve room for the code fence. Show the TAIL (most recent).
+      // #89: EPHEMERAL (flags 64) — a raw pane can echo env vars/secrets, and an
+      // unmapped channel resolves to the shared default lane, so a public post
+      // would dump another context's terminal into this channel.
       const body = pane.slice(-1900);
-      await respondToInteraction(interaction, { content: "```\n" + body + "\n```" });
+      await respondToInteraction(interaction, { content: "```\n" + body + "\n```", flags: 64 });
       return;
     }
 

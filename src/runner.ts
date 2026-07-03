@@ -753,6 +753,13 @@ export interface DiscordRunContext {
   messageId: string;
   userId?: string;
   user?: string;
+  /**
+   * The user's UNDECORATED message text. Stored as inbox meta.raw so the
+   * prompt-relay can type the bare answer into a wedged pane — relaying the
+   * decorated prompt content typed `[Discord from …]\nMessage: y` into the TUI
+   * as literal keystrokes (#69).
+   */
+  rawText?: string;
 }
 
 async function execClaude(
@@ -794,6 +801,8 @@ async function execClaude(
       ts: new Date().toISOString(),
       thread_id: threadId,
       cwd,
+      // #69: undecorated user text for the prompt-relay (see DiscordRunContext).
+      raw: discordCtx?.rawText,
     };
     try {
       // Persist BEFORE dispatch (UNIQUE de-dup), ensure the lane, push, then
@@ -807,7 +816,15 @@ async function execClaude(
       }
     } catch (e) {
       // Per-session isolation + log-and-keep-serving: never throw out of the lane.
-      console.error(`[${new Date().toLocaleTimeString()}] broker lane error for ${sessionKey}:`, e);
+      // #63: an awaitDelivered timeout is an EXPECTED outcome (shim not up yet →
+      // the saved-ack fallback below fires) — log it as ONE line, not the raw Bun
+      // source-context dump that reads like a broker crash in daemon.log.
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/awaitDelivered timeout/.test(msg)) {
+        console.error(`[${new Date().toLocaleTimeString()}] ${msg} — falling back to saved-ack`);
+      } else {
+        console.error(`[${new Date().toLocaleTimeString()}] broker lane error for ${sessionKey}:`, e);
+      }
       // Return a non-empty stdout so discord.ts bypasses the ack-only sentinel guard
       // and sends the feedback message to the user (typing-then-silence otherwise).
       return {

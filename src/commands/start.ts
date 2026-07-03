@@ -869,15 +869,42 @@ export async function start(args: string[] = []) {
     const feedFor = (source: MessageSource) =>
       egressTarget(source) === "telegram" ? feedTx.telegram : feedTx.discord;
     const feedMsg = new Map<string, { id: string; source: MessageSource }>();
+    // #67: per-chat serialization + generation guard for the feed.
+    //  - inFlight: a watcher tick that fires while the previous post/edit is
+    //    still awaiting (Telegram flood-limit retries can hold one for minutes)
+    //    must be DROPPED, not start a second post — the second resolves as a
+    //    duplicate message the map forgets, orphaned in the channel forever.
+    //  - feedGen: a post that resolves AFTER disarmFeed→feedClear must not
+    //    re-insert a live entry (it would pin a stale status message up forever);
+    //    the generation bump at clear time detects it and deletes the stray.
+    const feedInFlight = new Set<string>();
+    const feedGen = new Map<string, number>();
     async function feedStatus(chatId: string, text: string, source: MessageSource): Promise<void> {
+      if (feedInFlight.has(chatId)) return; // a tick is already posting/editing — skip this one
+      feedInFlight.add(chatId);
+      const gen = feedGen.get(chatId) ?? 0;
       const tx = feedFor(source);
-      const entry = feedMsg.get(chatId);
       try {
-        if (entry) await tx.edit(chatId, entry.id, text);
-        else feedMsg.set(chatId, { id: await tx.post(chatId, text), source });
-      } catch { feedMsg.delete(chatId); } // lost the message → forget it; next post re-creates
+        const entry = feedMsg.get(chatId);
+        if (entry) {
+          await tx.edit(chatId, entry.id, text);
+        } else {
+          const id = await tx.post(chatId, text);
+          if ((feedGen.get(chatId) ?? 0) !== gen) {
+            // disarmed while the post was in flight — remove the stray message
+            void tx.del(chatId, id).catch(() => {});
+          } else {
+            feedMsg.set(chatId, { id, source });
+          }
+        }
+      } catch {
+        feedMsg.delete(chatId); // lost the message → forget it; next post re-creates
+      } finally {
+        feedInFlight.delete(chatId);
+      }
     }
     async function feedClear(chatId: string): Promise<void> {
+      feedGen.set(chatId, (feedGen.get(chatId) ?? 0) + 1); // invalidate in-flight posts (#67)
       const entry = feedMsg.get(chatId);
       feedMsg.delete(chatId);
       if (entry) await feedFor(entry.source).del(chatId, entry.id).catch(() => {});
@@ -928,12 +955,19 @@ export async function start(args: string[] = []) {
       onAlert: (sessionKey, msg) => {
         console.error(`[${ts()}] [broker] ALERT ${sessionKey}: ${msg}`);
         // Best-effort operator DM so a breaker-open lane is visible off-box.
+        // Falls back to the Telegram operator when Discord isn't wired (#72:
+        // a TG-only deployment previously got NO alerts at all).
         const token = currentSettings.discord.token;
         const operator = currentSettings.discord.allowedUserIds[0];
         if (token && operator) {
           void sendMessageToUser(token, operator, `⚠️ Hermes broker lane ${sessionKey}: ${msg}`).catch(
             () => {},
           );
+        } else if (telegramSend && currentSettings.telegram.allowedUserIds[0]) {
+          void telegramSend(
+            currentSettings.telegram.allowedUserIds[0],
+            `⚠️ Hermes broker lane ${sessionKey}: ${msg}`,
+          ).catch(() => {});
         }
       },
       // Fleet-IPC watchdog: the whole fleet went silent (sleep/wake or a dead IPC
@@ -964,20 +998,44 @@ export async function start(args: string[] = []) {
       // Reply-SLA: resolve the oldest open inbox row for a session so the supervisor
       // can detect a lane that is live but has gone silent (Task 8 wiring).
       oldestUnansweredAt: (sk) => unansweredSince(inboxDb, sk)?.createdAt ?? null,
-      // Status egress: post a symbol-only status to the lane's channel when the
-      // supervisor detects a wedge or SLA breach. edit-in-place via statusPoster.
+      // Status egress: the supervisor's wedge/SLA notices are RARE ONE-SHOTS, so
+      // they are sent as plain messages, source-routed by the chat's platform:
+      //  - #85: the old statusPoster path swallowed them — its first call per chat
+      //    only ARMS the 2.5s debounce, so a one-shot "⚠️ … reply to answer" or
+      //    "🔄" never posted and the user was never told a prompt was armed.
+      //  - #72: the old path was Discord-hardwired — a Telegram lane's notice
+      //    404'd against discord.com and was swallowed.
       onStatus: (sk, text) => {
         const chatId = latestChatFor(inboxDb, sk);
-        if (chatId) void statusPoster.status(chatId, text).catch(() => {});
+        if (!chatId) return;
+        const src = latestChatSource(inboxDb, sk, chatId);
+        if (egressTarget(src) === "telegram") {
+          if (telegramSend) void telegramSend(Number(chatId), text).catch(() => {});
+        } else if (discordSendToChannel) {
+          void discordSendToChannel(chatId, text).catch(() => {});
+        }
       },
       // Prompt egress: post a structured selector as Discord buttons so the user
-      // can click to answer instead of typing. No-ops when Discord isn't wired
-      // (Telegram-only or not yet initialized) — the SLA branch chose buttons over
-      // the onStatus text path.
+      // can click to answer instead of typing. #72: Telegram lanes (no buttons
+      // wired) get the prompt as TEXT — the relay arms regardless of source, so
+      // an unsurfaced prompt silently eats the user's next message. A failed
+      // Discord button post falls back to the text form for the same reason.
       onPrompt: (sk, promptText, options, armedAt) => {
         const chatId = latestChatFor(inboxDb, sk);
-        if (chatId && discordPostButtons) {
-          void discordPostButtons(chatId, sk, promptText, options, armedAt).catch(() => {});
+        if (!chatId) return;
+        const src = latestChatSource(inboxDb, sk, chatId);
+        const textForm =
+          `⚠️ ${promptText}\n` +
+          options.map((o, i) => `${i + 1}. ${o.label}`).join("\n") +
+          "\n— 答我會打返落去 / reply to answer";
+        if (egressTarget(src) === "telegram") {
+          if (telegramSend) void telegramSend(Number(chatId), textForm).catch(() => {});
+        } else if (discordPostButtons) {
+          void discordPostButtons(chatId, sk, promptText, options, armedAt).catch(() => {
+            if (discordSendToChannel) void discordSendToChannel(chatId, textForm).catch(() => {});
+          });
+        } else if (discordSendToChannel) {
+          void discordSendToChannel(chatId, textForm).catch(() => {});
         }
       },
     });
@@ -1073,6 +1131,11 @@ export async function start(args: string[] = []) {
         // protected from the reaper exactly like a Discord one.
         supervisor.markActivity(sessionKey);
         const source = latestChatSource(inboxDb, sessionKey, chatId);
+        // #65: disarm the activity feed on the FINAL reply for BOTH platforms.
+        // This was Discord-branch-only, so a Telegram stream chat's watcher kept
+        // capture-pane-polling forever and its stale feed message never cleared.
+        // disarmFeed/feedClear are source-aware via feedMsg's stored source.
+        if (final) disarmFeed(chatId);
         if (egressTarget(source) === "telegram") {
           if (final) clearTelegramStatus(chatId);
           try {
@@ -1085,7 +1148,6 @@ export async function start(args: string[] = []) {
           if (final) {
             clearBrokerStatus(chatId);
             void statusPoster.clearFor(chatId).catch(() => {});
-            disarmFeed(chatId);
           }
           try {
             await brokerReply(sessionKey, chatId, text, replyTo, files);
