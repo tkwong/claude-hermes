@@ -44,8 +44,6 @@ export function parsePaneStatus(paneText: string): string | null {
     }
   }
 
-  if (!statusLine) return null;
-
   // Collect subagent lines, e.g.:
   //   ○ general-purpose Build /peek 16s · ↓ 65.2k tokens
   //   ○ general-purpose Long migration 1h 12m · ↓ 900k tokens
@@ -58,7 +56,14 @@ export function parsePaneStatus(paneText: string): string | null {
     }
   }
 
-  const result = [statusLine, ...subLines].join("\n");
+  // Busy if EITHER a main status line OR running subagents are visible. A lane
+  // whose main loop has YIELDED to await a background Agent shows the subagent
+  // tree but NO main status line — it is still legitimately busy (waiting on the
+  // agent), so parsePaneStatus must not report idle. This is the #64 gap: the
+  // reply-SLA read null here and recycle-killed a lane's in-flight subagent.
+  if (!statusLine && subLines.length === 0) return null;
+
+  const result = [statusLine, ...subLines].filter(Boolean).join("\n");
   return truncateSurrogateSafe(result, 600);
 }
 

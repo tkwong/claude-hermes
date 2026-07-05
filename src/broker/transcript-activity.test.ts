@@ -95,6 +95,25 @@ test("parsePaneStatus: subagent running >1h (Nh Nm form) stays in the tree (#82)
   expect(result).toContain("Long migration 1h 12m");
 });
 
+test("parsePaneStatus: subagents running with NO main status line → busy, not null (#64 SLA gap)", () => {
+  // A lane whose main loop has YIELDED to await a background Agent shows the
+  // subagent tree but NO "✶ Verb… (elapsed)" main status line. It is still busy
+  // (waiting on the agent), not wedged — the reply-SLA must treat it as busy
+  // (this is exactly the gap that let the SLA recycle-kill a #64-fix subagent
+  // 2026-07-05: parsePaneStatus returned null when only subagents were visible).
+  const pane = [
+    "  ⎿  done reading",
+    "○ general-purpose Reading start.ts feed wiring 59s · ↓ 71.6k tokens",
+    "○ general-purpose Sizing broker source files 43s · ↓ 40.9k tokens",
+    "",
+    "❯ ",
+    "  ⏵⏵ bypass permissions on",
+  ].join("\n");
+  const result = parsePaneStatus(pane);
+  expect(result).not.toBeNull();
+  expect(result).toContain("general-purpose Reading start.ts feed wiring 59s");
+});
+
 // ── truncateSurrogateSafe ────────────────────────────────────────────────────
 
 test("truncateSurrogateSafe never splits a surrogate pair at the boundary (#82)", () => {
