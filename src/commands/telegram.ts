@@ -21,6 +21,7 @@ import { writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { hermesDir } from "../paths";
 import { workspaceKey } from "../router/session-key";
+import { resolveGroupCwd } from "./telegram-egress";
 import type { InboxMeta } from "../broker/inbox";
 import { logMessage } from "../broker/inbox";
 import type { Database } from "bun:sqlite";
@@ -202,6 +203,27 @@ function extractTelegramCommand(text: string): string | null {
   return firstToken.split("@", 1)[0].toLowerCase();
 }
 
+/**
+ * Daemon-control slash-commands. On Discord these are native slash-command
+ * INTERACTIONS handled daemon-side (resetLane / compactCurrentSession / lane
+ * status). Telegram delivers them as plain text, and the pure gateway has no
+ * broker handle — so for now they are intercepted and answered with a truthful
+ * "Discord-only" notice rather than forwarded to the model as a <command-name>
+ * prompt it can only pretend to satisfy (#90). Wiring the real actions needs the
+ * broker supervisor, which lives in start.ts.
+ */
+const TELEGRAM_DAEMON_COMMANDS = new Set(["/reset", "/compact", "/status"]);
+
+/** The reply sent when a daemon-control command is intercepted (#90). */
+export const TELEGRAM_DAEMON_COMMAND_NOTICE =
+  "The /reset, /compact and /status commands aren't supported on Telegram yet — use Discord for those for now.";
+
+/** True if `text`'s leading token is a daemon-control command (/reset /compact /status). */
+export function isTelegramDaemonCommand(text: string): boolean {
+  const cmd = extractTelegramCommand(text);
+  return cmd !== null && TELEGRAM_DAEMON_COMMANDS.has(cmd);
+}
+
 // ---------------------------------------------------------------------------
 // Bot identity (module-level; populated by getMe on startup)
 // ---------------------------------------------------------------------------
@@ -301,17 +323,23 @@ export function telegramMessageToInbound(
 
   if (!isPrivate && !isGroup) return null;
 
+  // #87(b): skip UNMAPPED group messages. Egress (assertTelegramEgressAllowed)
+  // only accepts a group chat_id present in groupDirectories, so an unmapped
+  // group accepted here would run a lane whose every reply is refused — burning
+  // tokens and replaying the row to the 48h cap. A DM (chat_id == user id) is
+  // never a group, so this never blocks DMs.
+  if (isGroup && !config.groupDirectories[chatIdStr]) return null;
+
   const text = getMessageText(message);
   if (!text.trim()) return null;
 
-  // Session lane: group → mapped workspace; DM → daemon cwd.
-  // We resolve the cwd directly from the map (without existsSync) so this
-  // function stays pure and unit-testable. The getUpdates loop delegates
-  // to resolveGroupCwd (which warns + falls back if the dir is missing) for
-  // live runs — but for mapping/testing we honour the configured path.
-  const cwd = isGroup
-    ? (config.groupDirectories[chatIdStr] ?? process.cwd())
-    : process.cwd();
+  // #87(a): resolve the lane cwd through the SAME resolver egress uses
+  // (resolveGroupCwd — existsSync, falling back to the daemon cwd when a mapped
+  // dir is missing). Keying intake on the raw mapped path while egress fell back
+  // to the daemon cwd diverged the sessionKey, so every reply threw the
+  // ownership gate forever. Sharing resolveGroupCwd makes the two keys equal by
+  // construction (a DM's chat_id is never in groupDirectories → daemon cwd).
+  const cwd = resolveGroupCwd(chatIdStr, config.groupDirectories);
   const sessionKey = workspaceKey(cwd);
 
   const label = message.from?.username ?? String(userId);
@@ -471,6 +499,25 @@ export async function startTelegramGateway(
             // every allowlisted-user group message is handled (allowlist still
             // gates WHO via telegramMessageToInbound's isTelegramAllowed).
             if (!_r && !config.respondToAllGroupMessages) continue;
+          }
+
+          // #90: intercept daemon-control slash-commands (/reset /compact /status)
+          // BEFORE they reach the model as a <command-name> prompt it can't honor.
+          // Fail-closed: only reply to an allowlisted user (never a reply oracle
+          // for a stranger). Non-daemon commands fall through and forward as usual.
+          const fromId = msg.from?.id;
+          if (
+            fromId !== undefined &&
+            isTelegramAllowed(fromId, config) &&
+            isTelegramDaemonCommand(getMessageText(msg))
+          ) {
+            await sendMessage(
+              config.token,
+              msg.chat.id,
+              TELEGRAM_DAEMON_COMMAND_NOTICE,
+              msg.message_thread_id,
+            ).catch(() => {});
+            continue;
           }
 
           const mapped = telegramMessageToInbound(msg, config);

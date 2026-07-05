@@ -2,11 +2,17 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { telegramMessageToInbound, isTelegramAllowed, startTelegramGateway } from "./telegram";
+import { telegramMessageToInbound, isTelegramAllowed, isTelegramDaemonCommand, startTelegramGateway } from "./telegram";
 import type { TelegramGatewayConfig } from "./telegram";
+import { resolveGroupCwd } from "./telegram-egress";
+import { workspaceKey } from "../router/session-key";
 
 describe("telegram gateway mapping", () => {
   test("a group message maps to its groupDirectories cwd + workspace lane", () => {
+    // The mapped dir must EXIST (#87): egress falls back to the daemon cwd for a
+    // missing dir, so intake honours a mapped path only when it is real (else the
+    // sessionKey diverges from egress). tmpdir() is always present.
+    const dir = tmpdir();
     const inbound = telegramMessageToInbound(
       {
         message_id: 7,
@@ -14,17 +20,88 @@ describe("telegram gateway mapping", () => {
         from: { id: 42, username: "u", first_name: "u" },
         text: "hi",
       },
-      { groupDirectories: { "-100": "/p/proj" }, allowedUserIds: [42] },
+      { groupDirectories: { "-100": dir }, allowedUserIds: [42] },
     );
     expect(inbound?.meta.source).toBe("telegram");
     expect(inbound?.meta.chat_id).toBe("-100");
-    expect(inbound?.cwd).toBe("/p/proj");
+    expect(inbound?.cwd).toBe(dir);
     expect(inbound?.sessionKey).toContain("workspace:");
   });
 
   test("isTelegramAllowed fail-closed: empty allowlist rejects everyone", () => {
     expect(isTelegramAllowed(42, { groupDirectories: {}, allowedUserIds: [] })).toBe(false);
     expect(isTelegramAllowed(42, { groupDirectories: {}, allowedUserIds: [42] })).toBe(true);
+  });
+
+  test("isTelegramDaemonCommand matches /reset /compact /status (scoped + cased), not others (#90)", () => {
+    expect(isTelegramDaemonCommand("/reset")).toBe(true);
+    expect(isTelegramDaemonCommand("/compact now please")).toBe(true);
+    expect(isTelegramDaemonCommand("/Status@testbot")).toBe(true); // @bot-scoped + mixed case
+    expect(isTelegramDaemonCommand("/deploy")).toBe(false); // non-daemon command still forwards
+    expect(isTelegramDaemonCommand("reset")).toBe(false); // not a slash-command
+    expect(isTelegramDaemonCommand("hello /reset")).toBe(false); // command must lead
+  });
+});
+
+// #87: intake (telegramMessageToInbound) and egress (resolveGroupCwd) must
+// resolve the SAME cwd for a chat, or the sessionKey diverges and every reply
+// throws the ownership gate forever. And an unmapped group accepted at intake
+// but refused at egress burns a lane + replays the row to the 48h cap.
+describe("telegram intake/egress cwd symmetry (#87)", () => {
+  let tempDir: string;
+  let realDir: string;
+  let missingDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-87-"));
+    realDir = join(tempDir, "realProj");
+    missingDir = join(tempDir, "nope-does-not-exist");
+    await mkdir(realDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const groupMsg = (chatId: number) => ({
+    message_id: 7,
+    chat: { id: chatId, type: "supergroup" as const },
+    from: { id: 42, username: "u", first_name: "u" },
+    text: "hi",
+  });
+
+  test("(a) a mapped-but-MISSING group dir keys intake identically to egress (both fall back to daemon cwd)", () => {
+    const groupDirectories = { "-100": missingDir };
+    const inbound = telegramMessageToInbound(groupMsg(-100), { groupDirectories, allowedUserIds: [42] });
+    expect(inbound).not.toBeNull();
+    // Egress resolves via resolveGroupCwd (existsSync → daemon cwd fallback). If
+    // intake keyed on the raw missing path instead, the two sessionKeys diverge.
+    expect(inbound?.cwd).toBe(resolveGroupCwd("-100", groupDirectories));
+    expect(inbound?.sessionKey).toBe(workspaceKey(resolveGroupCwd("-100", groupDirectories)));
+  });
+
+  test("(a) a mapped + EXISTING group dir keys on that dir (matches egress)", () => {
+    const groupDirectories = { "-100": realDir };
+    const inbound = telegramMessageToInbound(groupMsg(-100), { groupDirectories, allowedUserIds: [42] });
+    expect(inbound?.cwd).toBe(realDir);
+    expect(inbound?.sessionKey).toBe(workspaceKey(resolveGroupCwd("-100", groupDirectories)));
+  });
+
+  test("(b) an UNMAPPED group message is skipped at intake (would be refused at egress)", () => {
+    const inbound = telegramMessageToInbound(groupMsg(-999), { groupDirectories: {}, allowedUserIds: [42] });
+    expect(inbound).toBeNull();
+  });
+
+  test("(b) a DM is NOT treated as an unmapped group — always resolves to daemon cwd", () => {
+    const dm = {
+      message_id: 7,
+      chat: { id: 42, type: "private" as const },
+      from: { id: 42, username: "u", first_name: "u" },
+      text: "hi",
+    };
+    const inbound = telegramMessageToInbound(dm, { groupDirectories: {}, allowedUserIds: [42] });
+    expect(inbound).not.toBeNull();
+    expect(inbound?.cwd).toBe(process.cwd());
   });
 });
 
@@ -324,5 +401,104 @@ describe("getUpdates offset durability", () => {
     };
     await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
     expect(handled).toBe(0);
+  });
+
+  // #90: daemon slash-commands (/reset /compact /status) must NOT be forwarded to
+  // the model as <command-name> prompts (the model can't reset a lane and would
+  // improvise a fake confirmation). Intercept in the gateway + tell the user
+  // they're Discord-only for now.
+  function makeCapturingFetch(updates: unknown[], sent: Array<{ text?: string }>) {
+    let getUpdatesCalls = 0;
+    return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.includes("/getMe")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { id: 999, username: "testbot", can_read_all_group_messages: false } }),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/getUpdates")) {
+        getUpdatesCalls++;
+        if (getUpdatesCalls === 1) {
+          return new Response(JSON.stringify({ ok: true, result: updates }), {
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        process.emit("SIGINT");
+        return new Response(JSON.stringify({ ok: true, result: [] }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/sendMessage")) {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { text?: string }) : {};
+        sent.push({ text: body.text });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+  }
+
+  for (const cmd of ["/reset", "/compact", "/status"]) {
+    test(`#90 daemon command ${cmd} is intercepted (not forwarded) with a Discord-only notice`, async () => {
+      const config: TelegramGatewayConfig = {
+        token: "fake-token",
+        allowedUserIds: [42],
+        groupDirectories: {},
+      };
+      const updates = [
+        {
+          update_id: 5000,
+          message: {
+            message_id: 90,
+            from: { id: 42, username: "alice", first_name: "Alice" },
+            chat: { id: 42, type: "private" },
+            text: cmd,
+          },
+        },
+      ];
+      const sent: Array<{ text?: string }> = [];
+      globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+
+      let forwarded = 0;
+      const sendInbound = async () => {
+        forwarded++;
+        return { seq: 1, inserted: true };
+      };
+      await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+
+      // NOT forwarded to the broker/model.
+      expect(forwarded).toBe(0);
+      // The user got a truthful "not supported on Telegram" notice mentioning Discord.
+      expect(sent.some((s) => /telegram/i.test(s.text ?? "") && /discord/i.test(s.text ?? ""))).toBe(true);
+    });
+  }
+
+  test("#90 a non-daemon slash command (e.g. /deploy) is STILL forwarded to the model", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+    };
+    const updates = [
+      {
+        update_id: 5100,
+        message: {
+          message_id: 91,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "/deploy the thing",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+    let forwarded = 0;
+    const sendInbound = async () => {
+      forwarded++;
+      return { seq: 1, inserted: true };
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+    expect(forwarded).toBe(1);
   });
 });
