@@ -734,12 +734,25 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   function reconcileOnBoot(): void {
     let parsed: {
       sessions?: Array<{ tmuxName?: string; sessionKey?: string; freshSessionId?: string }>;
+      tombstones?: Record<string, string>;
     } | null = null;
     try {
       const text = readFileSync(registryPath, "utf8");
       parsed = JSON.parse(text);
     } catch {
       return; // no prior registry (fresh boot) — nothing to reconcile
+    }
+    // #86: carry over the DURABLE poison-abandon/reset tombstones first. Unlike a
+    // per-row freshSessionId (below), a tombstone survives the idle-reap that deleted
+    // the lane's row — so a reaped-then-restarted lane restores the fresh
+    // (non-poisoned) id at newEntry() instead of resuming the known-poisoned
+    // deterministic transcript (which replays the boot-failure storm AND discards the
+    // good conversation). Reading tombstones BEFORE the per-row loop means a live row
+    // (should any survive) can still refresh a stale value.
+    if (parsed?.tombstones && typeof parsed.tombstones === "object") {
+      for (const [k, v] of Object.entries(parsed.tombstones)) {
+        if (typeof k === "string" && typeof v === "string" && v) poisonedTranscripts.set(k, v);
+      }
     }
     const sessions = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
     let killed = 0;
@@ -784,7 +797,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   function persist(): Promise<void> {
     const snapshot = Array.from(registry.values()).map((e) => ({ ...e }));
-    const next = writeChain.then(() => writeRegistry(registryPath, snapshot));
+    // #86: persist the poison-abandon/reset tombstones so a decision survives the
+    // idle-reap that deletes the lane's registry row (and with it, its freshSessionId).
+    const tombstones = Object.fromEntries(poisonedTranscripts);
+    const next = writeChain.then(() => writeRegistry(registryPath, snapshot, tombstones));
     writeChain = next.catch((err) => {
       log(`registry persist failed: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -1184,6 +1200,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         // sleep/wake incident abandoned 5 healthy lanes this way).
         if (entry.lastFailureKind === "boot") {
           entry.freshSessionId ??= randomSessionUuid();
+          // #86: tombstone the poison-abandon at decision time (same durable path as
+          // resetLane) so it survives an idle-reap + daemon restart — otherwise a
+          // reaped lane cold-starts the known-poisoned deterministic transcript again.
+          poisonedTranscripts.set(sessionKey, entry.freshSessionId);
           log(`breaker half-open for ${sessionKey}: cooldown elapsed, one auto-retry on a fresh session`);
         } else {
           log(`breaker half-open for ${sessionKey}: cooldown elapsed, one auto-retry (resuming transcript)`);
@@ -1777,9 +1797,21 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
  * runtime/daemon-registry.ts::writeEntries). A crash mid-write leaves the
  * previous file intact.
  */
-async function writeRegistry(path: string, entries: SessionEntry[]): Promise<void> {
+async function writeRegistry(
+  path: string,
+  entries: SessionEntry[],
+  tombstones: Record<string, string> = {},
+): Promise<void> {
   await mkdir(dirname(path), { recursive: true }).catch(() => {});
-  const body = `${JSON.stringify({ sessions: entries }, null, 2)}\n`;
+  // #86: `tombstones` (sessionKey → freshSessionId) is a DURABLE record of every
+  // poison-abandon / user-/reset decision, persisted ALONGSIDE the live session
+  // rows so it survives idle-reap's registry.delete (which drops the row that used
+  // to carry freshSessionId). reconcileOnBoot reads it back so a reaped-then-
+  // restarted lane restores the fresh (non-poisoned) id instead of cold-starting
+  // the known-poisoned deterministic transcript. Extra top-level key → an older
+  // daemon parsing this file ignores it (forward-safe); a newer daemon reading an
+  // older file with no `tombstones` falls back to the per-row freshSessionId.
+  const body = `${JSON.stringify({ sessions: entries, tombstones }, null, 2)}\n`;
   const tmpPath = `${path}.tmp.${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
   try {
     await writeFile(tmpPath, body, "utf8");

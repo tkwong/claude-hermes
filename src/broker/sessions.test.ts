@@ -1014,6 +1014,124 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // Issue #86: idle-reap does registry.delete + persist, which (before the fix)
+  // erased the persisted freshSessionId — the ONLY record of the breaker's
+  // poison-abandon decision. Chain: breaker half-open abandons a resume-crashing
+  // transcript onto a fresh id → lane runs fine → idles → reaped → daemon restart
+  // → newEntry() finds no carry-over → --resume of the KNOWN-POISONED deterministic
+  // transcript → replays the boot-failure storm AND discards the good conversation.
+  // A durable identity tombstone (written at the decision, kept across the reap)
+  // must restore the fresh id at newEntry() after the restart.
+  test("#86: a reaped breaker poison-abandon is restored (fresh id, not the poisoned --resume) after a daemon restart", async () => {
+    let clock = 1_000_000;
+    const key = "workspace:poison86";
+    const deterministicId = sessionUuidFor(key);
+    // The deterministic transcript "exists" (the poison); fresh ids never do.
+    const claudeSessionExists = (_cwd: string, uuid: string) => uuid === deterministicId;
+
+    // --- Daemon 1: drive the breaker poison-abandon, then let idle-reap fire. ---
+    const live1 = new Set<string>();
+    const { spawn: spawn1 } = makeSpawn({ liveSessions: live1 });
+    const sup1 = createSessionSupervisor({
+      sockPath: join(dir, "broker.sock"),
+      registryPath,
+      spawn: spawn1,
+      sweepIntervalMs: 0,
+      backoffBaseMs: 5,
+      backoffMaxMs: 20,
+      breakerThreshold: 1,
+      breakerCooldownMs: 60_000,
+      idleReapMs: 1000,
+      now: () => clock,
+      claudeSessionExists,
+    });
+    await sup1.ensureSession(key, "/tmp/p");
+    sup1.markPong(key);
+    // A BOOT failure (resume-crash signature) → breaker-open at threshold=1.
+    await sup1.recycleSession(key, "connect timeout (no hello)");
+    clock += 61_000;
+    await sup1.ensureSession(key, "/tmp/p"); // half-open → mints the poison-abandon fresh id
+    const fresh = sup1.get(key)?.freshSessionId;
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(deterministicId);
+    sup1.markPong(key); // lane runs fine on the fresh id → promoted to live
+
+    clock += 2000; // no user activity → idle-reap deletes the registry row (+persist)
+    await sup1.sweep();
+    expect(sup1.get(key)).toBeUndefined(); // reaped
+    await sup1.shutdown();
+
+    // --- Daemon 2: restart on the same registry, cold-start the lane. ---
+    const { spawn: spawn2, calls: calls2 } = makeSpawn({ liveSessions: new Set<string>() });
+    const sup2 = createSessionSupervisor({
+      sockPath: join(dir, "broker.sock"),
+      registryPath,
+      spawn: spawn2,
+      sweepIntervalMs: 0,
+      claudeSessionExists,
+    });
+    await sup2.ensureSession(key, "/tmp/p");
+    const joined = calls2.find((c) => c.args[0] === "new-session")?.args.join(" ") ?? "";
+    // Must restore the fresh (non-poisoned) id — NOT --resume the known-poisoned transcript.
+    expect(joined).toContain("--session-id");
+    expect(joined).toContain(fresh ?? "");
+    expect(joined).not.toContain("--resume");
+    expect(joined).not.toContain(deterministicId);
+    expect(sup2.get(key)?.freshSessionId).toBe(fresh);
+    await sup2.shutdown();
+  });
+
+  // Issue #86 (same chain): a user's /reset abandons the transcript onto a fresh id;
+  // if the lane is reaped and the daemon restarts, the /reset must survive — the lane
+  // must NOT cold-start the discarded (pre-reset) deterministic transcript.
+  test("#86: a user's /reset survives a reap + daemon restart (does not resume the discarded transcript)", async () => {
+    let clock = 2_000_000;
+    const key = "workspace:reset86";
+    const deterministicId = sessionUuidFor(key);
+    const claudeSessionExists = (_cwd: string, uuid: string) => uuid === deterministicId;
+
+    const { spawn: spawn1 } = makeSpawn({ liveSessions: new Set<string>() });
+    const sup1 = createSessionSupervisor({
+      sockPath: join(dir, "broker.sock"),
+      registryPath,
+      spawn: spawn1,
+      sweepIntervalMs: 0,
+      backoffBaseMs: 5,
+      idleReapMs: 1000,
+      now: () => clock,
+      claudeSessionExists,
+    });
+    await sup1.ensureSession(key, "/tmp/p");
+    sup1.markPong(key);
+    await sup1.resetLane(key); // mint fresh + manual recycle
+    const fresh = sup1.get(key)?.freshSessionId;
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(deterministicId);
+    sup1.markPong(key); // live on the fresh id
+
+    clock += 2000;
+    await sup1.sweep(); // idle-reap deletes the row (+persist)
+    expect(sup1.get(key)).toBeUndefined();
+    await sup1.shutdown();
+
+    const { spawn: spawn2, calls: calls2 } = makeSpawn({ liveSessions: new Set<string>() });
+    const sup2 = createSessionSupervisor({
+      sockPath: join(dir, "broker.sock"),
+      registryPath,
+      spawn: spawn2,
+      sweepIntervalMs: 0,
+      claudeSessionExists,
+    });
+    await sup2.ensureSession(key, "/tmp/p");
+    const joined = calls2.find((c) => c.args[0] === "new-session")?.args.join(" ") ?? "";
+    expect(joined).toContain("--session-id");
+    expect(joined).toContain(fresh ?? "");
+    expect(joined).not.toContain("--resume");
+    expect(joined).not.toContain(deterministicId);
+    expect(sup2.get(key)?.freshSessionId).toBe(fresh);
+    await sup2.shutdown();
+  });
+
   test("lane prompt carries the reply-SLA cadence belt (in the prompt FILE, not argv)", async () => {
     const { sup, calls } = makeSup();
     await sup.ensureSession("workspace:cad", "/tmp/projA");
