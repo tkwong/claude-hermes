@@ -493,23 +493,6 @@ function realSpawn(
   };
 }
 
-/**
- * Build the tmux `send-keys` argv(s) to type `keys` (literal) and optionally send
- * Enter into a lane's pane. Extracted as a pure function so the argv — in
- * particular the `--` end-of-options guard that stops a `-`-leading answer from
- * being parsed as a tmux flag — is unit-testable without a real tmux.
- */
-export function buildSendKeysArgs(
-  tmuxName: string,
-  keys: string,
-  opts: { enter: boolean },
-): string[][] {
-  const cmds: string[][] = [];
-  if (keys.length > 0) cmds.push(["send-keys", "-t", tmuxName, "-l", keys]);
-  if (opts.enter) cmds.push(["send-keys", "-t", tmuxName, "Enter"]);
-  return cmds;
-}
-
 const SELECTOR_SIGNATURES: RegExp[] = [
   /❯\s*\d+\./,                         // numbered selector cursor
   /Enter to confirm\s*·\s*Esc to cancel/i,
