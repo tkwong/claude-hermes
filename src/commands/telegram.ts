@@ -410,6 +410,10 @@ export async function startTelegramGateway(
   awaitDelivered?: TelegramAwaitDelivered,
   db?: Database,
   cwd?: string,
+  // #90: real daemon-command execution. Given the chat's lane sessionKey + the
+  // command (e.g. "/reset"), returns the reply text. When omitted (tests / no
+  // supervisor) the intercept falls back to the static "not supported" notice.
+  onDaemonCommand?: (sessionKey: string, command: string) => Promise<string>,
 ): Promise<void> {
   const workCwd = cwd ?? process.cwd();
 
@@ -511,12 +515,16 @@ export async function startTelegramGateway(
             isTelegramAllowed(fromId, config) &&
             isTelegramDaemonCommand(getMessageText(msg))
           ) {
-            await sendMessage(
-              config.token,
-              msg.chat.id,
-              TELEGRAM_DAEMON_COMMAND_NOTICE,
-              msg.message_thread_id,
-            ).catch(() => {});
+            // #90: route to the real daemon handler (reset/status the lane) when
+            // wired; otherwise fall back to the static "not supported" notice.
+            // Key on the SAME lane the chat maps to (resolveGroupCwd — matches
+            // both intake and egress) so /reset resets the RIGHT lane.
+            const cmd = extractTelegramCommand(getMessageText(msg)) ?? "";
+            const sessionKey = workspaceKey(resolveGroupCwd(String(msg.chat.id), config.groupDirectories));
+            const reply = onDaemonCommand
+              ? await onDaemonCommand(sessionKey, cmd).catch(() => TELEGRAM_DAEMON_COMMAND_NOTICE)
+              : TELEGRAM_DAEMON_COMMAND_NOTICE;
+            await sendMessage(config.token, msg.chat.id, reply, msg.message_thread_id).catch(() => {});
             continue;
           }
 

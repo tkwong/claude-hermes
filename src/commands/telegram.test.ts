@@ -501,4 +501,37 @@ describe("getUpdates offset durability", () => {
     await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
     expect(forwarded).toBe(1);
   });
+
+  test("#90 real execution: a daemon command routes to onDaemonCommand and replies ITS result (not the static notice)", async () => {
+    const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
+    const updates = [
+      {
+        update_id: 5300,
+        message: {
+          message_id: 93,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "/reset",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+    let forwarded = 0;
+    const sendInbound = async () => {
+      forwarded++;
+      return { seq: 1, inserted: true };
+    };
+    const calls: Array<{ sessionKey: string; command: string }> = [];
+    const onDaemonCommand = async (sessionKey: string, command: string) => {
+      calls.push({ sessionKey, command });
+      return "ROUTED-RESET-OK";
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir, onDaemonCommand);
+    // Not forwarded to the model, AND routed to the daemon handler keyed on the
+    // chat's lane (same resolver egress uses), with its OWN result replied.
+    expect(forwarded).toBe(0);
+    expect(calls).toEqual([{ sessionKey: workspaceKey(resolveGroupCwd("42", {})), command: "/reset" }]);
+    expect(sent.some((s) => (s.text ?? "").includes("ROUTED-RESET-OK"))).toBe(true);
+  });
 });

@@ -960,11 +960,12 @@ export async function start(args: string[] = []) {
       if (entry) await feedFor(entry.source).del(chatId, entry.id).catch(() => {});
     }
     const streamWatchers = new Map<string, ActivityWatcher>();
-    const streamSet = new Set([
-      ...(currentSettings.discord.streamChannels ?? []),
-      ...(currentSettings.telegram.streamChannels ?? []),
-    ]);
-    const streamKeyFor = (chatId: string): boolean => streamSet.has(chatId);
+    // #81: read streamChannels LIVE from currentSettings (which reloadSettings
+    // keeps updated) so a settings change hot-reloads without a daemon restart —
+    // the old `new Set([...])` was snapshotted once at bring-up and went stale.
+    const streamKeyFor = (chatId: string): boolean =>
+      (currentSettings.discord.streamChannels ?? []).includes(chatId) ||
+      (currentSettings.telegram.streamChannels ?? []).includes(chatId);
     function disarmFeed(chatId: string): void {
       streamWatchers.get(chatId)?.stop();
       streamWatchers.delete(chatId);
@@ -1359,6 +1360,24 @@ export async function start(args: string[] = []) {
             (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
             (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
             inboxDb,
+            undefined,
+            // #90: real daemon-command execution on Telegram — /reset resets the
+            // lane (was only a "not supported" notice), /status reports lane state,
+            // /compact stays a notice (broker lanes don't use the metered compact
+            // path). Keyed on the chat's own lane sessionKey inside the gateway.
+            async (sessionKey: string, command: string): Promise<string> => {
+              if (command === "/reset") {
+                await supervisor.resetLane(sessionKey);
+                return "🔄 Broker lane reset — next turn starts a fresh conversation.";
+              }
+              if (command === "/status") {
+                const entry = supervisor.get(sessionKey);
+                return entry
+                  ? `Lane \`${sessionKey.slice(0, 12)}\`: ${entry.state}`
+                  : "No active lane for this chat yet.";
+              }
+              return "ℹ️ /compact isn't wired for Telegram broker lanes yet — use /reset to start fresh.";
+            },
           ).catch((err) => {
             console.error(`[${ts()}] [broker] Telegram gateway exited: ${String(err)}`);
           });
