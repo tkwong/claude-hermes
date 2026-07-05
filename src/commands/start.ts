@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
-import { claudeDir, projectClaudeSettingsFile, restartGuardFile, statuslineFile } from "../paths";
+import { claudeDir, gatewayLockFile, projectClaudeSettingsFile, restartGuardFile, statuslineFile } from "../paths";
 import { createRestartGuard } from "../broker/restart-guard";
+import { claimGatewayLock, releaseGatewayLock } from "../broker/gateway-lock";
 import {
   type HeartbeatConfig,
   initConfig,
@@ -574,6 +575,10 @@ export async function start(args: string[] = []) {
     console.warn(`[${ts()}] Failed to register daemon: ${err instanceof Error ? err.message : err}`);
   });
   let discordStopGateway: (() => void) | null = null;
+  // Path of the token-scoped global gateway lock this daemon owns (#79), or null
+  // when we never claimed it (Discord disabled, or the claim was refused because
+  // a live foreign daemon already served the token). Released on shutdown.
+  let discordGatewayLockPath: string | null = null;
   // Phase-1 broker handle + supervisor shutdown. Null unless
   // discord.useBrokerSessions is true (default off = metered path only).
   let brokerIpc: BrokerIpc | null = null;
@@ -581,6 +586,10 @@ export async function start(args: string[] = []) {
 
   async function shutdown() {
     if (discordStopGateway) discordStopGateway();
+    // Release the token-scoped gateway lock so a clean restart can reclaim it
+    // (release only unlinks when the file still holds OUR pid — safe no-op if we
+    // never claimed or a successor already took over).
+    if (discordGatewayLockPath) releaseGatewayLock({ path: discordGatewayLockPath, selfPid: process.pid });
     if (brokerShutdown) await brokerShutdown().catch(() => {});
     await teardownStatusline();
     await unregisterDaemon(process.pid).catch(() => {});
@@ -657,6 +666,37 @@ export async function start(args: string[] = []) {
   async function initDiscord(token: string) {
     if (token && token !== discordToken) {
       const { startGateway, sendMessage, sendMessageToUser, postSelectorButtons, stopGateway } = await import("./discord");
+      // #79 token-scoped GLOBAL single-flight. The broker's socket-probe
+      // single-flight (ipc.ts) is CWD-scoped (socket path + daemon registry are
+      // keyed by cwd), so it can't stop a SECOND daemon in a DIFFERENT cwd (the
+      // dev repo vs the deployed `~/Projects/claudehermes`) from opening a
+      // Discord gateway with the SAME bot token → duplicate replies + gateway
+      // session fights + stale-registry mute (the live "two-daemon wedge").
+      // Claim a lock keyed by the token hash in a cwd-independent location; if a
+      // live foreign daemon already holds it, refuse to start THIS gateway and
+      // stay up degraded (still runs jobs etc.) rather than double-serve.
+      const lockPath = gatewayLockFile(token);
+      const claim = claimGatewayLock({ path: lockPath, selfPid: process.pid });
+      if (!claim.ok) {
+        console.error(
+          `[${ts()}] [FATAL-SUPPRESSED] Discord gateway already served by live daemon pid ${claim.heldBy} (token lock ${lockPath}) — NOT starting a second gateway (would double-serve). Staying up without Discord.`,
+        );
+        const op = currentSettings.discord.allowedUserIds[0];
+        if (op) {
+          void sendMessageToUser(
+            token,
+            op,
+            `🛑 Hermes refused to start the Discord gateway: another live daemon (pid ${claim.heldBy}) already holds it for this bot token. This daemon is up but NOT serving Discord (avoids duplicate replies). Stop the other daemon if this one should serve.`,
+          ).catch(() => {});
+        }
+        return;
+      }
+      // Re-init for a NEW token: drop the OLD token's lock now that the new one
+      // is secured (release is a no-op unless the file still holds our pid).
+      if (discordGatewayLockPath && discordGatewayLockPath !== lockPath) {
+        releaseGatewayLock({ path: discordGatewayLockPath, selfPid: process.pid });
+      }
+      discordGatewayLockPath = lockPath;
       // Self-recovery for a wedged Discord REST connection pool (the proven
       // 2026-06-10 outage): once discordApi has thrown connect/timeout errors on
       // ~12 consecutive calls with no successful response in between, the pool is
@@ -704,6 +744,11 @@ export async function start(args: string[] = []) {
       discordSendToUser = null;
       discordPostButtons = null;
       discordToken = "";
+      // Give up the token-scoped gateway lock so another daemon may serve it.
+      if (discordGatewayLockPath) {
+        releaseGatewayLock({ path: discordGatewayLockPath, selfPid: process.pid });
+        discordGatewayLockPath = null;
+      }
       console.log(`[${ts()}] Discord: disabled`);
     }
   }

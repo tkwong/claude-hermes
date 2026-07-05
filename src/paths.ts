@@ -15,6 +15,7 @@
 
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { claudeProjectMemoryDir } from "./runtime/claude-paths";
 
 export const HERMES_DIR_NAME = "hermes";
@@ -76,6 +77,19 @@ export function stateDbFile(cwd: string = process.cwd()): string {
 
 export function restartGuardFile(cwd: string = process.cwd()): string {
   return join(hermesDir(cwd), "restart-guard.json");
+}
+
+/**
+ * Token-scoped GLOBAL gateway lock (#79). Keyed by a hash of the bot token in a
+ * cwd-INDEPENDENT location (`~/.claude/hermes/`), so a dev daemon (cwd = the
+ * repo) and the deployed daemon (cwd = `~/Projects/claudehermes`) — different
+ * cwds, SAME token — resolve the SAME file and can detect each other. The token
+ * is HASHED (never written into the path) so a secret never lands in a filename.
+ * Home is read from $HOME first (test-overridable), like memoryDir().
+ */
+export function gatewayLockFile(token: string): string {
+  const tag = createHash("sha256").update(token).digest("hex").slice(0, 8);
+  return join(effectiveHome(), ".claude", HERMES_DIR_NAME, `gateway-${tag}.lock`);
 }
 
 export function whisperDir(cwd: string = process.cwd()): string {

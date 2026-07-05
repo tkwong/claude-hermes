@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFile, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -89,6 +90,25 @@ describe("path constants", () => {
     // The new export must exist and return the OLD memory location.
     expect(typeof paths.legacyMemoryDir).toBe("function");
     expect(paths.legacyMemoryDir(root)).toBe(join(root, ".claude", "hermes", "memory"));
+  });
+
+  test("gatewayLockFile is cwd-INDEPENDENT and keyed by a hash of the token (#79)", () => {
+    // The new export must exist.
+    expect(typeof paths.gatewayLockFile).toBe("function");
+    const home = process.env.HOME ?? homedir();
+    const token = "123456:ABCDEF-secret-bot-token";
+    const tag = createHash("sha256").update(token).digest("hex").slice(0, 8);
+    // Lives under the GLOBAL ~/.claude/hermes dir (NOT the cwd-scoped hermesDir),
+    // so a dev daemon and the deployed daemon — different cwds, SAME token —
+    // resolve the SAME file and can detect each other.
+    expect(paths.gatewayLockFile(token)).toBe(join(home, ".claude", "hermes", `gateway-${tag}.lock`));
+    // Structurally cwd-independent: unlike restartGuardFile it is NOT under the
+    // current working directory.
+    expect(paths.gatewayLockFile(token).startsWith(process.cwd())).toBe(false);
+    // The raw token must NEVER leak into a filename (secrets hygiene).
+    expect(paths.gatewayLockFile(token)).not.toContain(token);
+    // Different tokens → different locks.
+    expect(paths.gatewayLockFile("other-token")).not.toBe(paths.gatewayLockFile(token));
   });
 
   test("managed block markers carry the new name and expose legacy markers for migration", () => {
