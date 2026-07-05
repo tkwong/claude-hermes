@@ -579,6 +579,10 @@ export async function start(args: string[] = []) {
   // when we never claimed it (Discord disabled, or the claim was refused because
   // a live foreign daemon already served the token). Released on shutdown.
   let discordGatewayLockPath: string | null = null;
+  // Same token-scoped global lock (#79) for the Telegram inbound gateway — two
+  // daemons long-polling getUpdates on one bot token collide (409 / stolen
+  // updates). Released on shutdown.
+  let telegramGatewayLockPath: string | null = null;
   // Phase-1 broker handle + supervisor shutdown. Null unless
   // discord.useBrokerSessions is true (default off = metered path only).
   let brokerIpc: BrokerIpc | null = null;
@@ -590,6 +594,7 @@ export async function start(args: string[] = []) {
     // (release only unlinks when the file still holds OUR pid — safe no-op if we
     // never claimed or a successor already took over).
     if (discordGatewayLockPath) releaseGatewayLock({ path: discordGatewayLockPath, selfPid: process.pid });
+    if (telegramGatewayLockPath) releaseGatewayLock({ path: telegramGatewayLockPath, selfPid: process.pid });
     if (brokerShutdown) await brokerShutdown().catch(() => {});
     await teardownStatusline();
     await unregisterDaemon(process.pid).catch(() => {});
@@ -1332,20 +1337,32 @@ export async function start(args: string[] = []) {
       const tgUseBroker = tg.useBrokerSessions === true;
       const tgGroupDirs = tg.groupDirectories ?? {};
       if (tgToken && tgUseBroker) {
-        console.log(`[${ts()}] [broker] starting Telegram inbound gateway`);
-        void startTelegramGateway(
-          {
-            token: tgToken,
-            allowedUserIds: tgAllowed,
-            groupDirectories: tgGroupDirs,
-            respondToAllGroupMessages: tg.respondToAllGroupMessages,
-          },
-          (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
-          (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
-          inboxDb,
-        ).catch((err) => {
-          console.error(`[${ts()}] [broker] Telegram gateway exited: ${String(err)}`);
-        });
+        // #79: refuse a second getUpdates long-poll on the same bot token from a
+        // different-cwd daemon (Telegram 409s / the two daemons steal each
+        // other's updates). Same token-scoped global lock as Discord.
+        const tgLockPath = gatewayLockFile(tgToken);
+        const tgClaim = claimGatewayLock({ path: tgLockPath, selfPid: process.pid });
+        if (!tgClaim.ok) {
+          console.error(
+            `[${ts()}] [broker] [FATAL-SUPPRESSED] Telegram gateway already served by live daemon pid ${tgClaim.heldBy} (token lock ${tgLockPath}) — NOT starting a second getUpdates poll (would 409 / double-serve). Staying up without Telegram.`,
+          );
+        } else {
+          telegramGatewayLockPath = tgLockPath;
+          console.log(`[${ts()}] [broker] starting Telegram inbound gateway`);
+          void startTelegramGateway(
+            {
+              token: tgToken,
+              allowedUserIds: tgAllowed,
+              groupDirectories: tgGroupDirs,
+              respondToAllGroupMessages: tg.respondToAllGroupMessages,
+            },
+            (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
+            (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
+            inboxDb,
+          ).catch((err) => {
+            console.error(`[${ts()}] [broker] Telegram gateway exited: ${String(err)}`);
+          });
+        }
       }
     }
 
