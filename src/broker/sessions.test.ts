@@ -16,6 +16,7 @@ import {
   createSessionSupervisor,
   hasInteractiveSelector,
   parseSelectorOptions,
+  recycleReasonCategory,
   sanitizeTmuxName,
   sessionUuidFor,
   transcriptMtimeMs,
@@ -1520,6 +1521,78 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(sup.tryRelayInbound("workspace:rc", "y")).toBe(false); // would have mis-typed otherwise
     await sup.shutdown();
   });
+
+  // #84 (layer-rationalization evidence): the supervisor tallies COMMITTED
+  // recycles by reason bucket so the daemon log can show how often each recycle
+  // MECHANISM fires uniquely. Pure observability — never a recycle decision.
+  test("#84: an automatic recycle increments the tally for its reason bucket; a manual recycle buckets as 'manual'", async () => {
+    const { sup } = makeSup();
+    await sup.ensureSession("workspace:tally", "/tmp/p");
+    sup.markPong("workspace:tally");
+    expect(sup.recycleTally()).toEqual({}); // nothing recycled yet
+
+    // Two automatic recycles from DISTINCT mechanisms → two distinct buckets.
+    await sup.recycleSession("workspace:tally", "reply-SLA breach (sweep)");
+    await sup.recycleSession("workspace:tally", "shim wedged — no pong (sweep)");
+    // A manual (operator) recycle → the "manual" bucket, so it never inflates
+    // the automatic-watchdog evidence.
+    await sup.recycleSession("workspace:tally", "operator /recycle", true);
+
+    expect(sup.recycleTally()).toEqual({ "reply-sla": 1, "pong-wedge": 1, manual: 1 });
+    await sup.shutdown();
+  });
+
+  // The tally accrues to the durable daemon log via the sweep (no new timer),
+  // throttled to ~1/hour via the injected clock, and only when non-empty.
+  test("#84: the sweep emits a throttled recycle-tally summary to the log, only when non-empty", async () => {
+    let clock = 1_000_000;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 0,
+      // Keep the sole lane 'spawning' forever so the sweep never re-recycles it
+      // across the 1h clock jump — the tally stays exactly {reply-sla:1}.
+      connectTimeoutMs: 999_999_999,
+    });
+    await sup.ensureSession("workspace:tl", "/tmp/p");
+    sup.markPong("workspace:tl");
+    await sup.recycleSession("workspace:tl", "reply-SLA breach (sweep)");
+
+    const logs: string[] = [];
+    const orig = console.error;
+    console.error = (...a: unknown[]) => {
+      logs.push(a.map(String).join(" "));
+    };
+    try {
+      // A sweep within the throttle window emits nothing.
+      await sup.sweep();
+      expect(logs.some((l) => l.includes("recycle tally"))).toBe(false);
+      // Past the ~1h cadence → the next sweep emits the summary once.
+      clock += 60 * 60_000 + 1;
+      await sup.sweep();
+      expect(logs.some((l) => l.includes("recycle tally (since boot): reply-sla=1"))).toBe(true);
+    } finally {
+      console.error = orig;
+    }
+    await sup.shutdown();
+  });
+});
+
+// #84: recycleReasonCategory collapses the (timing/count-embedding, "(sweep)"-
+// suffixed) raw recycle reasons to one stable bucket per MECHANISM — the unit
+// the tally counts. Pure, so it is asserted directly.
+test("#84: recycleReasonCategory buckets each known recycle reason to a stable category", () => {
+  expect(recycleReasonCategory("reply-SLA breach (sweep)")).toBe("reply-sla");
+  expect(recycleReasonCategory("connect timeout (no hello)")).toBe("connect-timeout");
+  expect(recycleReasonCategory("cold-start hang (no hello) (sweep)")).toBe("connect-timeout");
+  expect(recycleReasonCategory("spawn died (sweep)")).toBe("connect-timeout");
+  expect(recycleReasonCategory("shim disconnected — conn lost (sweep)")).toBe("conn-count");
+  expect(recycleReasonCategory("shim wedged — no pong (sweep)")).toBe("pong-wedge");
+  expect(recycleReasonCategory("silent 283s (>= 3 missed pongs)")).toBe("heartbeat");
+  expect(recycleReasonCategory("relay prompt unanswered (sweep)")).toBe("relay-timeout");
+  expect(recycleReasonCategory("tmux session died (sweep)")).toBe("tmux-died");
+  expect(recycleReasonCategory("user /reset")).toBe("manual");
+  expect(recycleReasonCategory("operator /recycle")).toBe("manual");
+  expect(recycleReasonCategory("some novel wedge nobody bucketed")).toBe("other");
 });
 
 test("hasInteractiveSelector matches known blocking prompts, not normal output", () => {

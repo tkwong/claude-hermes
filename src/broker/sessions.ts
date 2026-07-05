@@ -356,6 +356,13 @@ export interface SessionSupervisor {
    * /peek and /watch slash commands to snapshot the terminal.
    */
   capturePane(sessionKey: string): string | null;
+  /**
+   * #84: snapshot of the recycle-reason tally (bucket → count) since boot —
+   * in-memory evidence for the layer-rationalization work (which recycle
+   * MECHANISMS actually fire, and how often each fires uniquely). Reset on
+   * restart; the durable sink is the daemon log. Exposed for a future /status.
+   */
+  recycleTally(): Record<string, number>;
 }
 
 const DEFAULT_BACKOFF_BASE_MS = 1000;
@@ -642,6 +649,50 @@ export function parseSelectorOptions(
   return { prompt, options };
 }
 
+/**
+ * Map a raw recycle-reason string to a small, STABLE bucket so slightly-varying
+ * reasons (they embed timings, counts, and a "(sweep)" suffix) collapse to one
+ * category. The buckets mirror the distinct recycle MECHANISMS — this is the unit
+ * the supervisor's recycle tally counts (#84 layer-rationalization evidence: which
+ * mechanisms actually fire, and how often each fires UNIQUELY). PURE — no side
+ * effects; exported so it can be asserted directly. Match order matters: the most
+ * specific markers are tested first (e.g. "missed pong" before "no pong").
+ */
+export function recycleReasonCategory(reason: string): string {
+  const r = reason.toLowerCase();
+  // Operator-initiated (/reset, /recycle) — kept separate from the automatic
+  // watchdog evidence. The tally-increment site also forces this via the `manual`
+  // flag; matching the strings here keeps the pure function self-complete.
+  if (r.includes("/reset") || r.includes("/recycle") || r.includes("operator") || r.includes("user /")) {
+    return "manual";
+  }
+  if (r.includes("sla")) return "reply-sla"; // "reply-SLA breach (sweep)"
+  if (r.includes("relay")) return "relay-timeout"; // "relay prompt unanswered (sweep)"
+  if (r.includes("missed pong")) return "heartbeat"; // ipc heartbeat: "silent Ns (>= K missed pongs)"
+  if (r.includes("conn lost") || r.includes("disconnected")) return "conn-count"; // "shim disconnected — conn lost (sweep)"
+  if (r.includes("no pong") || r.includes("wedged")) return "pong-wedge"; // "shim wedged — no pong (sweep)"
+  // Boot-phase failures (the lane never said hello) — mirrors recordFailure's own
+  // "boot" classifier: connect timeout / no hello / spawn died / cold-start hang.
+  if (
+    r.includes("connect timeout") ||
+    r.includes("no hello") ||
+    r.includes("spawn died") ||
+    r.includes("spawn failed") ||
+    r.includes("cold-start hang")
+  ) {
+    return "connect-timeout";
+  }
+  if (r.includes("tmux session died") || r.includes("tmux gone")) return "tmux-died"; // sweep: tmux died while live
+  return "other";
+}
+
+/**
+ * Cadence at which the sweep emits the recycle-reason tally summary to the daemon
+ * log (#84 evidence sink). Piggybacks the existing sweep — no new timer — and only
+ * logs when the tally is non-empty. Throttled via the injectable now().
+ */
+const RECYCLE_TALLY_LOG_INTERVAL_MS = 60 * 60_000; // hourly
+
 export function createSessionSupervisor(opts: SessionSupervisorOptions): SessionSupervisor {
   const shimPath = opts.shimPath ?? defaultShimPath();
   const sockPath = opts.sockPath;
@@ -715,9 +766,34 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // but the real lastPongAt is left UNTOUCHED so a genuinely dead lane is still caught the
   // instant the window passes — even across the repeated gaps of a sleeping notebook (T1a).
   let suspendGraceUntil = 0;
+  // #84 (layer-rationalization evidence): tally COMMITTED recycles by reason bucket
+  // (recycleReasonCategory) so the daemon log accrues how often each recycle
+  // MECHANISM fires — the data that will justify eventually retiring the keep-alive
+  // trio. In-memory only (a restart resets it; the durable daemon.log is the real
+  // sink, grep-able). Purely observational — it never influences a recycle decision.
+  const recycleCounts = new Map<string, number>();
+  // Wall-clock of the last tally summary the sweep emitted (throttled ~1/hour).
+  let lastTallyLogAt = now();
 
   function log(msg: string): void {
     console.error(`[${new Date().toLocaleTimeString()}] [broker/sessions] ${msg}`);
+  }
+
+  /**
+   * #84: emit the recycle-reason tally to the daemon log on a low cadence
+   * (RECYCLE_TALLY_LOG_INTERVAL_MS, ~1/hour), throttled via now() and only when the
+   * tally is non-empty. Piggybacks the sweep (no new timer); a restart just resets
+   * the in-memory counts. Buckets are ordered high→low count for a readable line.
+   */
+  function maybeLogRecycleTally(): void {
+    if (recycleCounts.size === 0) return;
+    if (now() - lastTallyLogAt < RECYCLE_TALLY_LOG_INTERVAL_MS) return;
+    lastTallyLogAt = now();
+    const summary = Array.from(recycleCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([bucket, count]) => `${bucket}=${count}`)
+      .join(" ");
+    log(`recycle tally (since boot): ${summary}`);
   }
 
   /**
@@ -1265,6 +1341,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // owed row's replay type itself into the fresh REPL (final-review CRITICAL).
       entry.relayPending = undefined;
       log(`recycling lane ${sessionKey} (${manual ? "manual" : "auto"}): ${reason}`);
+      // #84: count this committed recycle (entry exists → tmux is about to be
+      // killed). A manual (/reset, /recycle) recycle is bucketed as "manual" via
+      // the flag so it never inflates the automatic-watchdog evidence; every other
+      // recycle buckets by MECHANISM. Observational only — no decision changes here.
+      const tallyBucket = manual ? "manual" : recycleReasonCategory(reason);
+      recycleCounts.set(tallyBucket, (recycleCounts.get(tallyBucket) ?? 0) + 1);
       // Per-session isolation: kill ONLY this lane's tmux session. Rotate the
       // token FIRST (before any await) so a racing reconnect from the old/wedged
       // shim with the stale token is rejected — exactly one teardown owner.
@@ -1503,6 +1585,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // for this cwd-hash — a peer daemon's lanes carry a different sock path)
     // but is absent from the registry.
     sweepOrphanTmux();
+    // #84: piggyback the low-frequency recycle-tally summary here (throttled to
+    // ~1/hour). Runs before the per-lane loop so the logged snapshot reflects the
+    // tally as-of sweep-start, independent of any recycle this same sweep triggers.
+    maybeLogRecycleTally();
     const pending: Promise<void>[] = [];
     for (const entry of registry.values()) {
       // Idle-reap first: a lane with no user activity for idleReapMs is killed
@@ -1773,6 +1859,15 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return capturePaneFn(entry.tmuxName);
   }
 
+  /**
+   * #84: snapshot of the in-memory recycle-reason tally (bucket → count) since
+   * boot. Exposed so a future /status can surface it; the durable evidence sink is
+   * the daemon log (maybeLogRecycleTally). Returns a fresh object (no live ref).
+   */
+  function recycleTally(): Record<string, number> {
+    return Object.fromEntries(recycleCounts);
+  }
+
   return {
     ensureSession,
     recycleSession,
@@ -1789,6 +1884,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     tryRelayInbound,
     relaySelectorKeys,
     capturePane,
+    recycleTally,
   };
 }
 
