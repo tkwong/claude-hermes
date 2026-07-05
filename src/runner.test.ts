@@ -329,6 +329,41 @@ describe("compactCurrentSession", () => {
   });
 });
 
+describe("heartbeat degenerate-session recovery (#64)", () => {
+  test("clears the persisted session when a heartbeat times out and /compact also fails", async () => {
+    // Reproduce #64: a resumed heartbeat whose transcript is so bloated it
+    // times out (exit 124) AND /compact can't load it either. Both fake
+    // spawns exit 124, so the initial run times out and runCompact fails —
+    // the confirmed "session too bloated" double-failure. Left alone, the
+    // next heartbeat resumes the SAME bloated session and repeats the loop
+    // forever, so the degenerate session must be cleared.
+    await sessions.createSession("bloated-heartbeat-session");
+    expect((await sessions.peekSession())?.sessionId).toBe("bloated-heartbeat-session");
+
+    process.env.HERMES_FAKE_EXIT = "124";
+    const result = await runner.run("heartbeat", "heartbeat check");
+    expect(result.exitCode).toBe(124);
+
+    // Cleared → the NEXT heartbeat starts a FRESH session (isNew) instead of
+    // resuming the bloated transcript. The heartbeat re-injects its whole
+    // memory layer via --append-system-prompt each run, so nothing is lost.
+    expect(await sessions.getSession()).toBeNull();
+  });
+
+  test("does NOT clear the session for a non-heartbeat run that times out + compact-fails", async () => {
+    // Scoping guard: clear-on-degenerate is heartbeat-only. A normal/thread/
+    // job run carries real user conversation state that must survive a
+    // transient timeout+compact double-failure, so its session is preserved.
+    await sessions.createSession("job-session-keepme");
+
+    process.env.HERMES_FAKE_EXIT = "124";
+    const result = await runner.run("job", "some job work");
+    expect(result.exitCode).toBe(124);
+
+    expect((await sessions.peekSession())?.sessionId).toBe("job-session-keepme");
+  });
+});
+
 describe("ensureProjectClaudeMd", () => {
   const projectClaudeMd = () => join(tmpProj, "CLAUDE.md");
   const legacyClaudeMd = () => join(tmpProj, ".claude", "CLAUDE.md");

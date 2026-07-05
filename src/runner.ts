@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from "fs/promises";
 import { join } from "path";
 import { existsSync } from "fs";
 import { randomUUID } from "node:crypto";
-import { getSession, createSession, incrementTurn, markCompactWarned } from "./sessions";
+import { getSession, createSession, incrementTurn, markCompactWarned, resetSession } from "./sessions";
 import {
   createThreadSession,
   getThreadSession,
@@ -1171,6 +1171,22 @@ async function execClaude(
         console.log(`[${new Date().toLocaleTimeString()}] Turn count: ${count} (after compact + retry)`);
       }
       return retryResult;
+    } else if (name === "heartbeat" && !threadId) {
+      // Degenerate heartbeat session (#64): the resumed transcript is so
+      // bloated it times out (exit 124) AND /compact can't load it to shrink
+      // it either. Resuming the same session next tick just repeats the
+      // timeout→compact-fail loop forever, burning ~10min/hour delivering
+      // nothing. Clear the persisted per-cwd heartbeat session so the NEXT
+      // heartbeat mints a FRESH one (isNew) instead of resuming the bloated
+      // transcript. Safe because the heartbeat re-injects its entire memory
+      // layer (MEMORY.md, memory blocks, SQLite digest, CLAUDE.md) via
+      // --append-system-prompt on every run, so it does not depend on the
+      // resumed transcript for context — a rare false-positive clear costs
+      // nothing. Scoped to the heartbeat: normal/thread/job runs carry real
+      // user conversation state and keep their session across a transient
+      // double-failure.
+      console.log(`[${new Date().toLocaleTimeString()}] Heartbeat session degenerate (timeout + compact-fail) — clearing session so the next heartbeat starts fresh.`);
+      await resetSession(cwd);
     }
   }
 
