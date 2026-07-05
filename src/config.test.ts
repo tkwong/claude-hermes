@@ -184,6 +184,38 @@ describe("loadSettings / reloadSettings", () => {
     expect(defaults.discord.streamChannels).toEqual([]);
   });
 
+  test("preserves discord/telegram streamChannels + listenChannels snowflake precision for unquoted 19-digit ids (#81)", async () => {
+    // 19-digit channel ids exceed Number.MAX_SAFE_INTEGER (2^53 ≈ 9.0e15).
+    // Unquoted in settings.json, JSON.parse float-mangles them; a plain
+    // map(String) then stringifies the WRONG number → the feed never arms /
+    // the channel never listens, with zero diagnostics (#81). Raw-source
+    // extraction reads the digits verbatim from the JSON text instead.
+    // channelDirectories is placed FIRST to exercise brace-balanced block
+    // scoping (a naive non-greedy regex truncates at its nested `}`).
+    const rawText = `{
+  "discord": {
+    "token": "",
+    "channelDirectories": { "111": "/tmp/a" },
+    "listenChannels": [1234567890123456789],
+    "streamChannels": [9876543210987654321]
+  },
+  "telegram": {
+    "token": "",
+    "allowedUserIds": [42],
+    "streamChannels": [1122334455667788990]
+  }
+}
+`;
+    await writeSettings(rawText);
+    const settings = await config.reloadSettings();
+
+    expect(settings.discord.listenChannels).toContain("1234567890123456789");
+    expect(settings.discord.streamChannels).toContain("9876543210987654321");
+    expect(settings.telegram.streamChannels).toContain("1122334455667788990");
+    // No float-mangled variant snuck through.
+    expect(settings.discord.listenChannels).not.toContain("1234567890123456800");
+  });
+
   test("parses top-level effort only for valid levels, else undefined", async () => {
     await writeSettings(`{ "effort": "max" }`);
     expect((await config.reloadSettings()).effort).toBe("max");

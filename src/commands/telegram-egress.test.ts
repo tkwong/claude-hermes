@@ -10,6 +10,7 @@ import {
   brokerTelegramReply,
   chunkTelegramText,
   resolveGroupCwd,
+  telegramFeedTransport,
   TELEGRAM_MAX_LEN,
 } from "./telegram-egress";
 
@@ -132,6 +133,61 @@ describe("assertTelegramEgressAllowed — fail-closed pure function", () => {
     expect(() =>
       assertTelegramEgressAllowed("test", sessionKey, "999999", cfg),
     ).toThrow(/allowlist/i);
+  });
+});
+
+describe("telegramFeedTransport — live token hot-reload (#81)", () => {
+  const originalFetch = globalThis.fetch;
+  const originalCwd = process.cwd();
+  let tempDir: string;
+
+  async function writeToken(token: string): Promise<void> {
+    await Bun.write(
+      join(tempDir, ".claude", "hermes", "settings.json"),
+      JSON.stringify({ telegram: { token, allowedUserIds: [1], useBrokerSessions: true } }),
+    );
+    await reloadSettings();
+  }
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-feed-token-"));
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    process.chdir(tempDir);
+    await writeToken("boot-token");
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    resetSettingsCacheForTest();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("post() uses the CURRENT settings token, not the bring-up snapshot", async () => {
+    // start.ts builds the feed transport ONCE at boot with the then-current
+    // token. If the operator rotates the token (settings reload), the feed must
+    // pick it up like every other egress path — not keep hitting the Bot API
+    // with a stale/revoked token (silent feed death). #81.
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      urls.push(typeof input === "string" ? input : input.toString());
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 5 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    // Transport captured at "boot-token" (mirrors start.ts snapshot).
+    const tx = telegramFeedTransport("boot-token");
+    // Operator rotates the token on disk + reload.
+    await writeToken("rotated-token");
+
+    await tx.post("123", "hello");
+    expect(urls.some((u) => u.includes("/botrotated-token/"))).toBe(true);
+    expect(urls.some((u) => u.includes("/botboot-token/"))).toBe(false);
   });
 });
 

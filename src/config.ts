@@ -334,7 +334,12 @@ function parseAgenticConfig(raw: any): AgenticConfig {
   };
 }
 
-function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = []): Settings {
+function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings {
+  // Precision-safe id lists regex'd straight from the raw JSON text (see
+  // extractRawIdLists / #81). Empty when parseSettings is called with an
+  // in-memory object (test injection) — then we fall back to map(String) on
+  // the parsed array, which is precision-safe for the quoted/small ids tests use.
+  const discordUserIdsRaw = rawIds?.discordUserIds ?? [];
   const rawLevel = raw.security?.level;
   const level: SecurityLevel =
     typeof rawLevel === "string" && VALID_LEVELS.has(rawLevel as SecurityLevel)
@@ -385,9 +390,13 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
           : {},
       useBrokerSessions: raw.telegram?.useBrokerSessions === true,
       respondToAllGroupMessages: raw.telegram?.respondToAllGroupMessages === true,
-      streamChannels: Array.isArray(raw.telegram?.streamChannels)
-        ? raw.telegram.streamChannels.map(String)
-        : [],
+      // Raw-source extraction preserves unquoted 64-bit ids (#81); map(String)
+      // fallback covers in-memory test injection where no rawIds were passed.
+      streamChannels: (rawIds?.telegramStreamChannels.length ?? 0) > 0
+        ? rawIds!.telegramStreamChannels
+        : Array.isArray(raw.telegram?.streamChannels)
+          ? raw.telegram.streamChannels.map(String)
+          : [],
     },
     discord: {
       token: typeof raw.discord?.token === "string" ? raw.discord.token.trim() : "",
@@ -399,12 +408,18 @@ function parseSettings(raw: Record<string, any>, discordUserIdsRaw: string[] = [
         : Array.isArray(raw.discord?.allowedUserIds)
           ? raw.discord.allowedUserIds.map(String)
           : [],
-      listenChannels: Array.isArray(raw.discord?.listenChannels)
-        ? raw.discord.listenChannels.map(String)
-        : [],
-      streamChannels: Array.isArray(raw.discord?.streamChannels)
-        ? raw.discord.streamChannels.map(String)
-        : [],
+      // Raw-source extraction preserves unquoted 64-bit snowflakes (#81); the
+      // map(String) fallback covers in-memory test injection (no rawIds passed).
+      listenChannels: (rawIds?.discordListenChannels.length ?? 0) > 0
+        ? rawIds!.discordListenChannels
+        : Array.isArray(raw.discord?.listenChannels)
+          ? raw.discord.listenChannels.map(String)
+          : [],
+      streamChannels: (rawIds?.discordStreamChannels.length ?? 0) > 0
+        ? rawIds!.discordStreamChannels
+        : Array.isArray(raw.discord?.streamChannels)
+          ? raw.discord.streamChannels.map(String)
+          : [],
       statusChannelId: typeof raw.discord?.statusChannelId === "string"
         ? raw.discord.statusChannelId.trim()
         : "",
@@ -511,22 +526,80 @@ function parseTimezoneOffsetMinutes(value: unknown, timezoneFallback?: string): 
 }
 
 /**
- * Extract discord.allowedUserIds as raw strings from the JSON text.
- * JSON.parse destroys precision on large numeric snowflakes (>2^53),
- * so we regex them out of the raw text first.
+ * Snowflake / channel-id lists (`discord.allowedUserIds`, `discord.listenChannels`,
+ * `discord.streamChannels`, `telegram.streamChannels`) are 64-bit ids. JSON.parse
+ * float-mangles any unquoted value above 2^53 (Number.MAX_SAFE_INTEGER), so a
+ * plain `map(String)` on the parsed array stringifies the WRONG number and the
+ * feed/listen match silently never fires (#81). We instead read the digits
+ * verbatim out of the raw JSON text BEFORE JSON.parse can destroy them.
  */
-function extractDiscordUserIds(rawText: string): string[] {
-  // Match the "discord" object's "allowedUserIds" array values
-  const discordBlock = rawText.match(/"discord"\s*:\s*\{[\s\S]*?\}/);
-  if (!discordBlock) return [];
-  const arrayMatch = discordBlock[0].match(/"allowedUserIds"\s*:\s*\[([\s\S]*?)\]/);
-  if (!arrayMatch) return [];
+export interface RawIdLists {
+  discordUserIds: string[];
+  discordListenChannels: string[];
+  discordStreamChannels: string[];
+  telegramStreamChannels: string[];
+}
+
+/**
+ * Return the substring of `rawText` for the top-level object value of `blockKey`
+ * (`"discord": { … }`), brace-balanced and string-literal-aware so a nested
+ * object (e.g. `channelDirectories`) or a value containing braces does not
+ * truncate the match. Returns null if the block is absent.
+ */
+function extractJsonBlock(rawText: string, blockKey: string): string | null {
+  const re = new RegExp(`"${blockKey}"\\s*:\\s*\\{`);
+  const m = re.exec(rawText);
+  if (!m) return null;
+  const start = m.index + m[0].length - 1; // index of the opening `{`
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < rawText.length; i++) {
+    const ch = rawText[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return rawText.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract the elements of `"<arrayKey>": [ … ]` from a JSON block as raw strings.
+ * Quoted elements are taken verbatim (so non-numeric test ids survive); bare
+ * numeric elements (optionally negative — Telegram supergroup ids) are taken as
+ * their exact digit text, dodging the float rounding a JSON.parse would apply.
+ */
+function extractIdArrayFromBlock(block: string, arrayKey: string): string[] {
+  const arrMatch = new RegExp(`"${arrayKey}"\\s*:\\s*\\[([\\s\\S]*?)\\]`).exec(block);
+  if (!arrMatch) return [];
   const items: string[] = [];
-  // Match both quoted strings and bare numbers
-  for (const m of arrayMatch[1].matchAll(/("(\d+)"|(\d+))/g)) {
-    items.push(m[2] ?? m[3]);
+  // Quoted string (content verbatim) OR a bare signed integer token.
+  for (const m of arrMatch[1].matchAll(/"((?:[^"\\]|\\.)*)"|(-?\d+)/g)) {
+    if (m[1] !== undefined) items.push(m[1]);
+    else if (m[2] !== undefined) items.push(m[2]);
   }
   return items;
+}
+
+/** Read every precision-sensitive id list straight from the raw JSON text. */
+function extractRawIdLists(rawText: string): RawIdLists {
+  const discordBlock = extractJsonBlock(rawText, "discord");
+  const telegramBlock = extractJsonBlock(rawText, "telegram");
+  return {
+    discordUserIds: discordBlock ? extractIdArrayFromBlock(discordBlock, "allowedUserIds") : [],
+    discordListenChannels: discordBlock ? extractIdArrayFromBlock(discordBlock, "listenChannels") : [],
+    discordStreamChannels: discordBlock ? extractIdArrayFromBlock(discordBlock, "streamChannels") : [],
+    telegramStreamChannels: telegramBlock ? extractIdArrayFromBlock(telegramBlock, "streamChannels") : [],
+  };
 }
 
 export async function loadSettings(): Promise<Settings> {
@@ -534,7 +607,7 @@ export async function loadSettings(): Promise<Settings> {
   if (cached && cachedPath === path) return cached;
   const rawText = await Bun.file(path).text();
   const raw = JSON.parse(rawText);
-  cached = parseSettings(raw, extractDiscordUserIds(rawText));
+  cached = parseSettings(raw, extractRawIdLists(rawText));
   cachedPath = path;
   return cached;
 }
@@ -544,7 +617,7 @@ export async function reloadSettings(): Promise<Settings> {
   const path = settingsFile();
   const rawText = await Bun.file(path).text();
   const raw = JSON.parse(rawText);
-  cached = parseSettings(raw, extractDiscordUserIds(rawText));
+  cached = parseSettings(raw, extractRawIdLists(rawText));
   cachedPath = path;
   return cached;
 }

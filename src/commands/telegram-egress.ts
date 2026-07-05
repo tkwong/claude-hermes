@@ -423,24 +423,38 @@ export function clearTelegramStatus(chatId: string): void {
  * message from brokerTelegramProgress's status line (the feed keeps its own
  * message id map in start.ts). Mirrors discordStatusTransport's {post,edit,del}
  * shape so feedStatus can pick a transport by source.
+ *
+ * #81: the token is resolved LIVE from `getSettings().telegram.token` on every
+ * call (the `fallbackToken` is only used before settings are loaded / when a
+ * caller passes an explicit override). start.ts builds this transport ONCE at
+ * boot, so closing over a snapshot meant a rotated token silently killed the
+ * feed while every other egress path — which already reads the token live —
+ * kept working. Resolving per-call hot-reloads it for free.
  */
-export function telegramFeedTransport(token: string): {
+export function telegramFeedTransport(fallbackToken?: string): {
   post: (chatId: string, text: string) => Promise<string>;
   edit: (chatId: string, msgId: string, text: string) => Promise<unknown>;
   del: (chatId: string, msgId: string) => Promise<unknown>;
 } {
   const clip = (t: string): string => t.slice(0, TELEGRAM_MAX_LEN) || "⏳ …";
+  const liveToken = (): string => {
+    try {
+      return getSettings().telegram.token || fallbackToken || "";
+    } catch {
+      return fallbackToken || "";
+    }
+  };
   return {
     post: async (chatId, text) => {
-      const res = await callApi<{ ok: boolean; result: { message_id: number } }>(token, "sendMessage", {
+      const res = await callApi<{ ok: boolean; result: { message_id: number } }>(liveToken(), "sendMessage", {
         chat_id: chatId,
         text: clip(text),
       });
       return String(res.result.message_id);
     },
     edit: (chatId, msgId, text) =>
-      callApi(token, "editMessageText", { chat_id: chatId, message_id: Number(msgId), text: clip(text) }),
-    del: (chatId, msgId) => callApi(token, "deleteMessage", { chat_id: chatId, message_id: Number(msgId) }),
+      callApi(liveToken(), "editMessageText", { chat_id: chatId, message_id: Number(msgId), text: clip(text) }),
+    del: (chatId, msgId) => callApi(liveToken(), "deleteMessage", { chat_id: chatId, message_id: Number(msgId) }),
   };
 }
 
