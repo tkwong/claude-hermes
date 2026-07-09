@@ -817,6 +817,45 @@ describe("broker ipc (fake shim)", () => {
     await ipc2.close();
   });
 
+  // 2026-07-09 text-only ghost-answer loop: a lane that answered an inbound with
+  // PLAIN TEXT (no reply tool) sees its own transcript "answer" on every replay
+  // and keeps skipping the reply tool — the row never closes and the SLA loops.
+  // A REPLAYED row must carry the REPLAY marker telling the lane its earlier
+  // answer never landed; a LIVE push must NOT carry it.
+  test("hello-replay appends the REPLAY marker; live pushes stay unmarked", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-replaymark-"));
+    const sock2 = join(dir2, "broker.sock");
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+    });
+    // Live push first: shim connected, row delivered WITHOUT the marker.
+    const shim1 = new FakeShim(sock2);
+    await shim1.hello("rmk", token, 1);
+    await shim1.waitFor((m) => m.type === "hello_ack");
+    await ipc2.sendInbound("rmk", "original question", metaFor("rmk", "rm1"));
+    const live = await shim1.waitFor((m) => m.type === "inbound");
+    expect(String(live.content)).toBe("original question");
+    shim1.send({ type: "inbound_ack", sessionKey: "rmk", seq: live.seq }); // delivered, never answered
+    await ipc2.awaitDelivered("rmk", "rm1");
+    shim1.close();
+
+    // Reconnect (fresh shim = recycle/respawn): the replayed row carries the marker.
+    const shim2 = new FakeShim(sock2);
+    await shim2.hello("rmk", token, 2);
+    const replayed = await shim2.waitFor((m) => m.type === "inbound");
+    expect(String(replayed.content)).toStartWith("original question");
+    expect(String(replayed.content)).toContain("[REPLAY ⚠️");
+    expect(String(replayed.content)).toContain("via the reply tool");
+    shim2.close();
+    await ipc2.close();
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
   // #77: a FINAL reply that carries no seq (the reply targeted a different chat
   // than the inbound, so the shim's per-chat FIFO couldn't resolve one) must still
   // close the lane's oldest open row — otherwise it replays for 48h and the

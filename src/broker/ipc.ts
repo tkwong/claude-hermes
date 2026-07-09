@@ -498,8 +498,23 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     return text;
   }
 
+  /**
+   * Appended to a REPLAYED row's content. Live incident 2026-07-09: a lane
+   * answered an inbound with PLAIN TEXT (no reply tool) — the answer sat in its
+   * transcript but never reached the user. Every subsequent replay then read as
+   * "already answered" (the lane saw its own ghost answer in the transcript),
+   * so it emitted another text-only "(已答)", the row never closed, and the
+   * reply-SLA recycled the lane in a loop (the 8h/99-recycle incident, capped
+   * by a64b887 but not cured). The marker breaks the self-reinforcement: a
+   * replayed row explicitly tells the lane its earlier answer never landed.
+   */
+  const REPLAY_MARKER =
+    "\n\n[REPLAY ⚠️ this message has NO final reply yet. If your transcript shows an earlier answer, " +
+    "that answer was NEVER delivered — it was plain text, not a `reply` tool call. You MUST answer THIS " +
+    "message via the reply tool NOW; plain text output does not reach the user.]";
+
   /** Write one inbound row to a conn exactly once (per-seq idempotent). */
-  function deliverRow(conn: Conn, sessionKey: string, row: InboxRow): void {
+  function deliverRow(conn: Conn, sessionKey: string, row: InboxRow, deliverOpts?: { replayed?: boolean }): void {
     // Phase B: if the lane is sitting at a prompt awaiting a human answer, type
     // this inbound into its pane instead of delivering it as a fresh message —
     // and close the row (a relayed answer never gets an inbound_ack, so it would
@@ -522,7 +537,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       type: "inbound",
       sessionKey,
       seq: row.seq,
-      content: row.content,
+      // A replayed row carries the REPLAY marker so a lane that "remembers"
+      // answering it in a prior life knows that answer never left its
+      // transcript (text-only ghost answer → SLA recycle loop, 2026-07-09).
+      content: deliverOpts?.replayed ? row.content + REPLAY_MARKER : row.content,
       meta: parseMeta(row),
     });
     // The lane is now working on this inbound — kick the "typing…" indicator.
@@ -616,7 +634,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     }
     safeWrite(conn, { type: "hello_ack", sessionKey, replayCount: rows.length });
     for (const row of rows) {
-      deliverRow(conn, sessionKey, row);
+      deliverRow(conn, sessionKey, row, { replayed: true });
     }
     // Drain anything that arrived during replay, in seq order, deduped.
     conn.replaying = false;
