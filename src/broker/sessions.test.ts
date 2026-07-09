@@ -1199,6 +1199,46 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
     await sup.shutdown();
   });
+
+  test("reply-SLA N-cap: a forever-owed row stops recycling after slaMaxRecycles + alerts once (2026-07-09 unbounded-loop incident)", async () => {
+    // Live incident: a stuck relay answer left a row unanswerable, so the SLA
+    // recycled the SAME owed row every 5.5 min for ~8 h (99×). The breaker never
+    // caught it because each respawn's stable-reset cleared `failures`. The N-cap
+    // is a SEPARATE counter immune to stable-reset: after slaMaxRecycles on the
+    // same owedAt it gives up (alerts once + stops recycling), leaving the lane live.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000, // fires between recycles → clears `failures` → defeats the breaker (the bug)
+      breakerThreshold: 5, // production-like; proves the N-cap works even when the breaker can't
+      slaMaxRecycles: 3,
+      transcriptMtimeMs: () => txFrozen, // transcript never advances → always stale
+      oldestUnansweredAt: () => 1, // an ancient, forever-owed row
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      capturePaneText: () => "", // no selector, no busy status → the recycle branch
+    });
+    await sup.ensureSession("workspace:stuck", "/tmp/p");
+    sup.markPong("workspace:stuck");
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    // The production loop: each SLA sweep recycles → shim reconnects (markPong) → live again.
+    for (let i = 0; i < 8; i++) {
+      clock += 80_000; // > replySlaMs + stableResetMs, < the 90s suspend-gap threshold
+      await sup.sweep();
+      sup.markPong("workspace:stuck");
+    }
+    const slaKills = calls.filter((c) => c.args[0] === "kill-session").length - killsBefore;
+    expect(slaKills).toBe(3); // capped at slaMaxRecycles — NOT 8 (unbounded)
+    expect(alerts.some((a) => a.sk === "workspace:stuck" && /gave up|stuck|SLA/i.test(a.msg))).toBe(true);
+    await sup.shutdown();
+  });
+
   test("tryRelayInbound types the answer + clears relayPending only when one is pending", async () => {
     const { sup, calls } = makeSup();
     await sup.ensureSession("workspace:rl", "/tmp/p");

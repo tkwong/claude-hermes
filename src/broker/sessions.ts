@@ -100,6 +100,15 @@ export interface SessionEntry {
    * sweep falls back to recycling the lane.
    */
   relayPending?: { since: number; promptTail: string; numbered?: boolean };
+  /**
+   * Reply-SLA N-cap streak (2026-07-09 unbounded-loop incident). `slaOwedAt` is
+   * the owed-row timestamp the SLA has been recycling for; `slaRecycles` counts
+   * the recycles on THAT row. Separate from `failures` (which stable-reset clears,
+   * defeating the breaker) so a forever-owed row is given up after slaMaxRecycles
+   * instead of recycling every ~5.5 min indefinitely.
+   */
+  slaOwedAt?: number;
+  slaRecycles?: number;
 }
 
 /**
@@ -185,6 +194,14 @@ export interface SessionSupervisorOptions {
    *  this) AND whose transcript has been silent this long is wedged — post a
    *  status + recycle. Default 5 min; 0 disables. */
   replySlaMs?: number;
+  /**
+   * Reply-SLA N-cap: after this many consecutive SLA recycles of the SAME owed
+   * row (one that never becomes answered), give up — alert once + stop recycling —
+   * instead of looping forever. A counter immune to the stable-reset that clears
+   * `failures` and defeats the breaker (2026-07-09 incident: 99 recycles / 8 h).
+   * Default 5.
+   */
+  slaMaxRecycles?: number;
   /**
    * Phase B: if the SLA breach finds an interactive selector, arm a relay
    * (don't recycle yet) and wait for the human to answer. If no answer arrives
@@ -386,6 +403,7 @@ const DEFAULT_IDLE_REAP_MS = 60 * 60_000; // 1 hour of no user activity → reap
 const DEFAULT_FLEET_SILENCE_MS = 5 * 60_000; // no pong from ANY lane this long → exit for a clean respawn
 const DEFAULT_SUSPEND_GRACE_MS = 30_000; // post-wake reconnect window before the wedge recycle re-arms
 const DEFAULT_CONN_LOST_GRACE_MS = 30_000; // how long a dropped shim socket may stay disconnected before the conn-count recycle
+const DEFAULT_SLA_MAX_RECYCLES = 5; // give up SLA-recycling a forever-owed row after this many (don't loop infinitely)
 const DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux";
 
 /**
@@ -725,6 +743,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
   const transcriptMtimeFn = opts.transcriptMtimeMs ?? transcriptMtimeMs;
   const replySlaMs = opts.replySlaMs ?? 300_000;
+  const slaMaxRecycles = opts.slaMaxRecycles ?? DEFAULT_SLA_MAX_RECYCLES;
   const relayBoundMs = opts.relayBoundMs ?? 600_000;
   const capturePaneFn = opts.capturePaneText ?? tmuxCapturePane;
   const sendKeysFn = opts.sendKeys ?? tmuxSendKeysRaw;
@@ -1743,9 +1762,33 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // live status line and still recycles.
                 log(`sweep: lane ${entry.sessionKey} SLA breach but pane shows active work (${busyStatus.split("\n")[0]}); deferring recycle`);
               } else {
-                try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
-                log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling`);
-                pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
+                // N-cap (2026-07-09 incident): don't SLA-recycle the SAME owed row
+                // forever. Track the owedAt streak in a counter immune to the
+                // stable-reset that clears `failures` (which is why the breaker never
+                // caught the 8h / 99-recycle loop). After slaMaxRecycles, give up:
+                // alert once + STOP recycling, leaving the lane live so it still
+                // handles NEW messages (the stuck row needs a /recycle or a re-send).
+                if (entry.slaOwedAt === owedAt) {
+                  entry.slaRecycles = (entry.slaRecycles ?? 0) + 1;
+                } else {
+                  entry.slaOwedAt = owedAt;
+                  entry.slaRecycles = 1;
+                }
+                if (entry.slaRecycles > slaMaxRecycles) {
+                  if (entry.slaRecycles === slaMaxRecycles + 1) {
+                    log(`sweep: lane ${entry.sessionKey} reply-SLA gave up after ${slaMaxRecycles} recycles on a stuck owed row (owed ${owedS}s); holding — needs /recycle or a re-send`);
+                    try {
+                      onAlert?.(entry.sessionKey, `reply-SLA gave up after ${slaMaxRecycles} recycles — a row is stuck unanswerable (owed ${owedS}s); /recycle or re-send`);
+                    } catch {
+                      /* never crash the sweep */
+                    }
+                  }
+                  // stop the infinite loop — do NOT recycle again
+                } else {
+                  try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
+                  log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling (${entry.slaRecycles}/${slaMaxRecycles})`);
+                  pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
+                }
               }
             }
           }
