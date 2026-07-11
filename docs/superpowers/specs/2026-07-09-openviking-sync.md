@@ -154,18 +154,66 @@ cwd**; only sync cwds that are 1:1 with a project/owner.
 - **Phase 2 (downstream, in `hermes-multiuser-design`):** membership gate + DM
   `search_peer` "my projects" view consumes the freshly-synced tenants.
 
-## Open questions (for review)
-1. **Scope:** sync only the mapped-cwd allow-list, or every project dir with a
-   `MEMORY.md`? Include the daemon catch-all cwd (mixes users — privacy risk) or
-   exclude it?
-2. **Timeliness bar:** near-real-time (B / enqueue) or is ≤15 min (A / polling)
-   enough? — drives B vs A.
-3. **Redaction scope:** secret-shaped patterns enough, or also scrub owner `USER.md`
-   personal facts?
-4. **Tenant naming:** reuse the existing per-project tenant (merge hermes live memory
-   into the same tenant as the wiki narrative) or a separate namespace (e.g.
-   `hermes-<slug>`)? The wiki ingester writes `viking://user/memories/wiki-<project>.md`;
-   hermes could write `…/hermes-<project>.md` under the same tenant to coexist without
-   overwriting.
-5. **state.db digest:** sync it too (binary/SQLite from a different dir, or re-render
-   via `buildRuntimeMemoryDigest`) or is `MEMORY.md` alone enough for v1?
+## Decisions (2026-07-11, Benjamin)
+
+1. **Scope → sync everything, incl. the daemon catch-all cwd.** OpenViking is
+   Benjamin's own managed / self-hosted, trusted store, so the catch-all's mixed
+   content is acceptable. (Still exclude the ephemeral dispatch-temp cwds — pure
+   noise, no real `MEMORY.md`.)
+2. **Timeliness → ≤15 min is enough** ("depends on volume"). So option **A (launchd
+   polling sweep)** is the acceptable baseline; the B-hybrid seam-enqueue stays as the
+   upgrade if volume/latency warrants. **Lean A first** — simplest, zero broker coupling.
+3. **Redaction → secret-shaped patterns only.** No need to scrub owner `USER.md`
+   personal facts (self-hosted, trusted). Secret-shaped stays a hard gate — secrets
+   must never leave, even to a self-host.
+4. **Tenant naming → new namespace** (e.g. `hermes-<slug>`), NOT merged into the wiki
+   tenant. Benjamin considers the wiki tenant likely obsolete / low-value, so hermes
+   lives in its own namespace and the wiki pipeline can be retired separately later.
+5. **state.db → NOT in v1** (`MEMORY.md` only). Analysis below.
+
+### What `state.db` is (analysis for Q5)
+
+`<cwd>/.claude/hermes/state.db` (`paths.ts:74`) is hermes's SQLite state store. Tables
+(`state/migrations/*.sql`): `sessions` + `messages` (the **raw user/assistant
+conversation transcript**), `memory_entries` (structured durable key/value facts, scope
+user/workspace), plus operational/telemetry tables (`skills`, `skill_runs`,
+`learn_events`, `jobs`, `digests`, `kv`, `channel_policies`). The per-run digest the
+agent sees is rendered from it by `buildRuntimeMemoryDigest` (`runtime-digest.ts`) —
+top-N recent facts + short excerpts of recent session messages.
+
+**Recommendation: v1 syncs `MEMORY.md` only; leave state.db out.**
+- `MEMORY.md` is *curated / digested* memory — high signal-to-noise, exactly what
+  semantic recall wants.
+- `state.db` is binary SQLite in a *different* dir; syncing it needs a query→text
+  export step, not a file copy.
+- Its `sessions/messages` are **raw private transcript** — largest volume + most
+  sensitive; pushing raw conversation into OpenViking is the biggest exposure even
+  self-hosted, and adds noise to recall.
+- Its `memory_entries` facts are mostly what gets digested into `MEMORY.md` anyway.
+- **v2 upgrade if recall proves too shallow:** export `memory_entries` durable facts
+  (structured, bounded) — *not* the raw messages. Raw-transcript semantic search is a
+  separate, higher-cost use case to decide deliberately.
+
+### OpenViking security surface (answer to Q3's follow-up)
+
+For **today (single-owner, self-hosted, all-trusted)** the risk is low — every tenant
+is Benjamin's, so the gaps below don't bite yet. They become **hard requirements at
+multi-user (Phase 2)**:
+- **No ACL — `search_peer` reads ANY tenant.** OpenViking does not authorize
+  per-tenant. Once other users have tenants, user A's key could read user B's memory.
+  ⇒ the access boundary MUST live in hermes (the membership gate), never in OpenViking
+  (same conclusion as `hermes-multiuser-design`).
+- **Admin `list_projects` returns every tenant's `api_key`** — an admin/root key
+  exposes all tenant keys. Keep root/admin keys in the keychain (already done); never
+  log or echo them.
+- **CF-Access fronts the host** (good — not public) + **no redaction at rest**
+  (plaintext stored — hence redact-before-push). Self-hosting contains the blast radius
+  to Benjamin's own infra.
+- **Net:** openviking-sync (push-only, single-owner) is safe to ship now; the no-ACL
+  reality is a Phase-2 (multi-user read side) gate, not a blocker here.
+
+## Next step
+Decisions locked → `writing-plans` → implementation. Build order: **Phase 0** (redaction
+secret-shaped filter + cwd allow-list incl. catch-all, excl. dispatch-temps) → **Phase 1**
+(option A: launchd polling sweep, incremental via mtime/hash, writing to the `hermes-<slug>`
+namespace, reusing the wiki script's OpenViking write path).
