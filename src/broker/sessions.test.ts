@@ -1196,6 +1196,12 @@ describe("session supervisor (stubbed spawn)", () => {
       await sup.sweep();
     }
     expect(statuses.some((s) => s.sk === "workspace:sla" && s.text.startsWith("🔄"))).toBe(true);
+    // The status must carry TEXT, not a bare emoji. Discord jumbo-renders an
+    // emoji-ONLY message (a giant blue 🔄) and it tells the operator nothing about
+    // what happened — Benjamin: "第一好核突" (2026-07-17).
+    const slaStatus = statuses.find((s) => s.text.startsWith("🔄"))!;
+    expect(slaStatus.text.length).toBeGreaterThan(4);
+    expect(/[a-z一-鿿]/i.test(slaStatus.text)).toBe(true); // has real words, not just symbols
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
     await sup.shutdown();
   });

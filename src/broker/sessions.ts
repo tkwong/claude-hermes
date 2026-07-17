@@ -1706,7 +1706,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           entry.relayPending = undefined;
           const boundOwedAt = oldestUnansweredAt?.(entry.sessionKey) ?? null;
           if (boundOwedAt !== null && now() - boundOwedAt > replySlaMs) {
-            try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
+            // Carry TEXT, not a bare emoji: Discord jumbo-renders an emoji-only
+            // message into a giant symbol that tells the operator nothing.
+            try {
+              onStatus?.(entry.sessionKey, "🔄 個 prompt 冇人答,重啟緊條 lane / restarting (prompt unanswered)");
+            } catch {
+              /* never crash the sweep */
+            }
             log(`sweep: lane ${entry.sessionKey} relay prompt unanswered; recycling`);
             pending.push(recycleSession(entry.sessionKey, "relay prompt unanswered (sweep)").catch(() => undefined));
           } else {
@@ -1785,7 +1791,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   }
                   // stop the infinite loop — do NOT recycle again
                 } else {
-                  try { onStatus?.(entry.sessionKey, "🔄"); } catch { /* never crash the sweep */ }
+                  // Carry TEXT, not a bare emoji: Discord jumbo-renders an emoji-only
+                  // message into a giant symbol that tells the operator nothing.
+                  const owedMin = Math.max(1, Math.round(owedS / 60));
+                  try {
+                    onStatus?.(entry.sessionKey, `🔄 ${owedMin} 分鐘冇回應,重啟緊條 lane / restarting (no reply ${owedMin}m)`);
+                  } catch {
+                    /* never crash the sweep */
+                  }
                   log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling (${entry.slaRecycles}/${slaMaxRecycles})`);
                   pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
                 }
