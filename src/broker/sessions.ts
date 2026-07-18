@@ -115,6 +115,9 @@ export interface SessionEntry {
    * nudgeMaxCount nudges TOTAL, then the recycle path owns it.
    */
   nudge?: { owedAt: number; count: number; lastAt: number };
+  /** The owedAt already announced by the busy-defer's ⏳ one-shot status, so a
+   *  long busy stretch posts ONE notice per owed row, not one per 30s sweep. */
+  deferNotedOwedAt?: number;
 }
 
 /**
@@ -1790,6 +1793,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // false-positive 2026-06-26). Defer; a genuinely wedged lane has no
                 // live status line and still recycles.
                 log(`sweep: lane ${entry.sessionKey} SLA breach but pane shows active work (${busyStatus.split("\n")[0]}); deferring recycle`);
+                // Visibility (2026-07-18 "又無提示" complaint): a silent hold reads
+                // as a dead lane from the channel. ONE ⏳ notice per owed row.
+                if (entry.deferNotedOwedAt !== owedAt) {
+                  entry.deferNotedOwedAt = owedAt;
+                  try {
+                    onStatus?.(entry.sessionKey, "⏳ 佢仲做緊嘢（見到 active work），唔重啟住 / still working — holding");
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                }
               } else {
                 // Reply-egress nudge (spec 2026-07-18): the transcript advanced AFTER
                 // the owed message arrived — claude worked on it (typically it answered
@@ -1814,6 +1827,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                     log(
                       `sweep: lane ${entry.sessionKey} answered-but-no-egress (owed ${owedS}s); nudged (#${entry.nudge.count}/${nudgeMaxCount}) instead of recycling`,
                     );
+                    // Visibility: tell the channel the broker is on it (bounded by
+                    // the nudge budget, so at most nudgeMaxCount posts per row).
+                    try {
+                      onStatus?.(entry.sessionKey, `💬 佢寫咗答案但未送出，提咗佢補返 (${entry.nudge.count}/${nudgeMaxCount}) / nudged to resend`);
+                    } catch {
+                      /* never crash the sweep */
+                    }
                   }
                   // budget remains → hold the recycle (also inside the cooldown window)
                   nudgeHolds = true;

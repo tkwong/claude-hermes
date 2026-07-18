@@ -1249,6 +1249,92 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("visibility: a nudge posts a user-visible status; a busy-defer posts ONE per owed row (2026-07-18 '又無提示' complaint)", async () => {
+    // The nudge/defer machinery held recycles silently (log-only) — from the
+    // channel the lane just looked dead for longer. Each nudge now posts a 💬
+    // status (bounded by the nudge budget); the busy-defer posts a single ⏳
+    // one-shot per owed row (NOT one per 30s sweep).
+    let clock = 9_000_000;
+    let owed = 9_000_000;
+    const statuses: string[] = [];
+    // Busy pane: parsePaneStatus non-null → the #76 defer branch.
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 1, // ancient → txStale always > replySlaMs
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => "✶ Cogitating… (1m 2s · ↓ 4.1k tokens)",
+      onStatus: (_sk, text) => {
+        statuses.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:vis", "/tmp/p");
+    sup.markPong("workspace:vis");
+    await sup.sweep();
+    // Three trips while busy → exactly ONE ⏳ one-shot, no spam.
+    clock += 80_000;
+    sup.markPong("workspace:vis");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:vis");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:vis");
+    await sup.sweep();
+    expect(statuses.filter((t) => t.includes("⏳")).length).toBe(1);
+    // A NEW owed row → one fresh one-shot.
+    owed = clock + 5_000;
+    clock += 80_000;
+    sup.markPong("workspace:vis");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:vis");
+    await sup.sweep();
+    expect(statuses.filter((t) => t.includes("⏳")).length).toBe(2);
+    await sup.shutdown();
+  });
+
+  test("visibility: each nudge fire posts a 💬 status (bounded by the nudge budget)", async () => {
+    let clock = 9_000_000;
+    const owed = 9_000_000;
+    const statuses: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 120_000,
+      nudgeMaxCount: 2,
+      transcriptMtimeMs: () => 9_030_000, // advanced after owedAt → nudge path
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => "", // idle pane
+      sendKeys: () => {},
+      onStatus: (_sk, text) => {
+        statuses.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:vn", "/tmp/p");
+    sup.markPong("workspace:vn");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:vn");
+    await sup.sweep(); // owed 80s but txStale 50s → no trip yet
+    clock += 80_000;
+    sup.markPong("workspace:vn");
+    await sup.sweep(); // trip → nudge #1
+    clock += 80_000;
+    sup.markPong("workspace:vn");
+    await sup.sweep(); // cooldown → no new
+    expect(statuses.filter((t) => t.includes("💬")).length).toBe(1);
+    clock += 80_000;
+    sup.markPong("workspace:vn");
+    await sup.sweep(); // past cooldown → nudge #2
+    expect(statuses.filter((t) => t.includes("💬")).length).toBe(2);
+    await sup.shutdown();
+  });
+
   test("reply-egress nudge: answered-but-no-egress → typed nudge (not recycle), cooldown holds, budget exhausted → recycle", async () => {
     // Spec 2026-07-18: claude produced a complete answer (transcript advanced AFTER
     // the owed message) but forgot the reply tool → the row stays owed. Recycling
