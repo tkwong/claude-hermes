@@ -1191,7 +1191,13 @@ export async function brokerCreateThread(
   parentChatId: string,
   name: string,
   seedText?: string,
-): Promise<{ threadId: string; parentId: string }> {
+): Promise<{
+  threadId: string;
+  parentId: string;
+  threadSessionKey: string;
+  threadCwd: string;
+  threadName: string;
+}> {
   const config = getSettings().discord;
   if (!config.token) {
     throw new Error("brokerCreateThread: Discord token not configured");
@@ -1235,7 +1241,19 @@ export async function brokerCreateThread(
   console.log(
     `[Discord] broker thread created: ${thread.id} name="${cleanName}" parent=${parentChatId} (session ${sessionKey})`,
   );
-  return { threadId: thread.id, parentId: parentChatId };
+  return {
+    threadId: thread.id,
+    parentId: parentChatId,
+    // Delegate-to-thread (threads-as-tasks A): the NEW thread lane's identity,
+    // so the broker can inject a `task` as its first inbound through the normal
+    // sendInbound path. Derivations match the live inbound path exactly —
+    // sessionKey as runner.ts execClaude derives it (threadKey(source, threadId)),
+    // cwd as handleMessageCreate resolves it (thread → parent channel →
+    // channelDirectories; trackKnownThread above makes the parent resolvable).
+    threadSessionKey: threadKey("discord", thread.id),
+    threadCwd: resolveChannelCwd(thread.id),
+    threadName: thread.name ?? cleanName,
+  };
 }
 
 // --- Reaction directive extraction (same as telegram.ts) ---

@@ -427,6 +427,115 @@ describe("broker ipc (fake shim)", () => {
     shim2.close();
   });
 
+  // Threads-as-tasks (spec 2026-07-18, A): create_thread with a `task` delegates
+  // work to the NEW thread's own lane. The broker injects the task through the
+  // SAME sendInbound path as real user messages — sessionKey = the new thread's
+  // lane (from onCreateThread's threadSessionKey), synthetic UNIQUE message_id
+  // `deleg:<threadId>` — which lazily spawns the lane and leaves a durable,
+  // replayable row. A redelivered frame (same thread) dedups on the UNIQUE key.
+  test("create_thread with task injects a delegated inbound for the thread lane (dedup on redelivery)", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-deleg-"));
+    const sock2 = join(dir2, "broker.sock");
+    const ensured2: string[] = [];
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async (sk) => {
+        ensured2.push(sk);
+      },
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+      onCreateThread: async () => ({
+        threadId: "T-100",
+        parentId: "chan-A",
+        threadSessionKey: "thread:discord:T-100",
+        threadCwd: "/tmp/projA",
+        threadName: "build the exporter",
+      }),
+    });
+    const shim = new FakeShim(sock2);
+    await shim.hello("parent-lane", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    shim.send({
+      type: "create_thread",
+      sessionKey: "parent-lane",
+      rpcId: "d1",
+      parent_chat_id: "chan-A",
+      name: "build the exporter",
+      task: "Export the monthly report to CSV and post it here.",
+    });
+    const ack = await shim.waitFor((m) => m.type === "create_thread_ack" && m.rpcId === "d1");
+    expect(ack.ok).toBe(true);
+    expect(ack.threadId).toBe("T-100");
+    expect(ack.delegated).toBe(true);
+
+    // The delegated row: persisted for the NEW thread's lane under the synthetic
+    // UNIQUE id, carrying the B prompt-frame ([Thread task: …]) + the task text.
+    const row = getRowByMsgId(db, "deleg:T-100");
+    expect(row).not.toBeNull();
+    expect(row!.sessionKey).toBe("thread:discord:T-100");
+    expect(row!.chatId).toBe("T-100");
+    expect(row!.content).toContain("[Thread task: build the exporter]");
+    expect(row!.content).toContain("Message: Export the monthly report to CSV and post it here.");
+    // The injection went through the normal lazy-spawn machinery.
+    expect(ensured2).toContain("thread:discord:T-100");
+
+    // Redelivery of the SAME frame (e.g. shim retry after a lost ack; the fake
+    // returns the same threadId) must dedup: no second row, no second ensure.
+    shim.send({
+      type: "create_thread",
+      sessionKey: "parent-lane",
+      rpcId: "d2",
+      parent_chat_id: "chan-A",
+      name: "build the exporter",
+      task: "Export the monthly report to CSV and post it here.",
+    });
+    const ack2 = await shim.waitFor((m) => m.type === "create_thread_ack" && m.rpcId === "d2");
+    expect(ack2.ok).toBe(true);
+    const n = db
+      .query("SELECT COUNT(*) AS n FROM inbox WHERE discord_msg_id = 'deleg:T-100'")
+      .get() as { n: number };
+    expect(n.n).toBe(1);
+    expect(ensured2.filter((k) => k === "thread:discord:T-100")).toHaveLength(1);
+
+    // The durable row replays into the thread lane when it spawns (hello replay).
+    const laneShim = new FakeShim(sock2);
+    await laneShim.hello("thread:discord:T-100", token, 2);
+    const delivered = await laneShim.waitFor((m) => m.type === "inbound");
+    expect(String(delivered.content)).toContain("[Thread task: build the exporter]");
+
+    shim.close();
+    laneShim.close();
+    await ipc2.close();
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // Fail-safe: an onCreateThread implementation that does NOT return the new
+  // lane's identity (threadSessionKey/threadCwd) still creates the thread, but
+  // the task cannot be injected — the ack must say delegated:false (never lie
+  // to the lane that work was handed off) and no row may be persisted.
+  test("create_thread task without threadSessionKey from the callback → delegated:false, no row", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("nodeleg", token, 3);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    // beforeEach harness onCreateThread returns only {threadId, parentId}.
+    shim.send({
+      type: "create_thread",
+      sessionKey: "nodeleg",
+      rpcId: "d3",
+      parent_chat_id: "chan-A",
+      name: "orphan task",
+      task: "this cannot be delegated",
+    });
+    const ack = await shim.waitFor((m) => m.type === "create_thread_ack" && m.rpcId === "d3");
+    expect(ack.ok).toBe(true); // thread itself was created
+    expect(ack.delegated).toBe(false);
+    expect(getRowByMsgId(db, "deleg:thread-xyz")).toBeNull();
+    shim.close();
+  });
+
   // Layer A2 (single-flight): startBrokerIpc unconditionally unlink()ed the socket
   // before bind, so a second daemon could steal a live incumbent's socket and
   // orphan its shims. The bind must probe first: refuse if a live owner answers,

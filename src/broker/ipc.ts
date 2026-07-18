@@ -216,13 +216,27 @@ export interface BrokerIpcOptions {
    * `create_thread` tool, returning the new thread id (Claude then replies into
    * it). Optional — when absent the shim's tool acks an error. The implementation
    * enforces the allowlist + per-session ownership (broker never re-checks).
+   *
+   * `threadSessionKey`/`threadCwd`/`threadName` identify the NEW thread's own
+   * lane (threads-as-tasks A): the platform layer derives them exactly like a
+   * live inbound would (thread → session key, parent channel → cwd), so the
+   * broker can inject a delegated `task` through the normal sendInbound path
+   * without knowing any platform routing itself. Optional — an implementation
+   * that omits them still creates threads, but a `task` cannot be injected
+   * (the ack carries delegated:false).
    */
   onCreateThread?: (r: {
     sessionKey: string;
     parentChatId: string;
     name: string;
     seedText?: string;
-  }) => Promise<{ threadId: string; parentId: string }>;
+  }) => Promise<{
+    threadId: string;
+    parentId: string;
+    threadSessionKey?: string;
+    threadCwd?: string;
+    threadName?: string;
+  }>;
   /**
    * Searches the lane's OWN durable memory + past conversation for the shim's
    * `recall_memory` tool, returning newest-first hits. The lane can only ever
@@ -791,6 +805,9 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const parentChatId = asString(msg.parent_chat_id);
     const name = asString(msg.name) ?? "";
     const seedText = asString(msg.seed_text) ?? undefined;
+    // Delegate-to-thread (threads-as-tasks A): a non-empty `task` becomes the
+    // NEW thread lane's first inbound after the thread is created.
+    const task = (asString(msg.task) ?? "").trim();
     // The parent inbound row this create_thread answers. Creating a thread IS the
     // lane's response to that message, so mark it answered on success — otherwise
     // the delivered-not-answered row replays on every reconnect/recycle and the
@@ -817,7 +834,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const prev = replyChains.get(sessionKey) ?? Promise.resolve();
     const run = prev.then(async () => {
       try {
-        const { threadId, parentId } = await withTimeout(
+        const { threadId, parentId, threadSessionKey, threadCwd, threadName } = await withTimeout(
           opts.onCreateThread!({ sessionKey, parentChatId, name, seedText }),
           egressTimeoutMs,
           `onCreateThread(${sessionKey})`,
@@ -830,7 +847,49 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           }
           seqToMsgId.delete(seq);
         }
-        safeWrite(c, { type: "create_thread_ack", sessionKey, rpcId, ok: true, threadId, parentId });
+        // Delegate-to-thread (threads-as-tasks A): inject the task as the NEW
+        // thread lane's first inbound through the SAME sendInbound path as a
+        // real user message — the lane spawns via the normal lazy machinery and
+        // the row replays durably. The synthetic message_id is deterministic
+        // per thread (`deleg:<threadId>`), so a redelivered create_thread frame
+        // dedups on the UNIQUE key instead of double-prompting the lane (this
+        // also settles the deferred "create_thread replay" note, 2026-06-10
+        // review). The content carries the B prompt-frame ([Thread task: …]) +
+        // who delegated; meta has NO `raw`, so the prompt-relay can never type
+        // it into a wedged pane (#69).
+        let delegated = false;
+        if (task) {
+          if (!threadSessionKey || !threadCwd) {
+            logErr(
+              `create_thread task from ${sessionKey} ignored: onCreateThread returned no threadSessionKey/threadCwd`,
+            );
+          } else {
+            const content = [
+              `[Thread task: ${threadName ?? name}]`,
+              `[Delegated by lane ${sessionKey}] 呢個 thread 嘅 title 係你嘅 task goal,唔使等 user 重覆講.`,
+              `Message: ${task}`,
+            ].join("\n");
+            try {
+              await sendInboundImpl(threadSessionKey, content, {
+                chat_id: threadId,
+                message_id: `deleg:${threadId}`,
+                user: `lane:${sessionKey}`,
+                user_id: "",
+                ts: new Date().toISOString(),
+                thread_id: threadId,
+                cwd: threadCwd,
+                // create_thread is Discord-only today (Telegram topics are
+                // deferred per the telegram plan), so the delegated row routes
+                // its egress like any Discord inbound.
+                source: "discord",
+              });
+              delegated = true;
+            } catch (e) {
+              logErr(`create_thread task injection for ${threadId} failed: ${String(e)}`);
+            }
+          }
+        }
+        safeWrite(c, { type: "create_thread_ack", sessionKey, rpcId, ok: true, threadId, parentId, delegated });
       } catch (e) {
         const error =
           e instanceof Error && /allowlist|owned|not configured/i.test(e.message)
@@ -1292,38 +1351,50 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   }, pingIntervalMs);
   heartbeat.unref();
 
+  /**
+   * Persist (de-dup by discord_msg_id), ensure the lane, push inbound. Shared
+   * by the public BrokerIpc.sendInbound AND the create_thread `task` injection
+   * (delegate-to-thread), so a delegated task takes EXACTLY the real-message
+   * path: durable row, lazy lane spawn, ordered replay.
+   */
+  async function sendInboundImpl(
+    sessionKey: string,
+    content: string,
+    meta: InboxMeta,
+  ): Promise<{ seq: number; inserted: boolean }> {
+    // 1. Persist BEFORE dispatch (UNIQUE de-dup makes gateway-resume
+    //    re-delivery a no-op). recordInbound returns inserted:false on a dup.
+    const rec = recordInbound(db, {
+      sessionKey,
+      discordMsgId: meta.message_id,
+      chatId: meta.chat_id,
+      threadId: meta.thread_id ?? null,
+      content,
+      meta,
+    });
+    if (rec.seq >= 0) seqToMsgId.set(rec.seq, meta.message_id);
+    // A dup (gateway-resume resend) is either already in flight or already
+    // answered — do NOT re-ensure/re-push. The runner skips awaitDelivered
+    // for inserted:false too, so there's no waiter to satisfy.
+    if (!rec.inserted) return rec;
+    // 2. Ensure the lane exists (lazy cold-start). A failed spawn is logged
+    //    but never thrown out of the lane (per-session isolation): the row is
+    //    durable and replays once the shim eventually connects.
+    try {
+      await opts.ensureSession(sessionKey, meta.cwd);
+    } catch (e) {
+      logErr(`ensureSession(${sessionKey}) failed: ${String(e)}`);
+    }
+    // 3. Push if a shim is already connected; otherwise hello-driven replay
+    //    will (re)deliver in seq order.
+    const row = getRow(db, rec.seq);
+    if (row) pushInbound(sessionKey, row);
+    return rec;
+  }
+
   // ---- broker -> runner API ----
   const ipc: BrokerIpc = {
-    async sendInbound(sessionKey, content, meta) {
-      // 1. Persist BEFORE dispatch (UNIQUE de-dup makes gateway-resume
-      //    re-delivery a no-op). recordInbound returns inserted:false on a dup.
-      const rec = recordInbound(db, {
-        sessionKey,
-        discordMsgId: meta.message_id,
-        chatId: meta.chat_id,
-        threadId: meta.thread_id ?? null,
-        content,
-        meta,
-      });
-      if (rec.seq >= 0) seqToMsgId.set(rec.seq, meta.message_id);
-      // A dup (gateway-resume resend) is either already in flight or already
-      // answered — do NOT re-ensure/re-push. The runner skips awaitDelivered
-      // for inserted:false too, so there's no waiter to satisfy.
-      if (!rec.inserted) return rec;
-      // 2. Ensure the lane exists (lazy cold-start). A failed spawn is logged
-      //    but never thrown out of the lane (per-session isolation): the row is
-      //    durable and replays once the shim eventually connects.
-      try {
-        await opts.ensureSession(sessionKey, meta.cwd);
-      } catch (e) {
-        logErr(`ensureSession(${sessionKey}) failed: ${String(e)}`);
-      }
-      // 3. Push if a shim is already connected; otherwise hello-driven replay
-      //    will (re)deliver in seq order.
-      const row = getRow(db, rec.seq);
-      if (row) pushInbound(sessionKey, row);
-      return rec;
-    },
+    sendInbound: sendInboundImpl,
 
     awaitDelivered(sessionKey, discordMsgId, timeoutMs = DEFAULT_DELIVER_TIMEOUT_MS) {
       return new Promise<void>((resolve, reject) => {

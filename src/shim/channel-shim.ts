@@ -108,8 +108,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         "to spin up a separate session for a sub-task: the new thread becomes its own " +
         "Claude session (threads => session), so the user can continue that sub-task there " +
         "in isolation. Pass the parent channel's chat_id from the <channel> frame (must be a " +
-        "top-level channel — Discord has no threads-in-threads). After it returns thread_id, " +
-        "call `reply` with chat_id=<thread_id> to post into the new thread.",
+        "top-level channel — Discord has no threads-in-threads). Give the thread a NAME that " +
+        "states the sub-task's GOAL — that name is shown to the thread's session as its task. " +
+        "To DELEGATE the work, also pass `task` (the full task text): the thread's own " +
+        "session then spawns and starts working on it immediately — do NOT post the task " +
+        "yourself, just tell the user the sub-task is delegated to <#thread_id>. Without " +
+        "`task`, nothing runs in the thread until someone posts there: after it returns " +
+        "thread_id, call `reply` with chat_id=<thread_id> to post into the new thread.",
       inputSchema: {
         type: "object",
         required: ["chat_id", "name"],
@@ -122,6 +127,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           seed_text: {
             type: "string",
             description: "Optional first message to post into the new thread",
+          },
+          task: {
+            type: "string",
+            description:
+              "Optional task text to DELEGATE: injected as the new thread's first message, " +
+              "spawning the thread's own Claude session to work on it (you don't post or " +
+              "answer it yourself)",
           },
         },
       },
@@ -294,7 +306,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     return { content: [{ type: "text", text: "status updated" }] };
   }
   if (req.params.name === "create_thread") {
-    const a = req.params.arguments as { chat_id: string; name: string; seed_text?: string };
+    const a = req.params.arguments as { chat_id: string; name: string; seed_text?: string; task?: string };
     if (!BROKER_MODE) {
       return { isError: true, content: [{ type: "text", text: "create_thread requires broker mode" }] };
     }
@@ -302,24 +314,29 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     // broker marks that row answered on success (else it replays forever and
     // re-creates the thread on every reconnect/recycle). Consume only on success.
     const parentSeq = peekInboundSeqFor(a.chat_id);
+    const task = typeof a.task === "string" ? a.task.trim() || undefined : undefined;
     const ack = await rpcCreateThread({
       parent_chat_id: a.chat_id,
       name: a.name,
       seed_text: a.seed_text,
+      task,
       seq: parentSeq,
     });
     if (!ack.ok || !ack.threadId) {
       return { isError: true, content: [{ type: "text", text: ack.error ?? "create_thread failed" }] };
     }
     if (parentSeq !== undefined) clearInboundSeqFor(a.chat_id);
-    return {
-      content: [
-        {
-          type: "text",
-          text: `thread created: ${ack.threadId} — reply with chat_id=${ack.threadId} to post in it`,
-        },
-      ],
-    };
+    // A delegated task is honest-or-explicit: only claim the hand-off when the
+    // broker confirmed the injection (delegated:true) — otherwise tell the lane
+    // to seed the thread itself so the task is never silently dropped.
+    const text = task
+      ? ack.delegated
+        ? `thread created: ${ack.threadId} — task delegated; the thread's own session will pick it up ` +
+          `and work there. Tell the user the sub-task is delegated to <#${ack.threadId}>.`
+        : `thread created: ${ack.threadId} — but the task could NOT be delegated (broker did not ` +
+          `inject it). Post the task yourself: call reply with chat_id=${ack.threadId}.`
+      : `thread created: ${ack.threadId} — reply with chat_id=${ack.threadId} to post in it`;
+    return { content: [{ type: "text", text }] };
   }
   if (req.params.name !== "reply") throw new Error(`unknown tool ${req.params.name}`);
   const a = req.params.arguments as {
@@ -507,6 +524,10 @@ interface CreateThreadAck {
   ok: boolean;
   threadId?: string;
   parentId?: string;
+  /** True when the broker injected the `task` as the new thread lane's first
+   *  inbound (delegate-to-thread). False/absent = thread exists, task did NOT
+   *  hand off — the caller must seed it itself. */
+  delegated?: boolean;
   error?: string;
 }
 const pendingCreateThread = new Map<string, (ack: CreateThreadAck) => void>();
@@ -677,6 +698,7 @@ function rpcCreateThread(args: {
   parent_chat_id: string;
   name: string;
   seed_text?: string;
+  task?: string;
   seq?: number;
 }): Promise<CreateThreadAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -696,6 +718,9 @@ function rpcCreateThread(args: {
       parent_chat_id: args.parent_chat_id,
       name: args.name,
       seed_text: args.seed_text,
+      // Delegate-to-thread: the broker injects this as the new thread lane's
+      // first inbound (spawning that lane) when present.
+      task: args.task,
       // The parent inbound this create_thread answers — the broker marks that row
       // answered on success so it doesn't replay (and re-create the thread) forever.
       seq: args.seq,
@@ -857,6 +882,7 @@ function handleFrame(msg: Record<string, unknown>): void {
           ok: msg.ok === true,
           threadId: typeof msg.threadId === "string" ? msg.threadId : undefined,
           parentId: typeof msg.parentId === "string" ? msg.parentId : undefined,
+          delegated: msg.delegated === true,
           error: typeof msg.error === "string" ? msg.error : undefined,
         });
       }
