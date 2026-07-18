@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   compareVersionDirs,
+  composerText,
   createSessionSupervisor,
   hasInteractiveSelector,
   parseSelectorOptions,
@@ -120,6 +121,8 @@ describe("session supervisor (stubbed spawn)", () => {
       backoffMaxMs: 20,
       breakerThreshold: 3,
       connectTimeoutMs: 10_000,
+      nudgeBootGraceMs: 0, // most tests exercise the nudge right after ensureSession
+      relayVerifyDelayMs: 0, // no real sleeps in tests
       ...supExtra,
     });
     return { sup, calls, live };
@@ -1246,6 +1249,112 @@ describe("session supervisor (stubbed spawn)", () => {
     const slaKills = calls.filter((c) => c.args[0] === "kill-session").length - killsBefore;
     expect(slaKills).toBe(3); // capped at slaMaxRecycles — NOT 8 (unbounded)
     expect(alerts.some((a) => a.sk === "workspace:stuck" && /gave up|stuck|SLA/i.test(a.msg))).toBe(true);
+    await sup.shutdown();
+  });
+
+  test("composerText: extracts the input-box content between the last rule pair (stuck submit detector)", () => {
+    const stuck = [
+      "  some scrollback",
+      "✻ Brewed for 51s",
+      "────────────────────────────────────────",
+      "❯ 就此打住，Xero 用真機",
+      "────────────────────────────────────────",
+      "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+    ].join("\n");
+    expect(composerText(stuck)).toBe("就此打住，Xero 用真機");
+    const empty = stuck.replace("❯ 就此打住，Xero 用真機", "❯ ");
+    expect(composerText(empty)).toBe("");
+    // A SUBMITTED echo in scrollback must not read as stuck (composer itself empty).
+    const echoed = [
+      "❯ 就此打住，Xero 用真機",
+      "⏺ working on it",
+      "──────────────",
+      "❯ ",
+      "──────────────",
+    ].join("\n");
+    expect(composerText(echoed)).toBe("");
+    expect(composerText("no rules here")).toBeNull();
+  });
+
+  test("relay verify-after-submit: a stuck composer is cleared + retried once; success clears relayPending (2026-07-18 swallow bug)", async () => {
+    const stuckPane = [
+      "────────────────────────────────────────",
+      "❯ my answer text here",
+      "────────────────────────────────────────",
+      "  ⏵⏵ bypass permissions",
+    ].join("\n");
+    const cleanPane = stuckPane.replace("❯ my answer text here", "❯ ");
+    let captures = 0;
+    const { sup, calls } = makeSup({
+      capturePaneText: () => (++captures === 1 ? stuckPane : cleanPane), // 1st verify: stuck; retry verify: clean
+    });
+    await sup.ensureSession("workspace:vf", "/tmp/p");
+    sup.markPong("workspace:vf");
+    const e = sup.get("workspace:vf")!;
+    e.relayPending = { since: 1, promptTail: "Q?" };
+    expect(sup.tryRelayInbound("workspace:vf", "my answer text here", 2)).toBe(true);
+    const sk = calls.filter((c) => c.args[0] === "send-keys").map((c) => c.args.join(" "));
+    expect(sk.some((a) => a.includes("C-u"))).toBe(true); // cleared the stuck composer
+    expect(sk.filter((a) => a.includes("my answer text here")).length).toBe(2); // typed twice (retry)
+    expect(sup.get("workspace:vf")?.relayPending).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  test("relay verify-after-submit: still stuck after the retry → clear relayPending + return false (fallback to frame delivery, row NOT closed)", async () => {
+    const stuckPane = [
+      "────────────────────────────────────────",
+      "❯ my answer text here",
+      "────────────────────────────────────────",
+    ].join("\n");
+    const { sup, calls } = makeSup({
+      capturePaneText: () => stuckPane, // stuck forever (Enter dead in this pane)
+    });
+    await sup.ensureSession("workspace:vg", "/tmp/p");
+    sup.markPong("workspace:vg");
+    const e = sup.get("workspace:vg")!;
+    e.relayPending = { since: 1, promptTail: "Q?" };
+    expect(sup.tryRelayInbound("workspace:vg", "my answer text here", 2)).toBe(false);
+    // UNLIKE #75 (send failed → keep armed), a dead-submit pane clears the relay so
+    // ipc falls back to a normal inbound frame instead of re-typing forever.
+    expect(sup.get("workspace:vg")?.relayPending).toBeUndefined();
+    const cu = calls.filter((c) => c.args[0] === "send-keys" && c.args.join(" ").includes("C-u")).length;
+    expect(cu).toBeGreaterThanOrEqual(2); // cleared before retry + final cleanup
+    await sup.shutdown();
+  });
+
+  test("nudge boot-grace: a freshly (re)spawned lane is not nudged until the grace passes (replay markers already carry it)", async () => {
+    let clock = 9_000_000;
+    const owed = 8_000_000; // old row carried across the respawn
+    const sent: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeBootGraceMs: 180_000,
+      nudgeCooldownMs: 1,
+      transcriptMtimeMs: () => 8_030_000, // advanced after owedAt, then idle → nudge-eligible
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => "",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:bg", "/tmp/p"); // bootAt = 9_000_000
+    sup.markPong("workspace:bg");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:bg");
+    await sup.sweep(); // within grace → hold, no nudge
+    expect(sent).toHaveLength(0);
+    clock += 80_000;
+    sup.markPong("workspace:bg");
+    await sup.sweep(); // 160s — still within grace
+    expect(sent).toHaveLength(0);
+    clock += 80_000;
+    sup.markPong("workspace:bg");
+    await sup.sweep(); // 240s — grace passed → nudge
+    expect(sent.length).toBeGreaterThan(0);
     await sup.shutdown();
   });
 

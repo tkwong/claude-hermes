@@ -234,6 +234,15 @@ export interface SessionSupervisorOptions {
    */
   nudgeMaxCount?: number;
   nudgeCooldownMs?: number;
+  /** Hold the nudge while a lane is this fresh from (re)spawn — a resumed lane's
+   *  transcript/owed rows are pre-kill-old, so the SLA can otherwise nudge a lane
+   *  that is still booting/replaying (the REPLAY markers already instruct it).
+   *  Default 180s. */
+  nudgeBootGraceMs?: number;
+  /** Wait this long after a relayed/nudged send-keys before capture-verifying the
+   *  composer emptied (the TUI needs a beat to consume Enter). Default 600ms;
+   *  tests set 0. */
+  relayVerifyDelayMs?: number;
   /**
    * Injectable pane-text source for the reply-SLA selector check. In production,
    * defaults to calling `tmuxCapturePane`. Tests inject a fixed string so they
@@ -552,6 +561,29 @@ const SELECTOR_SIGNATURES: RegExp[] = [
 /** A correctly-configured lane never legitimately sits at an interactive TUI
  *  prompt (real questions use the reply tool; AskUserQuestion is disallowed), so
  *  any match is harness noise (upsell / trust-folder / login) worth surfacing. */
+/**
+ * The composer's current text: the `❯`-line content between the LAST pair of
+ * full-width horizontal rules (the input-box borders), or null when that
+ * structure isn't visible. A non-empty result after a send-keys submit means
+ * the Enter DIDN'T take (the 2026-07-18 relay-swallow bug) — a submitted echo
+ * in scrollback never matches because only the final rule pair is read.
+ */
+export function composerText(paneText: string): string | null {
+  const lines = paneText.split(/\r?\n/);
+  const ruleIdx: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*─{8,}\s*$/.test(lines[i])) ruleIdx.push(i);
+  }
+  if (ruleIdx.length < 2) return null;
+  const a = ruleIdx[ruleIdx.length - 2];
+  const b = ruleIdx[ruleIdx.length - 1];
+  if (b - a < 2) return null;
+  const inner = lines.slice(a + 1, b).join("\n");
+  const m = inner.match(/❯\s?([\s\S]*)$/);
+  if (!m) return null;
+  return m[1].trim();
+}
+
 export function hasInteractiveSelector(paneText: string): boolean {
   return SELECTOR_SIGNATURES.some((re) => re.test(paneText));
 }
@@ -774,6 +806,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const owedChatId = opts.owedChatId;
   const nudgeMaxCount = opts.nudgeMaxCount ?? 2;
   const nudgeCooldownMs = opts.nudgeCooldownMs ?? 120_000;
+  const nudgeBootGraceMs = opts.nudgeBootGraceMs ?? 180_000;
+  const relayVerifyDelayMs = opts.relayVerifyDelayMs ?? 600;
   const onStatus = opts.onStatus;
   const onPrompt = opts.onPrompt;
   const onAlert = opts.onAlert;
@@ -970,6 +1004,29 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // Delegate to the injectable send-keys function. A void return from an
     // injected recorder counts as success (#75).
     return sendKeysFn(tmuxName, keys, sendOpts) !== false;
+  }
+
+  /**
+   * Type text + Enter and VERIFY the composer actually emptied (the submit
+   * took). The 2026-07-18 swallow bug: send-keys reported success but Enter
+   * never submitted — the text sat in the composer while the relay had already
+   * marked the row answered. On a stuck composer: C-u clear + ONE retry; still
+   * stuck → C-u cleanup and report 'stuck' so the caller can fall back.
+   */
+  function typeSubmitVerified(tmuxName: string, text: string): "sent" | "sendfail" | "stuck" {
+    const probe = (): boolean => {
+      const c = composerText(capturePaneFn(tmuxName));
+      return c !== null && c.length > 0 && c.includes(text.slice(0, 20));
+    };
+    if (!tmuxSendKeys(tmuxName, text, { enter: true })) return "sendfail";
+    if (relayVerifyDelayMs > 0) Bun.sleepSync(relayVerifyDelayMs);
+    if (!probe()) return "sent";
+    tmux(["send-keys", "-t", tmuxName, "C-u"]); // clear the stuck composer
+    if (!tmuxSendKeys(tmuxName, text, { enter: true })) return "sendfail";
+    if (relayVerifyDelayMs > 0) Bun.sleepSync(relayVerifyDelayMs);
+    if (!probe()) return "sent";
+    tmux(["send-keys", "-t", tmuxName, "C-u"]); // leave the composer clean
+    return "stuck";
   }
 
   /**
@@ -1815,17 +1872,24 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 if (entry.nudge && entry.nudge.owedAt !== owedAt) entry.nudge = undefined;
                 const answeredAfterOwed = slaTx !== null && slaTx > owedAt;
                 let nudgeHolds = false;
-                if (answeredAfterOwed && (entry.nudge?.count ?? 0) < nudgeMaxCount) {
+                if (answeredAfterOwed && now() - entry.bootAt < nudgeBootGraceMs) {
+                  // Boot-grace (2026-07-18): a just-(re)spawned lane inherits old
+                  // transcript mtimes + old owed rows, so the trip fires while it is
+                  // still booting/replaying. The replayed rows already carry the
+                  // REPLAY markers — hold both the nudge AND the recycle until the
+                  // lane has had a chance to act.
+                  nudgeHolds = true;
+                } else if (answeredAfterOwed && (entry.nudge?.count ?? 0) < nudgeMaxCount) {
                   if (now() - (entry.nudge?.lastAt ?? 0) >= nudgeCooldownMs) {
                     const owedChat = owedChatId?.(entry.sessionKey) ?? null;
                     const nudgeText =
                       "[hermes broker] 你頭先個答案冇送到去用戶（個 reply 未經 reply tool 出過去）。" +
                       `而家即刻用 reply tool send 返${owedChat ? `（chat_id=${owedChat}）` : ""}。` +
                       "如果你其實仲做緊嘢，忽略呢句。";
-                    sendKeysFn(entry.tmuxName, nudgeText, { enter: true });
+                    const submit = typeSubmitVerified(entry.tmuxName, nudgeText);
                     entry.nudge = { owedAt, count: (entry.nudge?.count ?? 0) + 1, lastAt: now() };
                     log(
-                      `sweep: lane ${entry.sessionKey} answered-but-no-egress (owed ${owedS}s); nudged (#${entry.nudge.count}/${nudgeMaxCount}) instead of recycling`,
+                      `sweep: lane ${entry.sessionKey} answered-but-no-egress (owed ${owedS}s); nudged (#${entry.nudge.count}/${nudgeMaxCount})${submit !== "sent" ? ` [submit ${submit}]` : ""} instead of recycling`,
                     );
                     // Visibility: tell the channel the broker is on it (bounded by
                     // the nudge budget, so at most nudgeMaxCount posts per row).
@@ -1952,11 +2016,28 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // #69: a single digit answered into a NUMBERED menu self-confirms — a
     // trailing Enter would fire again on whatever screen follows.
     const digitToMenu = entry.relayPending.numbered === true && /^[1-9]$/.test(text);
-    if (!tmuxSendKeys(entry.tmuxName, text, { enter: !digitToMenu })) {
-      // #75: nothing reached the pane — keep the relay armed so the answer can
-      // be retried; the caller must NOT close the inbox row.
-      log(`relay: send-keys FAILED for ${sessionKey}; keeping relay armed`);
-      return false;
+    if (digitToMenu) {
+      if (!tmuxSendKeys(entry.tmuxName, text, { enter: false })) {
+        // #75: nothing reached the pane — keep the relay armed so the answer can
+        // be retried; the caller must NOT close the inbox row.
+        log(`relay: send-keys FAILED for ${sessionKey}; keeping relay armed`);
+        return false;
+      }
+    } else {
+      const submit = typeSubmitVerified(entry.tmuxName, text);
+      if (submit === "sendfail") {
+        // #75 semantics: nothing typed → keep armed, retry on the next attempt.
+        log(`relay: send-keys FAILED for ${sessionKey}; keeping relay armed`);
+        return false;
+      }
+      if (submit === "stuck") {
+        // The pane's Enter is dead (2026-07-18 swallow bug): typed text never
+        // submits. Re-typing would loop, so DISARM the relay and fall back to a
+        // normal inbound frame — the caller must NOT close the row.
+        entry.relayPending = undefined;
+        log(`relay: submit did not take for ${sessionKey} (composer stuck); falling back to frame delivery`);
+        return false;
+      }
     }
     entry.relayPending = undefined;
     entry.lastActivityAt = now(); // a relayed answer = activity (keep idle-reap away)
