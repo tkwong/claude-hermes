@@ -165,8 +165,35 @@ let applicationId: string | null = null;
 // Track guilds we were already in before this session to avoid duplicate welcome messages
 let readyGuildIds: Set<string> | null = null;
 
-// Track known thread channel IDs and their parent channel IDs for multi-session support
-const knownThreads = new Map<string, { parentId: string }>();
+// Track known thread channel IDs → parent channel id + current thread NAME for
+// multi-session support. The name is the thread's TASK GOAL (threads-as-tasks,
+// spec 2026-07-18): the prompt builder stamps it on every thread inbound so the
+// lane knows its goal without the user restating it. In-memory only (rebuilt
+// from GUILD_CREATE / reconcile each gateway session — same volatility as before).
+const knownThreads = new Map<string, { parentId: string; name?: string }>();
+
+/**
+ * Single write path for the thread registry. `name` refreshes the stored task
+ * goal (THREAD_CREATE / THREAD_UPDATE rename / GUILD_CREATE + reconcile
+ * enumeration all carry it); a caller WITHOUT a name (e.g. the rejoin parent
+ * backfill) must NOT clobber a name learned earlier, so an absent/blank name
+ * preserves the existing one. Exported for the prompt-frame tests.
+ */
+export function trackKnownThread(threadId: string, parentId: string, name?: string | null): void {
+  const clean = typeof name === "string" ? name.trim() : "";
+  knownThreads.set(threadId, { parentId, name: clean || knownThreads.get(threadId)?.name });
+}
+
+/**
+ * The `[Thread task: <name>]` prompt-frame line for a thread chat, or null when
+ * `chatId` is not a known thread / has no stored name. Injected before
+ * `Message:` on every thread inbound (threads-as-tasks B): the thread TITLE is
+ * the lane's task goal, so the lane self-knows what it's for.
+ */
+export function threadTaskFrameLine(chatId: string): string | null {
+  const name = knownThreads.get(chatId)?.name;
+  return name ? `[Thread task: ${name}]` : null;
+}
 
 // The turn a watched channel's workspace lane is currently answering: the message
 // id, plus (once that exact message becomes a thread root mid-turn) the thread the
@@ -1195,7 +1222,8 @@ export async function brokerCreateThread(
     `/channels/${parentChatId}/threads`,
     { name: cleanName, type: 11 /* PUBLIC_THREAD */, auto_archive_duration: 4320 },
   );
-  knownThreads.set(thread.id, { parentId: parentChatId });
+  // Registered WITH its name: the name is the thread lane's task goal (B).
+  trackKnownThread(thread.id, parentChatId, thread.name ?? cleanName);
   // Self-created threads get no THREAD_CREATE echo, so the live gateway connection
   // is never subscribed to this thread's MESSAGE_CREATE — explicitly join now, or
   // the user's replies into it would be silently dropped (the "no response in a
@@ -1270,9 +1298,9 @@ async function reconcileGuildThreads(token: string): Promise<void> {
     (cfg.listenChannels.includes(parentId) || Boolean(cfg.channelDirectories?.[parentId]));
   let joined = 0;
   for (const guildId of guildIds) {
-    let threads: Array<{ id: string; parent_id?: string }> = [];
+    let threads: Array<{ id: string; parent_id?: string; name?: string }> = [];
     try {
-      const res = await discordApi<{ threads?: Array<{ id: string; parent_id?: string }> }>(
+      const res = await discordApi<{ threads?: Array<{ id: string; parent_id?: string; name?: string }> }>(
         token,
         "GET",
         `/guilds/${guildId}/threads/active`,
@@ -1286,7 +1314,7 @@ async function reconcileGuildThreads(token: string): Promise<void> {
     }
     for (const t of threads) {
       if (joinedThreads.has(t.id) || !t.parent_id || !isWatched(t.parent_id)) continue;
-      knownThreads.set(t.id, { parentId: t.parent_id });
+      trackKnownThread(t.id, t.parent_id, t.name);
       // Pace the join PUTs (same per-route 429 risk as rejoinThreads).
       if (joined > 0) await new Promise((r) => setTimeout(r, 200));
       await joinThreadForGateway(token, t.id);
@@ -1333,14 +1361,14 @@ async function rejoinThreads(token: string): Promise<void> {
     n++;
     if (!knownThreads.has(threadId)) {
       try {
-        const ch = await discordApi<{ parent_id?: string }>(
+        const ch = await discordApi<{ parent_id?: string; name?: string }>(
           token,
           "GET",
           `/channels/${threadId}`,
           undefined,
           { maxRetries: 0 },
         );
-        if (ch.parent_id) knownThreads.set(threadId, { parentId: ch.parent_id });
+        if (ch.parent_id) trackKnownThread(threadId, ch.parent_id, ch.name);
       } catch {
         /* best-effort parent backfill */
       }
@@ -1566,9 +1594,9 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     const persisted = await peekThreadSession("discord", channelId);
     if (persisted) {
       try {
-        const ch = await discordApi<{ parent_id?: string }>(config.token, "GET", `/channels/${channelId}`);
+        const ch = await discordApi<{ parent_id?: string; name?: string }>(config.token, "GET", `/channels/${channelId}`);
         if (ch.parent_id) {
-          knownThreads.set(channelId, { parentId: ch.parent_id });
+          trackKnownThread(channelId, ch.parent_id, ch.name);
           debugLog(`Thread recovered from sessions.json: ${channelId} (parent: ${ch.parent_id})`);
         }
       } catch (err) {
@@ -1768,7 +1796,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
                 auto_archive_duration: 4320, // 3 days
               },
             );
-            knownThreads.set(thread.id, { parentId: channelId });
+            trackKnownThread(thread.id, channelId, thread.name ?? threadName);
             // Don't pre-create session — let Claude CLI create it on first message
             // The real UUID will be captured and saved by runner.ts
             await sendMessage(config.token, thread.id, `🧵 Thread **${threadName}** created with independent session. Start chatting!`);
@@ -1832,6 +1860,12 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
 
     // Build prompt (same pattern as Telegram)
     const promptParts = [`[Discord from ${label}]`];
+    // Threads-as-tasks (B): a thread's TITLE is its lane's task goal — stamp it
+    // on every thread inbound (before `Message:`) so the lane self-knows what
+    // this thread is for, and a THREAD_UPDATE rename refreshes it. Main-channel
+    // messages get no line (threadTaskFrameLine is null for non-threads).
+    const taskLine = threadTaskFrameLine(channelId);
+    if (taskLine) promptParts.push(taskLine);
     // If this message is a native reply to ANOTHER message, surface what it
     // replied to PROMINENTLY and as a directive — not a quiet parenthetical. A
     // resumed lane carries its whole transcript's momentum, which otherwise
@@ -2577,7 +2611,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       if (data.threads) {
         debugLog(`GUILD_CREATE: ${data.threads.length} active threads in guild ${data.id}`);
         for (const thread of data.threads) {
-          knownThreads.set(thread.id, { parentId: thread.parent_id });
+          trackKnownThread(thread.id, thread.parent_id, thread.name);
           debugLog(`  thread: ${thread.id} name="${thread.name}" parent=${thread.parent_id}`);
         }
       } else {
@@ -2602,7 +2636,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
 
     case "THREAD_CREATE":
       if (data.id && data.parent_id) {
-        knownThreads.set(data.id, { parentId: data.parent_id });
+        trackKnownThread(data.id, data.parent_id, data.name);
         debugLog(`Thread tracked: ${data.id} (parent: ${data.parent_id})`);
         // A bot only receives a thread's MESSAGE_CREATE once it's a MEMBER. Join
         // any thread under a channel we watch (listenChannels / channelDirectories)
@@ -2653,7 +2687,9 @@ function handleDispatch(token: string, eventName: string, data: any): void {
           );
           debugLog(`Thread archived and cleaned up: ${data.id}`);
         } else {
-          knownThreads.set(data.id, { parentId: data.parent_id });
+          // Carries the current name → a THREAD_UPDATE rename refreshes the
+          // stored task goal (threads-as-tasks B).
+          trackKnownThread(data.id, data.parent_id, data.name);
           // Unarchive: if the parent is still watched, immediately re-subscribe
           // so the thread is live without waiting for the next 120s reconcile (#16).
           const cfg = getSettings().discord;
@@ -2670,7 +2706,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
     case "THREAD_LIST_SYNC":
       if (data.threads) {
         for (const thread of data.threads) {
-          knownThreads.set(thread.id, { parentId: thread.parent_id });
+          trackKnownThread(thread.id, thread.parent_id, thread.name);
         }
       }
       break;

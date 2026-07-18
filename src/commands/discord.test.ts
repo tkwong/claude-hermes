@@ -23,6 +23,8 @@ import {
   sendMessage,
   sendReaction,
   snowflakeAt,
+  threadTaskFrameLine,
+  trackKnownThread,
 } from "./discord";
 
 // Task 8: makeStatusPoster — edit-in-place, debounced, clears on reply
@@ -985,5 +987,41 @@ describe("routeRelayButtonClick", () => {
     const result = routeRelayButtonClick(tok, [], { relaySelectorKeys: () => true }, "Original prompt text");
     expect(result.data.content).toContain("Original prompt text");
     expect(result.data.content).toContain("✅ Sent: Ok");
+  });
+});
+
+// Threads-as-tasks (spec 2026-07-18, B): a thread's TITLE is its lane's task
+// goal. The prompt builder stamps `[Thread task: <name>]` on every inbound in a
+// named thread — before `Message:` — so the lane knows its goal without the
+// user restating it. threadTaskFrameLine reads the thread-name store;
+// trackKnownThread is the single write path (THREAD_CREATE, GUILD_CREATE /
+// rejoin enumeration, and THREAD_UPDATE rename all route through it).
+describe("threadTaskFrameLine — threads-as-tasks prompt frame", () => {
+  test("named thread → [Thread task: <name>] line", () => {
+    trackKnownThread("TT-1", "TT-PARENT", "ship the exporter");
+    expect(threadTaskFrameLine("TT-1")).toBe("[Thread task: ship the exporter]");
+  });
+
+  test("main channel (not a thread) → no frame line", () => {
+    expect(threadTaskFrameLine("TT-PARENT")).toBeNull();
+  });
+
+  test("known thread with no stored name → no half-empty frame", () => {
+    trackKnownThread("TT-2", "TT-PARENT");
+    expect(threadTaskFrameLine("TT-2")).toBeNull();
+  });
+
+  test("THREAD_UPDATE rename refreshes the frame line", () => {
+    trackKnownThread("TT-3", "TT-PARENT", "old goal");
+    expect(threadTaskFrameLine("TT-3")).toBe("[Thread task: old goal]");
+    // The rename event carries the new name — the stored goal must follow it.
+    trackKnownThread("TT-3", "TT-PARENT", "new goal");
+    expect(threadTaskFrameLine("TT-3")).toBe("[Thread task: new goal]");
+  });
+
+  test("a nameless re-track (e.g. rejoin parent backfill) must NOT clobber a stored name", () => {
+    trackKnownThread("TT-4", "TT-PARENT", "keep me");
+    trackKnownThread("TT-4", "TT-PARENT");
+    expect(threadTaskFrameLine("TT-4")).toBe("[Thread task: keep me]");
   });
 });
