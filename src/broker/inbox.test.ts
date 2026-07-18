@@ -31,7 +31,14 @@ function meta(chatId: string): InboxMeta {
   return { chat_id: chatId, message_id: "x", user: "", user_id: "", ts: "t", cwd: "/tmp" };
 }
 
-const metaFor = (sk: string, id: string): InboxMeta => ({ chat_id: "c1", message_id: id, user: "", user_id: "", ts: new Date().toISOString(), cwd: "/tmp/p" });
+const metaFor = (sk: string, id: string): InboxMeta => ({
+  chat_id: "c1",
+  message_id: id,
+  user: "",
+  user_id: "",
+  ts: new Date().toISOString(),
+  cwd: "/tmp/p",
+});
 
 function record(db: ReturnType<typeof openInbox>, sk: string, msgId: string) {
   return recordInbound(db, {
@@ -136,9 +143,7 @@ describe("backlogSessions — restart drain", () => {
     const a = record(db, "thread:discord:1", "real-1");
     markDelivered(db, a.seq); // created_at ≈ now
     expect(backlogSessions(db, Date.now() + 60_000)).toEqual([]); // cutoff in future → excluded
-    expect(backlogSessions(db, Date.now() - 60_000).map((s) => s.sessionKey)).toEqual([
-      "thread:discord:1",
-    ]); // cutoff in past → included
+    expect(backlogSessions(db, Date.now() - 60_000).map((s) => s.sessionKey)).toEqual(["thread:discord:1"]); // cutoff in past → included
     closeInbox(db);
   });
 });
@@ -159,7 +164,10 @@ describe("workflow_watches table — #55 (replaces the JSON watch store)", () =>
     saveWorkflowWatch(db, watch("b", 2000));
     saveWorkflowWatch(db, { ...watch("a", 1500), label: undefined }); // upsert a
     let got = loadWorkflowWatches(db, 0);
-    expect(got.map((w) => [w.chatId, w.startedAt]).sort()).toEqual([["a", 1500], ["b", 2000]]);
+    expect(got.map((w) => [w.chatId, w.startedAt]).sort()).toEqual([
+      ["a", 1500],
+      ["b", 2000],
+    ]);
     expect(got.find((w) => w.chatId === "a")?.label).toBeUndefined();
     deleteWorkflowWatch(db, "a");
     got = loadWorkflowWatches(db, 0);
@@ -279,11 +287,26 @@ describe("unansweredSince — oldest open row for reply-SLA", () => {
   test("unansweredSince returns the oldest open row, null when all answered", () => {
     const db = openInbox(":memory:");
     expect(unansweredSince(db, "s:a")).toBeNull();
-    const a = recordInbound(db, { sessionKey: "s:a", discordMsgId: "m1", chatId: "c1", threadId: null, content: "x", meta: metaFor("s:a", "m1") });
-    recordInbound(db, { sessionKey: "s:a", discordMsgId: "m2", chatId: "c1", threadId: null, content: "y", meta: metaFor("s:a", "m2") });
+    const a = recordInbound(db, {
+      sessionKey: "s:a",
+      discordMsgId: "m1",
+      chatId: "c1",
+      threadId: null,
+      content: "x",
+      meta: metaFor("s:a", "m1"),
+    });
+    recordInbound(db, {
+      sessionKey: "s:a",
+      discordMsgId: "m2",
+      chatId: "c1",
+      threadId: null,
+      content: "y",
+      meta: metaFor("s:a", "m2"),
+    });
     const got = unansweredSince(db, "s:a");
     expect(got?.seq).toBe(a.seq); // oldest
     expect(typeof got?.createdAt).toBe("number");
+    expect(got?.chatId).toBe("c1"); // the reply-egress nudge names this chat in its text
     markAnsweredThrough(db, "s:a", got!.seq + 1); // answer both
     expect(unansweredSince(db, "s:a")).toBeNull();
     db.close();
@@ -294,8 +317,22 @@ describe("latestChatFor — resolve session's channel for status posts", () => {
   test("latestChatFor returns the most-recent chat_id for a session", () => {
     const db = openInbox(":memory:");
     expect(latestChatFor(db, "s:b")).toBeNull();
-    recordInbound(db, { sessionKey: "s:b", discordMsgId: "m1", chatId: "chan-OLD", threadId: null, content: "x", meta: metaFor("s:b", "m1") });
-    recordInbound(db, { sessionKey: "s:b", discordMsgId: "m2", chatId: "chan-NEW", threadId: null, content: "y", meta: metaFor("s:b", "m2") });
+    recordInbound(db, {
+      sessionKey: "s:b",
+      discordMsgId: "m1",
+      chatId: "chan-OLD",
+      threadId: null,
+      content: "x",
+      meta: metaFor("s:b", "m1"),
+    });
+    recordInbound(db, {
+      sessionKey: "s:b",
+      discordMsgId: "m2",
+      chatId: "chan-NEW",
+      threadId: null,
+      content: "y",
+      meta: metaFor("s:b", "m2"),
+    });
     expect(latestChatFor(db, "s:b")).toBe("chan-NEW");
     db.close();
   });
@@ -304,9 +341,30 @@ describe("latestChatFor — resolve session's channel for status posts", () => {
 describe("message_log — unified recall store", () => {
   test("logs in/out rows and reads them back newest-last per chat", () => {
     const db = openInbox(":memory:");
-    logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "in", content: "hi", ts: 1000 });
-    logMessage(db, { source: "telegram", chatId: "c1", sessionKey: "workspace:a", direction: "out", content: "yo", ts: 1001 });
-    logMessage(db, { source: "discord", chatId: "c2", sessionKey: "workspace:b", direction: "in", content: "other", ts: 1002 });
+    logMessage(db, {
+      source: "telegram",
+      chatId: "c1",
+      sessionKey: "workspace:a",
+      direction: "in",
+      content: "hi",
+      ts: 1000,
+    });
+    logMessage(db, {
+      source: "telegram",
+      chatId: "c1",
+      sessionKey: "workspace:a",
+      direction: "out",
+      content: "yo",
+      ts: 1001,
+    });
+    logMessage(db, {
+      source: "discord",
+      chatId: "c2",
+      sessionKey: "workspace:b",
+      direction: "in",
+      content: "other",
+      ts: 1002,
+    });
     const got = readMessageLog(db, "telegram", "c1", 10, "workspace:a");
     expect(got.map((m) => m.content)).toEqual(["hi", "yo"]); // chronological, only c1
     closeInbox(db);
@@ -315,9 +373,18 @@ describe("message_log — unified recall store", () => {
   test("caps rows per (source,chat) at MESSAGE_LOG_CHAT_CAP", () => {
     const db = openInbox(":memory:");
     for (let i = 0; i < MESSAGE_LOG_CHAT_CAP + 5; i++) {
-      logMessage(db, { source: "telegram", chatId: "c", sessionKey: "s", direction: "in", content: `m${i}`, ts: i });
+      logMessage(db, {
+        source: "telegram",
+        chatId: "c",
+        sessionKey: "s",
+        direction: "in",
+        content: `m${i}`,
+        ts: i,
+      });
     }
-    expect(readMessageLog(db, "telegram", "c", MESSAGE_LOG_CHAT_CAP + 10, "s").length).toBe(MESSAGE_LOG_CHAT_CAP);
+    expect(readMessageLog(db, "telegram", "c", MESSAGE_LOG_CHAT_CAP + 10, "s").length).toBe(
+      MESSAGE_LOG_CHAT_CAP
+    );
     closeInbox(db);
   });
 
@@ -326,12 +393,40 @@ describe("message_log — unified recall store", () => {
       const db = openInbox(":memory:");
 
       // Session A logs messages in chat "cA"
-      logMessage(db, { source: "telegram", chatId: "cA", sessionKey: "session:A", direction: "in", content: "A user message", ts: 1000 });
-      logMessage(db, { source: "telegram", chatId: "cA", sessionKey: "session:A", direction: "out", content: "A bot reply", ts: 1001 });
+      logMessage(db, {
+        source: "telegram",
+        chatId: "cA",
+        sessionKey: "session:A",
+        direction: "in",
+        content: "A user message",
+        ts: 1000,
+      });
+      logMessage(db, {
+        source: "telegram",
+        chatId: "cA",
+        sessionKey: "session:A",
+        direction: "out",
+        content: "A bot reply",
+        ts: 1001,
+      });
 
       // Session B logs messages in chat "cB"
-      logMessage(db, { source: "telegram", chatId: "cB", sessionKey: "session:B", direction: "in", content: "B user message", ts: 2000 });
-      logMessage(db, { source: "telegram", chatId: "cB", sessionKey: "session:B", direction: "out", content: "B bot reply", ts: 2001 });
+      logMessage(db, {
+        source: "telegram",
+        chatId: "cB",
+        sessionKey: "session:B",
+        direction: "in",
+        content: "B user message",
+        ts: 2000,
+      });
+      logMessage(db, {
+        source: "telegram",
+        chatId: "cB",
+        sessionKey: "session:B",
+        direction: "out",
+        content: "B bot reply",
+        ts: 2001,
+      });
 
       // Session A tries to read session B's chat "cB" — must return empty (blocked)
       const stolen = readMessageLog(db, "telegram", "cB", 10, "session:A");
@@ -352,7 +447,14 @@ describe("message_log — unified recall store", () => {
       const db = openInbox(":memory:");
 
       // Only session B has rows for chat "shared-chat"
-      logMessage(db, { source: "discord", chatId: "shared-chat", sessionKey: "session:B", direction: "in", content: "secret", ts: 1000 });
+      logMessage(db, {
+        source: "discord",
+        chatId: "shared-chat",
+        sessionKey: "session:B",
+        direction: "in",
+        content: "secret",
+        ts: 1000,
+      });
 
       // Session A queries "shared-chat" — must be empty even though the chat_id exists in DB
       const result = readMessageLog(db, "discord", "shared-chat", 10, "session:A");
@@ -380,14 +482,28 @@ describe("latestChatSource — source resolution for fetch_history", () => {
 
   test("returns 'telegram' when the newest message_log row has source=telegram", () => {
     const db = openInbox(":memory:");
-    logMessage(db, { source: "telegram", chatId: CHAT, sessionKey: SK, direction: "in", content: "hi", ts: 1000 });
+    logMessage(db, {
+      source: "telegram",
+      chatId: CHAT,
+      sessionKey: SK,
+      direction: "in",
+      content: "hi",
+      ts: 1000,
+    });
     expect(latestChatSource(db, SK, CHAT)).toBe("telegram");
     closeInbox(db);
   });
 
   test("returns 'discord' when the newest message_log row has source=discord", () => {
     const db = openInbox(":memory:");
-    logMessage(db, { source: "discord", chatId: CHAT, sessionKey: SK, direction: "in", content: "hi", ts: 1000 });
+    logMessage(db, {
+      source: "discord",
+      chatId: CHAT,
+      sessionKey: SK,
+      direction: "in",
+      content: "hi",
+      ts: 1000,
+    });
     expect(latestChatSource(db, SK, CHAT)).toBe("discord");
     closeInbox(db);
   });
@@ -407,7 +523,7 @@ describe("latestChatSource — source resolution for fetch_history", () => {
     db.run(
       `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
        VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
-      [SK, "msg-lat-1", CHAT, "x", JSON.stringify(metaWithTelegram), Date.now()],
+      [SK, "msg-lat-1", CHAT, "x", JSON.stringify(metaWithTelegram), Date.now()]
     );
     expect(latestChatSource(db, SK, CHAT)).toBe("telegram");
     closeInbox(db);
@@ -424,7 +540,7 @@ describe("latestChatSource — source resolution for fetch_history", () => {
     db.run(
       `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
        VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
-      [SK, "msg-lat-bad", CHAT, "x", "not-valid-json{{{", Date.now()],
+      [SK, "msg-lat-bad", CHAT, "x", "not-valid-json{{{", Date.now()]
     );
     expect(latestChatSource(db, SK, CHAT)).toBe("discord");
     closeInbox(db);

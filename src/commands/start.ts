@@ -1049,6 +1049,9 @@ export async function start(args: string[] = []) {
       // Reply-SLA: resolve the oldest open inbox row for a session so the supervisor
       // can detect a lane that is live but has gone silent (Task 8 wiring).
       oldestUnansweredAt: (sk) => unansweredSince(inboxDb, sk)?.createdAt ?? null,
+      // Reply-egress nudge: the owed row's chat_id, named in the nudge text so a
+      // compacted lane still knows where to send the recovered answer.
+      owedChatId: (sk) => unansweredSince(inboxDb, sk)?.chatId ?? null,
       // Status egress: the supervisor's wedge/SLA notices are RARE ONE-SHOTS, so
       // they are sent as plain messages, source-routed by the chat's platform:
       //  - #85: the old statusPoster path swallowed them — its first call per chat

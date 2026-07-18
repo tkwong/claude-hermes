@@ -1138,7 +1138,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.ensureSession("workspace:cad", "/tmp/projA");
     const joined = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
     expect(joined).toContain("--append-system-prompt-file"); // #59: path, not content
-    expect(joined).not.toContain("every ~4 min");            // content must NOT be in ps
+    expect(joined).not.toContain("every ~4 min"); // content must NOT be in ps
     expect(readFileSync(join(dir, "lane-append-prompt.txt"), "utf8")).toContain("every ~4 min");
   });
 
@@ -1188,8 +1188,12 @@ describe("session supervisor (stubbed spawn)", () => {
 
     // Phase 2 — claude WEDGES: shim STILL pongs (connected-but-mute), transcript frozen,
     // reply still owed → SLA trips (pong-wedge can't see it, pong is fresh).
+    // NOTE: the transcript DID advance after the owed message (phase 1), so the
+    // reply-egress nudge gets first crack — 2 nudges (120s cooldown apart) hold the
+    // recycle before the SLA recycle path takes over. The loop runs long enough to
+    // exhaust that budget; the end state (status + recycle) is unchanged.
     const txFrozen = clock;
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 20; i++) {
       clock += 30_000;
       sup.markPong("workspace:sla"); // pong stays fresh → pong-wedge must NOT fire
       txMtime = txFrozen; // transcript frozen → stale
@@ -1245,6 +1249,151 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-egress nudge: answered-but-no-egress → typed nudge (not recycle), cooldown holds, budget exhausted → recycle", async () => {
+    // Spec 2026-07-18: claude produced a complete answer (transcript advanced AFTER
+    // the owed message) but forgot the reply tool → the row stays owed. Recycling
+    // loses the answer (the 567-min OpenViking loop); nudge the healthy lane instead.
+    let clock = 9_000_000;
+    const owed = 9_000_000; // the message arrives at baseline
+    const txMtime = 9_030_000; // claude wrote its (undelivered) answer 30s later
+    const sent: Array<{ keys: string; enter: boolean }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 120_000,
+      nudgeMaxCount: 2,
+      transcriptMtimeMs: () => txMtime,
+      oldestUnansweredAt: () => owed,
+      owedChatId: () => "chan-42",
+      capturePaneText: () => "", // idle pane: no selector, no busy status
+      sendKeys: (_n, keys, o) => {
+        sent.push({ keys, enter: o.enter });
+      },
+    });
+    await sup.ensureSession("workspace:ng", "/tmp/p");
+    sup.markPong("workspace:ng");
+    await sup.sweep(); // baseline
+    const kills = () => calls.filter((c) => c.args[0] === "kill-session").length;
+    const killsBefore = kills();
+
+    // Trip point: owed 160s + transcript stale 130s (both > replySlaMs) BUT the
+    // transcript advanced after owedAt → nudge #1, NO recycle.
+    clock += 80_000;
+    sup.markPong("workspace:ng");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:ng");
+    await sup.sweep();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].enter).toBe(true);
+    expect(sent[0].keys).toContain("reply tool");
+    expect(sent[0].keys).toContain("chan-42");
+    expect(kills()).toBe(killsBefore);
+
+    // Within the 120s cooldown → no second nudge, still no recycle.
+    clock += 80_000;
+    sup.markPong("workspace:ng");
+    await sup.sweep();
+    expect(sent).toHaveLength(1);
+    expect(kills()).toBe(killsBefore);
+
+    // Past the cooldown, row still owed → nudge #2 (budget = 2).
+    clock += 80_000;
+    sup.markPong("workspace:ng");
+    await sup.sweep();
+    expect(sent).toHaveLength(2);
+    expect(kills()).toBe(killsBefore);
+
+    // Budget exhausted, still owed → the existing SLA recycle path takes over.
+    clock += 80_000;
+    sup.markPong("workspace:ng");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:ng");
+    await sup.sweep();
+    expect(sent).toHaveLength(2); // no more nudges
+    expect(kills()).toBeGreaterThan(killsBefore); // recycled
+    await sup.shutdown();
+  });
+
+  test("reply-egress nudge: transcript never advanced past the owed message → no nudge, straight to recycle", async () => {
+    // The lane never worked on the message (delivery-side problem) — nudging an
+    // untouched lane is noise; the existing recycle path is correct.
+    let clock = 9_000_000;
+    const sent: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 1, // ancient — never touched since long before the row
+      oldestUnansweredAt: () => 9_000_000,
+      capturePaneText: () => "",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:nn", "/tmp/p");
+    sup.markPong("workspace:nn");
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    clock += 80_000;
+    sup.markPong("workspace:nn");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:nn");
+    await sup.sweep();
+    expect(sent).toHaveLength(0); // never nudged
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
+
+  test("reply-egress nudge: a NEW owed row resets the nudge budget", async () => {
+    let clock = 9_000_000;
+    let owed = 9_000_000;
+    let txMtime = 9_030_000;
+    const sent: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 120_000,
+      nudgeMaxCount: 1, // tiny budget so exhaustion is immediate
+      transcriptMtimeMs: () => txMtime,
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => "",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:nr", "/tmp/p");
+    sup.markPong("workspace:nr");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:nr");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:nr");
+    await sup.sweep();
+    expect(sent).toHaveLength(1); // budget (1) spent on row A
+
+    // Row A gets answered; a NEW row B arrives later and claude again answers
+    // without egress → the budget must reset for the new row.
+    owed = clock + 10_000;
+    txMtime = owed + 20_000;
+    clock = owed + 130_000;
+    sup.markPong("workspace:nr");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:nr");
+    await sup.sweep();
+    expect(sent).toHaveLength(2); // nudged again for row B
+    await sup.shutdown();
+  });
+
   test("tryRelayInbound types the answer + clears relayPending only when one is pending", async () => {
     const { sup, calls } = makeSup();
     await sup.ensureSession("workspace:rl", "/tmp/p");
@@ -1271,7 +1420,9 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: sends digit key without Enter, clears relayPending", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
     });
     await sup.ensureSession("workspace:sk1", "/tmp/p");
     sup.markPong("workspace:sk1");
@@ -1287,7 +1438,9 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: sends key with Enter when enter=true", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
     });
     await sup.ensureSession("workspace:sk2", "/tmp/p");
     sup.markPong("workspace:sk2");
@@ -1302,7 +1455,9 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: empty keys + enter=true sends only Enter (no -l)", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
     });
     await sup.ensureSession("workspace:sk3", "/tmp/p");
     sup.markPong("workspace:sk3");
@@ -1317,7 +1472,9 @@ describe("session supervisor (stubbed spawn)", () => {
   test("relaySelectorKeys: returns false for unknown session, non-live lane, or no relayPending", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
-      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
     });
 
     // Unknown session.
@@ -1446,7 +1603,11 @@ describe("session supervisor (stubbed spawn)", () => {
 
   test("#69: a single digit relayed into a NUMBERED menu is sent WITHOUT Enter", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
-    const { sup } = makeSup({ sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); } });
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
+    });
     await sup.ensureSession("workspace:nm", "/tmp/p");
     sup.markPong("workspace:nm");
     const e = sup.get("workspace:nm")!;
@@ -1483,7 +1644,8 @@ describe("session supervisor (stubbed spawn)", () => {
       staleLanePongMs: 90_000_000, // pong wedge out of the way
       transcriptMtimeMs: () => txFrozen, // transcript stale
       oldestUnansweredAt: () => 9_000_000, // owed since the start
-      capturePaneText: () => "✶ Cogitating… (7m 12s · ↓ 40k tokens)\n○ general-purpose Long build 6m 2s · ↓ 300k tokens\n❯ ",
+      capturePaneText: () =>
+        "✶ Cogitating… (7m 12s · ↓ 40k tokens)\n○ general-purpose Long build 6m 2s · ↓ 300k tokens\n❯ ",
     });
     await sup.ensureSession("workspace:busy", "/tmp/p");
     const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
@@ -1550,8 +1712,8 @@ describe("session supervisor (stubbed spawn)", () => {
       sweepIntervalMs: 0,
     });
     await sup.sweep();
-    expect(kills).toContain(orphanOurs);      // ours + unlisted → killed
-    expect(kills).not.toContain(orphanPeer);  // another daemon's sock → untouched
+    expect(kills).toContain(orphanOurs); // ours + unlisted → killed
+    expect(kills).not.toContain(orphanPeer); // another daemon's sock → untouched
     await sup.shutdown();
   });
 
@@ -1656,7 +1818,8 @@ test("hasInteractiveSelector matches known blocking prompts, not normal output",
 // ── parseSelectorOptions ──────────────────────────────────────────────────────
 
 test("parseSelectorOptions: real fixture with ❯ cursor yields 2 numbered options, enter:false", () => {
-  const pane = "❯ 1. Yes, use my browser\n  2. No, keep browser tools off\nEnter to confirm · Esc to keep browser tools off";
+  const pane =
+    "❯ 1. Yes, use my browser\n  2. No, keep browser tools off\nEnter to confirm · Esc to keep browser tools off";
   const result = parseSelectorOptions(pane);
   expect(result).not.toBeNull();
   expect(result!.options).toHaveLength(2);
@@ -1710,7 +1873,8 @@ test("parseSelectorOptions: menu with 11 options → capped at 9 (keys 1..9)", (
 });
 
 test("parseSelectorOptions: invariant — every numbered option in fixture-1 has enter === false", () => {
-  const pane = "❯ 1. Yes, use my browser\n  2. No, keep browser tools off\nEnter to confirm · Esc to keep browser tools off";
+  const pane =
+    "❯ 1. Yes, use my browser\n  2. No, keep browser tools off\nEnter to confirm · Esc to keep browser tools off";
   const result = parseSelectorOptions(pane);
   expect(result).not.toBeNull();
   for (const opt of result!.options) {

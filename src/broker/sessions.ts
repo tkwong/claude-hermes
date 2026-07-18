@@ -109,6 +109,12 @@ export interface SessionEntry {
    */
   slaOwedAt?: number;
   slaRecycles?: number;
+  /**
+   * Reply-egress nudge budget (spec 2026-07-18). Keyed by the owed row's
+   * createdAt; survives recycles (like slaRecycles) so one row gets at most
+   * nudgeMaxCount nudges TOTAL, then the recycle path owns it.
+   */
+  nudge?: { owedAt: number; count: number; lastAt: number };
 }
 
 /**
@@ -211,6 +217,20 @@ export interface SessionSupervisorOptions {
   /** Epoch-ms of the oldest open inbox row for a session, or null. Injected from
    *  ipc's inbox (unansweredSince). The supervisor is otherwise DB-free. */
   oldestUnansweredAt?: (sessionKey: string) => number | null;
+  /** The oldest open row's chat_id, for naming the target chat in the
+   *  reply-egress nudge text. Injected from inbox (unansweredSince). Optional —
+   *  without it the nudge omits the chat_id. */
+  owedChatId?: (sessionKey: string) => string | null;
+  /**
+   * Reply-egress nudge (spec 2026-07-18): when the SLA trips but the transcript
+   * ADVANCED after the owed message arrived (claude worked on it — likely answered
+   * in bare text without calling the reply tool), type a reminder into the pane
+   * instead of recycling. At most nudgeMaxCount nudges per owed row, spaced
+   * nudgeCooldownMs apart; then the normal recycle + N-cap path takes over.
+   * Defaults: 2 nudges, 120s cooldown.
+   */
+  nudgeMaxCount?: number;
+  nudgeCooldownMs?: number;
   /**
    * Injectable pane-text source for the reply-SLA selector check. In production,
    * defaults to calling `tmuxCapturePane`. Tests inject a fixed string so they
@@ -748,6 +768,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const capturePaneFn = opts.capturePaneText ?? tmuxCapturePane;
   const sendKeysFn = opts.sendKeys ?? tmuxSendKeysRaw;
   const oldestUnansweredAt = opts.oldestUnansweredAt;
+  const owedChatId = opts.owedChatId;
+  const nudgeMaxCount = opts.nudgeMaxCount ?? 2;
+  const nudgeCooldownMs = opts.nudgeCooldownMs ?? 120_000;
   const onStatus = opts.onStatus;
   const onPrompt = opts.onPrompt;
   const onAlert = opts.onAlert;
@@ -1768,6 +1791,36 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // live status line and still recycles.
                 log(`sweep: lane ${entry.sessionKey} SLA breach but pane shows active work (${busyStatus.split("\n")[0]}); deferring recycle`);
               } else {
+                // Reply-egress nudge (spec 2026-07-18): the transcript advanced AFTER
+                // the owed message arrived — claude worked on it (typically it answered
+                // in bare text without calling the reply tool; the 567-min OpenViking
+                // loop). Recycling loses that answer and --resume tends to repeat the
+                // miss, so first NUDGE the still-healthy lane to send the answer
+                // through the reply tool. Budget: nudgeMaxCount per owed row (persists
+                // across recycles, like slaRecycles), nudgeCooldownMs apart; only when
+                // the budget is exhausted does the recycle + N-cap path below own it.
+                if (entry.nudge && entry.nudge.owedAt !== owedAt) entry.nudge = undefined;
+                const answeredAfterOwed = slaTx !== null && slaTx > owedAt;
+                let nudgeHolds = false;
+                if (answeredAfterOwed && (entry.nudge?.count ?? 0) < nudgeMaxCount) {
+                  if (now() - (entry.nudge?.lastAt ?? 0) >= nudgeCooldownMs) {
+                    const owedChat = owedChatId?.(entry.sessionKey) ?? null;
+                    const nudgeText =
+                      "[hermes broker] 你頭先個答案冇送到去用戶（個 reply 未經 reply tool 出過去）。" +
+                      `而家即刻用 reply tool send 返${owedChat ? `（chat_id=${owedChat}）` : ""}。` +
+                      "如果你其實仲做緊嘢，忽略呢句。";
+                    sendKeysFn(entry.tmuxName, nudgeText, { enter: true });
+                    entry.nudge = { owedAt, count: (entry.nudge?.count ?? 0) + 1, lastAt: now() };
+                    log(
+                      `sweep: lane ${entry.sessionKey} answered-but-no-egress (owed ${owedS}s); nudged (#${entry.nudge.count}/${nudgeMaxCount}) instead of recycling`,
+                    );
+                  }
+                  // budget remains → hold the recycle (also inside the cooldown window)
+                  nudgeHolds = true;
+                }
+                if (nudgeHolds) {
+                  // handled above — no recycle this sweep
+                } else {
                 // N-cap (2026-07-09 incident): don't SLA-recycle the SAME owed row
                 // forever. Track the owedAt streak in a counter immune to the
                 // stable-reset that clears `failures` (which is why the breaker never
@@ -1801,6 +1854,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   }
                   log(`sweep: lane ${entry.sessionKey} reply-SLA breach (owed ${owedS}s, transcript silent ${Math.round(txStale / 1000)}s); recycling (${entry.slaRecycles}/${slaMaxRecycles})`);
                   pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
+                }
                 }
               }
             }
