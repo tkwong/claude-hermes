@@ -168,6 +168,28 @@ describe("getUpdates offset durability", () => {
     };
   }
 
+  test("getUpdates long-poll hold is ≤15s (a ~30s hold gets silently reaped by NAT/middleboxes)", async () => {
+    // 2026-07-18 live outage: with `timeout: 30` every poll on the home network died
+    // with the #68 AbortSignal's "The operation timed out" — the router silently
+    // dropped the held HTTPS connection mid-hold (~20-30s idle reap), so Telegram's
+    // 30s empty response never arrived and intake was 100% mute. A ≤15s hold makes
+    // the server respond before any plausible reap window. Do NOT bump this back up.
+    const bodies: Array<Record<string, unknown>> = [];
+    const inner = makeMockFetch([]);
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes("/getUpdates") && typeof init?.body === "string") {
+        bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return inner(input, init);
+    }) as typeof fetch;
+
+    const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
+    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const b of bodies) expect(b.timeout as number).toBeLessThanOrEqual(15);
+  });
+
   test("offset is NOT advanced when sendInbound throws (genuine insert failure)", async () => {
     const config: TelegramGatewayConfig = {
       token: "fake-token",

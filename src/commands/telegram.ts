@@ -458,7 +458,13 @@ export async function startTelegramGateway(
         "getUpdates",
         {
           offset,
-          timeout: 30,
+          // ≤15s hold: a ~30s held HTTPS response gets silently reaped by NAT/
+          // middleboxes on some networks (2026-07-18: 100% of polls died with the
+          // #68 abort's "operation timed out" on the home router — the 30s empty
+          // response never arrived). 15s makes Telegram respond before any
+          // plausible idle-reap window; the loop re-polls immediately, so the
+          // only cost is slightly more frequent (still cheap) empty polls.
+          timeout: 15,
           allowed_updates: ["message", "my_chat_member", "callback_query"],
         },
         LONG_POLL_TIMEOUT_MS,
