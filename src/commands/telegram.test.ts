@@ -190,6 +190,27 @@ describe("getUpdates offset durability", () => {
     for (const b of bodies) expect(b.timeout as number).toBeLessThanOrEqual(15);
   });
 
+  test("every gateway call sends Connection: close (a pooled conn killed mid-long-poll poisons every later call)", async () => {
+    // 2026-07-18: the daemon's TG intake was 100% dead across many boots (28k
+    // errors on one) while a fresh process reached the API instantly — Bun's
+    // fetch pool kept handing back a connection that died during a held
+    // long-poll (NAT reap / sleep-wake), and every subsequent call failed on it
+    // ("socket connection was closed unexpectedly" / "operation timed out").
+    // Connection: close keeps the pool empty so every call gets a fresh socket.
+    const headerSets: Array<Record<string, string>> = [];
+    const inner = makeMockFetch([]);
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      headerSets.push({ ...((init?.headers as Record<string, string>) ?? {}) });
+      return inner(input, init);
+    }) as typeof fetch;
+
+    const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
+    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+
+    expect(headerSets.length).toBeGreaterThan(0);
+    for (const h of headerSets) expect(h.Connection ?? h.connection).toBe("close");
+  });
+
   test("offset is NOT advanced when sendInbound throws (genuine insert failure)", async () => {
     const config: TelegramGatewayConfig = {
       token: "fake-token",

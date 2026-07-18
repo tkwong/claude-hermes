@@ -99,7 +99,11 @@ async function callApi<T>(
     try {
       res = await fetch(`${API_BASE}${token}/${method}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        // Connection: close — never pool (mirrors the gateway). Matters MOST
+        // here: after sleep/wake a dead pooled conn makes the first sendMessage
+        // throw a network error, and #44 deliberately does NOT retry those →
+        // the reply is silently lost. A fresh socket per call removes that mode.
+        headers: { "Content-Type": "application/json", Connection: "close" },
         body: body ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
       });

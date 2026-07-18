@@ -156,7 +156,12 @@ async function callApi<T>(
 ): Promise<T> {
   const res = await fetch(`${API_BASE}${token}/${method}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    // Connection: close — never pool. A pooled conn that dies during a held
+    // long-poll (NAT idle-reap / sleep-wake) poisons every later call on it
+    // ("socket closed unexpectedly" / instant "operation timed out"): the
+    // 2026-07-18 outage where intake was 100% dead across boots while a fresh
+    // process reached the API instantly. One TLS handshake per ≤15s poll is noise.
+    headers: { "Content-Type": "application/json", Connection: "close" },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
