@@ -792,6 +792,7 @@ export async function start(args: string[] = []) {
       clearBrokerStatus,
       clearChatRedirect,
       clearAllBrokerStatus,
+      getKnownThreadInfo,
       sendMessageToUser,
       setBrokerSupervisor,
       pruneOldAttachments,
@@ -1314,6 +1315,19 @@ export async function start(args: string[] = []) {
           return [];
         }
       },
+      // list_lanes tool: fleet visibility over the caller's OWN channel family
+      // (threads-as-tasks C). The broker scopes the family itself from the
+      // AUTHED sessionKey's chat ownership (inbox-side); these callbacks only
+      // report the supervisor registry + Discord thread topology (the thread
+      // name = the lane's task goal, kept fresh by trackKnownThread/B).
+      listLanes: () =>
+        supervisor.list().map((e) => ({
+          sessionKey: e.sessionKey,
+          state: e.state,
+          lastPongAt: e.lastPongAt,
+          lastActivityAt: e.lastActivityAt,
+        })),
+      threadInfo: (chatId) => getKnownThreadInfo(chatId),
       ensureSession: (sessionKey, cwd) => supervisor.ensureSession(sessionKey, cwd),
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),
       verifyToken: (sessionKey, token) => supervisor.verifyToken(sessionKey, token),

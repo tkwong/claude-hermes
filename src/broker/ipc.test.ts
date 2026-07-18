@@ -13,7 +13,7 @@ import { connect, type Socket } from "node:net";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openInbox, getRowByMsgId, type InboxMeta } from "./inbox";
+import { openInbox, getRowByMsgId, markAnsweredThrough, type InboxMeta } from "./inbox";
 import { startBrokerIpc, frame, createFrameDecoder, type BrokerIpc } from "./ipc";
 import type { Database } from "bun:sqlite";
 
@@ -494,9 +494,9 @@ describe("broker ipc (fake shim)", () => {
     });
     const ack2 = await shim.waitFor((m) => m.type === "create_thread_ack" && m.rpcId === "d2");
     expect(ack2.ok).toBe(true);
-    const n = db
-      .query("SELECT COUNT(*) AS n FROM inbox WHERE discord_msg_id = 'deleg:T-100'")
-      .get() as { n: number };
+    const n = db.query("SELECT COUNT(*) AS n FROM inbox WHERE discord_msg_id = 'deleg:T-100'").get() as {
+      n: number;
+    };
     expect(n.n).toBe(1);
     expect(ensured2.filter((k) => k === "thread:discord:T-100")).toHaveLength(1);
 
@@ -1072,5 +1072,170 @@ describe("broker ipc (fake shim)", () => {
     expect(ack.ok).toBe(false);
     expect(typeof ack.error).toBe("string");
     shim.close();
+  });
+
+  // Threads-as-tasks (spec 2026-07-18, C): list_lanes gives a lane fleet
+  // visibility over its OWN channel family — the parent channel's lane + the
+  // thread lanes under that channel. Scoped like fetch_history (#51): the family
+  // root comes from the CALLER's AUTHED sessionKey's chat ownership (its own
+  // inbox rows), never from anything in the frame body, so a lane can never
+  // enumerate another channel's lanes.
+  describe("list_lanes — same-channel fleet visibility", () => {
+    /** Two channel families in the registry + inbox: chan-A (main + thread T-A1)
+     *  and chan-B (main + thread T-B1). */
+    async function startLanesFixture() {
+      const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-lanes-"));
+      const sock2 = join(dir2, "broker.sock");
+      const NOW = Date.now();
+      const ipc2 = await startBrokerIpc({
+        sockPath: sock2,
+        inboxDb: db,
+        onReply: async () => {},
+        ensureSession: async () => {},
+        recycleSession: async () => {},
+        verifyToken: (_sk, t) => t === token,
+        listLanes: () => [
+          { sessionKey: "chanA-main", state: "live", lastPongAt: NOW - 5_000, lastActivityAt: NOW - 60_000 },
+          { sessionKey: "thread:discord:T-A1", state: "live", lastPongAt: NOW - 1_000, lastActivityAt: NOW - 10_000 },
+          { sessionKey: "chanB-main", state: "live", lastPongAt: NOW, lastActivityAt: NOW },
+          { sessionKey: "thread:discord:T-B1", state: "spawning", lastPongAt: NOW, lastActivityAt: NOW },
+        ],
+        threadInfo: (chatId) =>
+          chatId === "T-A1"
+            ? { parentId: "chan-A", name: "ship the exporter" }
+            : chatId === "T-B1"
+              ? { parentId: "chan-B", name: "other channel task" }
+              : undefined,
+      });
+      // Chat ownership comes from the inbox (the fetch_history #51 data): give
+      // each lane a row in its own chat.
+      const recMain = await ipc2.sendInbound("chanA-main", "q1", metaFor("chanA-main", "L-a1"));
+      await ipc2.sendInbound("thread:discord:T-A1", "q2", {
+        ...metaFor("", "L-a2"),
+        chat_id: "T-A1",
+        thread_id: "T-A1",
+      });
+      await ipc2.sendInbound("chanB-main", "q3", { ...metaFor("", "L-b1"), chat_id: "chan-B" });
+      await ipc2.sendInbound("thread:discord:T-B1", "q4", {
+        ...metaFor("", "L-b2"),
+        chat_id: "T-B1",
+        thread_id: "T-B1",
+      });
+      // chan-A's main lane has answered everything → owed null; its thread lane
+      // still owes its row.
+      markAnsweredThrough(db, "chanA-main", recMain.seq);
+      return { dir2, sock2, ipc2 };
+    }
+
+    interface AckLane {
+      sessionKey: string;
+      chatId: string;
+      threadName: string | null;
+      state: string;
+      lastActivityAgo: number;
+      lastPongAgo: number;
+      oldestOwedAgo: number | null;
+    }
+
+    test("caller gets ONLY its own channel family, with per-lane fields", async () => {
+      const { dir2, sock2, ipc2 } = await startLanesFixture();
+      const shim = new FakeShim(sock2);
+      await shim.hello("chanA-main", token, 1);
+      await shim.waitFor((m) => m.type === "hello_ack");
+
+      // A forged frame-body sessionKey (chan-B's lane) must be IGNORED — the
+      // AUTHED key (chanA-main) scopes the family, mirroring fetch_history.
+      shim.send({ type: "list_lanes", sessionKey: "chanB-main", rpcId: "ll1" });
+      const ack = await shim.waitFor((m) => m.type === "list_lanes_ack" && m.rpcId === "ll1");
+      expect(ack.ok).toBe(true);
+      const lanes = ack.lanes as AckLane[];
+      expect(lanes.map((l) => l.sessionKey).sort()).toEqual(["chanA-main", "thread:discord:T-A1"]);
+
+      const main = lanes.find((l) => l.sessionKey === "chanA-main")!;
+      expect(main.chatId).toBe("chan-A");
+      expect(main.threadName).toBeNull(); // the main channel lane has no thread name
+      expect(main.state).toBe("live");
+      expect(typeof main.lastActivityAgo).toBe("number");
+      expect(typeof main.lastPongAgo).toBe("number");
+      expect(main.oldestOwedAgo).toBeNull(); // its row was answered
+
+      const threadLane = lanes.find((l) => l.sessionKey === "thread:discord:T-A1")!;
+      expect(threadLane.chatId).toBe("T-A1");
+      expect(threadLane.threadName).toBe("ship the exporter"); // = its task goal (B)
+      expect(typeof threadLane.oldestOwedAgo).toBe("number"); // still-open row → owed age
+
+      shim.close();
+      await ipc2.close();
+      rmSync(dir2, { recursive: true, force: true });
+    });
+
+    test("a THREAD lane sees the same family (parent resolved through the thread)", async () => {
+      const { dir2, sock2, ipc2 } = await startLanesFixture();
+      const shim = new FakeShim(sock2);
+      await shim.hello("thread:discord:T-A1", token, 2);
+      await shim.waitFor((m) => m.type === "hello_ack");
+      shim.send({ type: "list_lanes", sessionKey: "thread:discord:T-A1", rpcId: "ll2" });
+      const ack = await shim.waitFor((m) => m.type === "list_lanes_ack" && m.rpcId === "ll2");
+      expect(ack.ok).toBe(true);
+      const lanes = ack.lanes as AckLane[];
+      expect(lanes.map((l) => l.sessionKey).sort()).toEqual(["chanA-main", "thread:discord:T-A1"]);
+      shim.close();
+      await ipc2.close();
+      rmSync(dir2, { recursive: true, force: true });
+    });
+
+    test("a lane with no chat ownership is rejected (fail-closed), not shown everything", async () => {
+      const { dir2, sock2, ipc2 } = await startLanesFixture();
+      const shim = new FakeShim(sock2);
+      await shim.hello("ghost-lane", token, 3); // authed, but owns no inbox rows
+      await shim.waitFor((m) => m.type === "hello_ack");
+      shim.send({ type: "list_lanes", sessionKey: "ghost-lane", rpcId: "ll3" });
+      const ack = await shim.waitFor((m) => m.type === "list_lanes_ack" && m.rpcId === "ll3");
+      expect(ack.ok).toBe(false);
+      expect(typeof ack.error).toBe("string");
+      shim.close();
+      await ipc2.close();
+      rmSync(dir2, { recursive: true, force: true });
+    });
+
+    test("SECURITY: unauthenticated socket cannot list_lanes", async () => {
+      const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-lanes-sec-"));
+      const sock2 = join(dir2, "broker.sock");
+      let called = false;
+      const ipc2 = await startBrokerIpc({
+        sockPath: sock2,
+        inboxDb: db,
+        onReply: async () => {},
+        ensureSession: async () => {},
+        recycleSession: async () => {},
+        verifyToken: (_sk, t) => t === token,
+        listLanes: () => {
+          called = true;
+          return [];
+        },
+      });
+      const attacker = new FakeShim(sock2);
+      await attacker.connected;
+      // Forge a list_lanes for a victim WITHOUT ever sending hello.
+      attacker.send({ type: "list_lanes", sessionKey: "victim", rpcId: "x" });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(called).toBe(false); // registry never consulted for an unauthed socket
+      attacker.close();
+      await ipc2.close().catch(() => {});
+      rmSync(dir2, { recursive: true, force: true });
+    });
+
+    // When the daemon doesn't wire listLanes the tool must still ack (ok:false)
+    // rather than hang the lane's turn waiting for an ack that never comes.
+    test("list_lanes acks ok:false when listLanes is not wired", async () => {
+      const shim = new FakeShim(sockPath);
+      await shim.hello("ll-nw", token, 1);
+      await shim.waitFor((m) => m.type === "hello_ack");
+      shim.send({ type: "list_lanes", sessionKey: "ll-nw", rpcId: "ll4" });
+      const ack = await shim.waitFor((m) => m.type === "list_lanes_ack" && m.rpcId === "ll4");
+      expect(ack.ok).toBe(false);
+      expect(typeof ack.error).toBe("string");
+      shim.close();
+    });
   });
 });

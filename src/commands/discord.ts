@@ -195,6 +195,19 @@ export function threadTaskFrameLine(chatId: string): string | null {
   return name ? `[Thread task: ${name}]` : null;
 }
 
+/**
+ * Read-only thread-topology lookup for the broker's `list_lanes` family
+ * resolution (threads-as-tasks C): a thread chat id → its parent channel +
+ * current name (the task goal); undefined for non-thread chats. Returns a copy
+ * so the caller can't mutate the registry.
+ */
+export function getKnownThreadInfo(
+  chatId: string,
+): { parentId: string; name?: string } | undefined {
+  const info = knownThreads.get(chatId);
+  return info ? { parentId: info.parentId, name: info.name } : undefined;
+}
+
 // The turn a watched channel's workspace lane is currently answering: the message
 // id, plus (once that exact message becomes a thread root mid-turn) the thread the
 // egress should follow the user into. One entry per channel, replaced wholesale at

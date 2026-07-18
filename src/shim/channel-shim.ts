@@ -238,6 +238,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
+    {
+      name: "list_lanes",
+      description:
+        "See what THIS channel's other Claude sessions (lanes) are doing — the main channel " +
+        "session plus each thread's session under the same channel (threads => sessions). " +
+        "Call it when the user asks what the threads / delegated sub-tasks are up to, BEFORE " +
+        "delegating with create_thread (so you don't spin up a duplicate of an existing task " +
+        "thread), or to check whether a sub-task lane looks stuck. Each line shows a lane's " +
+        "thread name (its task goal; 'main' = the channel itself), state, seconds since its " +
+        "last activity and last heartbeat, and how long its oldest unanswered message has " +
+        "been waiting ('owed' — a lane owing nothing is not behind). Scoped to YOUR channel " +
+        "only; other channels' lanes are never visible. No arguments needed.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
   ],
 }));
 
@@ -252,6 +269,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return { isError: true, content: [{ type: "text", text: ack.error ?? "fetch_history failed" }] };
     }
     return { content: [{ type: "text", text: renderHistory(ack.messages ?? []) }] };
+  }
+  if (req.params.name === "list_lanes") {
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "list_lanes requires broker mode" }] };
+    }
+    const ack = await rpcListLanes();
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "list_lanes failed" }] };
+    }
+    return { content: [{ type: "text", text: renderLanes(ack.lanes ?? []) }] };
   }
   if (req.params.name === "workflow_watch") {
     const a = req.params.arguments as { run_dir: string; chat_id: string; label?: string };
@@ -568,6 +595,22 @@ interface FetchHistoryAck {
 }
 const pendingFetchHistory = new Map<string, (ack: FetchHistoryAck) => void>();
 
+interface LaneInfo {
+  sessionKey: string;
+  chatId: string;
+  threadName: string | null;
+  state: string;
+  lastActivityAgo: number;
+  lastPongAgo: number;
+  oldestOwedAgo: number | null;
+}
+interface ListLanesAck {
+  ok: boolean;
+  lanes?: LaneInfo[];
+  error?: string;
+}
+const pendingListLanes = new Map<string, (ack: ListLanesAck) => void>();
+
 /**
  * Render history rows as readable tool-result text, oldest-first (the broker
  * returns them oldest-first for chronological reading). One line per message:
@@ -580,6 +623,25 @@ function renderHistory(messages: HistoryMessage[]): string {
   }
   return messages
     .map((m) => `[${new Date(m.ts).toISOString()}] (${m.direction}) ${m.content}`)
+    .join("\n");
+}
+
+/**
+ * Render list_lanes rows as readable tool-result text, one lane per line
+ * (broker order: the main channel lane first, then thread lanes). The thread
+ * name IS the lane's task goal; "main" marks the channel lane. An explicit
+ * "no lanes" marker keeps a blank result from reading as an error.
+ */
+function renderLanes(lanes: LaneInfo[]): string {
+  if (!lanes || lanes.length === 0) {
+    return "no lanes found for this channel";
+  }
+  return lanes
+    .map((l) => {
+      const label = l.threadName ? `"${l.threadName}"` : "main";
+      const owed = l.oldestOwedAgo === null ? "nothing owed" : `owed ${l.oldestOwedAgo}s`;
+      return `- ${label} [${l.state}] chat=${l.chatId} · active ${l.lastActivityAgo}s ago · pong ${l.lastPongAgo}s ago · ${owed}`;
+    })
     .join("\n");
 }
 
@@ -815,6 +877,24 @@ function rpcFetchHistory(args: {
   });
 }
 
+function rpcListLanes(): Promise<ListLanesAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<ListLanesAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingListLanes, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    // No scope argument on purpose: the broker resolves the family from the
+    // AUTHED sessionKey (hello-bound), so this lane can only ever see its own
+    // channel's lanes.
+    writeFrame({ type: "list_lanes", sessionKey: SESSION_KEY, rpcId });
+  });
+}
+
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
@@ -956,6 +1036,32 @@ function handleFrame(msg: Record<string, unknown>): void {
       }
       break;
     }
+    case "list_lanes_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingListLanes.get(rpcId);
+      if (resolve) {
+        pendingListLanes.delete(rpcId);
+        const lanes = Array.isArray(msg.lanes)
+          ? (msg.lanes as unknown[])
+              .filter((l): l is Record<string, unknown> => !!l && typeof l === "object")
+              .map((l) => ({
+                sessionKey: typeof l.sessionKey === "string" ? l.sessionKey : "",
+                chatId: typeof l.chatId === "string" ? l.chatId : "",
+                threadName: typeof l.threadName === "string" ? l.threadName : null,
+                state: typeof l.state === "string" ? l.state : "",
+                lastActivityAgo: typeof l.lastActivityAgo === "number" ? l.lastActivityAgo : 0,
+                lastPongAgo: typeof l.lastPongAgo === "number" ? l.lastPongAgo : 0,
+                oldestOwedAgo: typeof l.oldestOwedAgo === "number" ? l.oldestOwedAgo : null,
+              }))
+          : undefined;
+        resolve({
+          ok: msg.ok === true,
+          lanes,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
     case "ping": {
       const ts = typeof msg.ts === "number" ? msg.ts : Date.now();
       writeFrame({ type: "pong", sessionKey: SESSION_KEY, ts });
@@ -1006,6 +1112,10 @@ function failAllPending(reason: string): void {
   }
   for (const [rpcId, resolve] of pendingFetchHistory) {
     pendingFetchHistory.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingListLanes) {
+    pendingListLanes.delete(rpcId);
     resolve({ ok: false, error: reason });
   }
 }

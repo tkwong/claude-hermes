@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import { getRow, getRowByMsgId, markAnsweredThrough, markDelivered, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { getRow, getRowByMsgId, latestChatFor, markAnsweredThrough, markDelivered, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
 export const PING_INTERVAL_MS = 10_000;
@@ -273,6 +273,27 @@ export interface BrokerIpcOptions {
     chatId: string,
     limit: number,
   ) => Promise<Array<{ direction: string; content: string; ts: number }>>;
+  /**
+   * Supervisor-registry snapshot for the shim's `list_lanes` tool: one row per
+   * known lane (state + liveness clocks). The broker scopes the result to the
+   * CALLER's channel family ITSELF (chat ownership lives in the inbox, which
+   * this module owns) — the callback only reports, it never filters. Optional —
+   * when absent the tool acks ok:false (fail-closed).
+   */
+  listLanes?: () => Array<{
+    sessionKey: string;
+    state: string;
+    lastPongAt: number;
+    lastActivityAt: number;
+  }>;
+  /**
+   * Thread-topology lookup for `list_lanes` family resolution: a thread chat id
+   * → its parent channel id + current name (= the task goal, threads-as-tasks);
+   * undefined for non-thread chats. Injected because thread topology is
+   * platform state (discord.ts knownThreads) — this module stays platform-
+   * agnostic. Optional; without it every chat is its own family root.
+   */
+  threadInfo?: (chatId: string) => { parentId: string; name?: string } | undefined;
   /** Lazily spawns the tmux+claude+shim lane for a sessionKey (supervisor). */
   ensureSession: (sessionKey: string, cwd: string) => Promise<void>;
   /** Kills + respawns ONE lane (per-session isolation; never touches others). */
@@ -316,6 +337,21 @@ export interface BrokerIpcOptions {
   egressTimeoutMs?: number;
   /** Clock injection for deterministic suspend-gap/heartbeat tests. Defaults to Date.now. */
   now?: () => number;
+}
+
+/** One row of a `list_lanes` ack (fleet visibility, threads-as-tasks spec). */
+export interface LaneListEntry {
+  sessionKey: string;
+  chatId: string;
+  /** The thread's name (= its task goal) — null for the main channel lane. */
+  threadName: string | null;
+  state: string;
+  /** Seconds since the lane's last USER activity (inbound/egress). */
+  lastActivityAgo: number;
+  /** Seconds since the lane's last heartbeat pong. */
+  lastPongAgo: number;
+  /** Seconds its oldest still-open inbox row has waited — null if nothing owed. */
+  oldestOwedAgo: number | null;
 }
 
 export interface BrokerIpc {
@@ -1127,6 +1163,82 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     }
   }
 
+  // ---- list_lanes: fleet visibility over the caller's OWN channel family ----
+  // Read-only (registry snapshot + inbox aggregates; no DB writes, no egress).
+  // Same auth model as fetch_history (#51): only a hello-bound socket, and the
+  // family is resolved from the CALLER's authenticated sessionKey via its own
+  // inbox chat-ownership — never from anything in the frame body — so a lane
+  // sees its parent channel's lane + sibling thread lanes and NOTHING else.
+  function handleListLanes(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`list_lanes from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    if (rpcId === null) {
+      logErr(`list_lanes from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    if (!opts.listLanes) {
+      safeWrite(c, { type: "list_lanes_ack", sessionKey, rpcId, ok: false, error: "list_lanes not supported" });
+      return;
+    }
+    try {
+      // The caller's chat, from ITS OWN inbox rows (the same chat-ownership
+      // data that scopes fetch_history). A thread chat resolves to its parent
+      // channel; a channel/DM chat is its own family root. A lane that owns no
+      // chat yet gets NOTHING (fail-closed), never the whole registry.
+      const callerChat = latestChatFor(db, sessionKey);
+      if (callerChat === null) {
+        safeWrite(c, {
+          type: "list_lanes_ack",
+          sessionKey,
+          rpcId,
+          ok: false,
+          error: "no chat ownership for this lane yet",
+        });
+        return;
+      }
+      const familyRoot = opts.threadInfo?.(callerChat)?.parentId ?? callerChat;
+      const nowMs = now();
+      const agoS = (t: number): number => Math.max(0, Math.round((nowMs - t) / 1000));
+      const lanes: LaneListEntry[] = [];
+      for (const entry of opts.listLanes()) {
+        const laneChat = latestChatFor(db, entry.sessionKey);
+        if (laneChat === null) continue; // owns no chat → not attributable to any family
+        const info = opts.threadInfo?.(laneChat);
+        if ((info?.parentId ?? laneChat) !== familyRoot) continue; // another channel's lane
+        const owed = unansweredSince(db, entry.sessionKey);
+        lanes.push({
+          sessionKey: entry.sessionKey,
+          chatId: laneChat,
+          threadName: info?.name ?? null,
+          state: entry.state,
+          lastActivityAgo: agoS(entry.lastActivityAt),
+          lastPongAgo: agoS(entry.lastPongAt),
+          oldestOwedAgo: owed ? agoS(owed.createdAt) : null,
+        });
+      }
+      // Channel lane first, thread lanes after — stable, readable ordering.
+      lanes.sort(
+        (a, b) =>
+          Number(a.chatId !== familyRoot) - Number(b.chatId !== familyRoot) ||
+          a.sessionKey.localeCompare(b.sessionKey),
+      );
+      safeWrite(c, { type: "list_lanes_ack", sessionKey, rpcId, ok: true, lanes });
+    } catch (e) {
+      logErr(`list_lanes for ${sessionKey} failed: ${String(e)}`);
+      safeWrite(c, {
+        type: "list_lanes_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: `list_lanes failed: ${String(e)}`,
+      });
+    }
+  }
+
   // ---- pong: heartbeat liveness ----
   function handlePong(c: Conn, msg: Record<string, unknown>): void {
     void msg;
@@ -1205,6 +1317,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
             case "fetch_history":
               // Read-only; no DB writes, no egress. fire-and-forget (error acks ok:false).
               void handleFetchHistory(conn, msg);
+              break;
+            case "list_lanes":
+              // Read-only registry+inbox view; synchronous (error acks ok:false).
+              handleListLanes(conn, msg);
               break;
             case "pong":
               handlePong(conn, msg);
