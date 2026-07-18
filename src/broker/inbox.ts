@@ -448,6 +448,31 @@ export function replayFor(db: Database, sessionKey: string, deliveredFloorMs = 0
 
 /** Oldest still-open (pending/delivered) row for a session, or null if all answered.
  *  The reply-SLA measures the age of this row. Index idx_inbox_replay covers it. */
+/**
+ * Highest seq the lane has SEEN (state='delivered'), or null. The final-reply
+ * widen-close (2026-07-18 又答兩次) closes through this — never past it, so a
+ * pending (undelivered) row can never be closed unseen.
+ */
+export function maxDeliveredSeq(db: Database, sessionKey: string): number | null {
+  const r = db
+    .query(`SELECT MAX(seq) AS m FROM inbox WHERE session_key = ? AND state = 'delivered'`)
+    .get(sessionKey) as { m: number | null } | null;
+  return r?.m ?? null;
+}
+
+/**
+ * Close ONLY delivered rows ≤ seq. Unlike markAnsweredThrough this never
+ * touches pending rows — a row the lane hasn't seen stays replayable
+ * (at-least-once), while everything the lane HAS seen is covered by its
+ * final reply (that is what `final` means).
+ */
+export function markDeliveredAnsweredThrough(db: Database, sessionKey: string, seq: number): void {
+  db.run(
+    `UPDATE inbox SET state = 'answered', answered_at = ? WHERE session_key = ? AND state = 'delivered' AND seq <= ?`,
+    [Date.now(), sessionKey, seq],
+  );
+}
+
 export function unansweredSince(
   db: Database,
   sessionKey: string,

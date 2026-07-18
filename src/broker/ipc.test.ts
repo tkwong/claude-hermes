@@ -247,6 +247,41 @@ describe("broker ipc (fake shim)", () => {
     shim2.close();
   });
 
+  test("final reply closes ALL delivered rows, not just ≤ the FIFO-correlated seq; pending rows stay open (2026-07-18 又答兩次)", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("s-widen", token, 8);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    // A and B are DELIVERED (acked = the lane has seen them); C stays PENDING.
+    const rA = await ipc.sendInbound("s-widen", "qA", metaFor("s-widen", "wA"));
+    const rB = await ipc.sendInbound("s-widen", "qB", metaFor("s-widen", "wB"));
+    shim.send({ type: "inbound_ack", sessionKey: "s-widen", seq: rA.seq });
+    shim.send({ type: "inbound_ack", sessionKey: "s-widen", seq: rB.seq });
+    const rC = await ipc.sendInbound("s-widen", "qC", metaFor("s-widen", "wC")); // no ack → unseen
+
+    // One final reply covering A+B, FIFO-correlated to the OLDEST seq (A) — the
+    // exact shape that left B owed and sent the nudge chasing a sent answer.
+    shim.send({
+      type: "reply",
+      sessionKey: "s-widen",
+      rpcId: "rw",
+      chat_id: "chan-A",
+      text: "covers A and B",
+      seq: rA.seq,
+      final: true,
+    });
+    await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "rw");
+
+    // B (delivered, newer than the correlated seq) must be closed; C (unseen)
+    // must survive for replay. Pre-fix: replayCount was 2 (B leaked → 💬 churn).
+    const shim2 = new FakeShim(sockPath);
+    await shim2.hello("s-widen", token, 88);
+    const ack2 = await shim2.waitFor((m) => m.type === "hello_ack");
+    expect(ack2.replayCount).toBe(1); // only C
+    shim.close();
+    shim2.close();
+  });
+
   test("progress reply (no seq / final:false) does NOT mark answered → row still replays", async () => {
     const shim = new FakeShim(sockPath);
     await shim.hello("s3", token, 3);
@@ -876,7 +911,10 @@ describe("broker ipc (fake shim)", () => {
       ensureSession: async () => {},
       recycleSession: async () => {},
       verifyToken: (_sk, t) => t === token,
-      tryRelayInbound: (sk, text, createdAt) => { relayed.push({ sk, text, createdAt }); return true; }, // pretend a relay is armed
+      tryRelayInbound: (sk, text, createdAt) => {
+        relayed.push({ sk, text, createdAt });
+        return true;
+      }, // pretend a relay is armed
     });
     const shim = new FakeShim(join(dir, "relay.sock"));
     await shim.hello("relayk", token, 5);
@@ -884,17 +922,17 @@ describe("broker ipc (fake shim)", () => {
     const before = shim.frames.filter((f) => f.type === "inbound").length;
     await ipc2.sendInbound(
       "relayk",
-      "[Discord from tester]\nMessage: y",                       // decorated content — must NOT be typed
-      { ...metaFor("relayk", "mA"), raw: "y" },
+      "[Discord from tester]\nMessage: y", // decorated content — must NOT be typed
+      { ...metaFor("relayk", "mA"), raw: "y" }
     );
     await new Promise((r) => setTimeout(r, 50));
     expect(relayed).toHaveLength(1);
     expect(relayed[0].sk).toBe("relayk");
-    expect(relayed[0].text).toBe("y");                                    // raw, not decorated (#69)
-    expect(relayed[0].createdAt).toBeGreaterThan(0);                      // arm-time guard input (#70)
+    expect(relayed[0].text).toBe("y"); // raw, not decorated (#69)
+    expect(relayed[0].createdAt).toBeGreaterThan(0); // arm-time guard input (#70)
     expect(shim.frames.filter((f) => f.type === "inbound").length).toBe(before); // no inbound frame
     const row = getRowByMsgId(db, "mA");
-    expect(row?.state).toBe("answered");                                  // double-delivery guard
+    expect(row?.state).toBe("answered"); // double-delivery guard
     shim.close();
     await ipc2.close();
   });
@@ -912,7 +950,10 @@ describe("broker ipc (fake shim)", () => {
       ensureSession: async () => {},
       recycleSession: async () => {},
       verifyToken: (_sk, t) => t === token,
-      tryRelayInbound: (_sk, text) => { relayed.push(text); return true; }, // armed for everything
+      tryRelayInbound: (_sk, text) => {
+        relayed.push(text);
+        return true;
+      }, // armed for everything
     });
     const shim = new FakeShim(sock3);
     await shim.hello("nrk", token, 6);
@@ -920,7 +961,7 @@ describe("broker ipc (fake shim)", () => {
     await ipc2.sendInbound("nrk", "decorated, no raw", metaFor("nrk", "nr1"));
     await ipc2.sendInbound("nrk", "decorated", { ...metaFor("nrk", "nr2"), raw: "line1\nline2" });
     await shim.waitFor((m) => m.type === "inbound" && m.content === "decorated"); // both delivered
-    expect(relayed).toHaveLength(0);                        // relay seam never consulted with text
+    expect(relayed).toHaveLength(0); // relay seam never consulted with text
     expect(shim.frames.filter((f) => f.type === "inbound").length).toBe(2);
     shim.close();
     await ipc2.close();
@@ -980,9 +1021,16 @@ describe("broker ipc (fake shim)", () => {
     expect(getRowByMsgId(db, "xc1")?.state).toBe("delivered");
 
     // Lane answers INTO A DIFFERENT CHAT → shim sends final reply with NO seq.
-    shim.send({ type: "reply", sessionKey: "xchat", rpcId: "r-x", chat_id: "chan-B", text: "answered elsewhere", final: true });
+    shim.send({
+      type: "reply",
+      sessionKey: "xchat",
+      rpcId: "r-x",
+      chat_id: "chan-B",
+      text: "answered elsewhere",
+      final: true,
+    });
     await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "r-x");
-    expect(getRowByMsgId(db, "xc1")?.state).toBe("answered");   // closed despite seq-less final
+    expect(getRowByMsgId(db, "xc1")?.state).toBe("answered"); // closed despite seq-less final
     void rec;
     shim.close();
   });
@@ -1096,7 +1144,12 @@ describe("broker ipc (fake shim)", () => {
         verifyToken: (_sk, t) => t === token,
         listLanes: () => [
           { sessionKey: "chanA-main", state: "live", lastPongAt: NOW - 5_000, lastActivityAt: NOW - 60_000 },
-          { sessionKey: "thread:discord:T-A1", state: "live", lastPongAt: NOW - 1_000, lastActivityAt: NOW - 10_000 },
+          {
+            sessionKey: "thread:discord:T-A1",
+            state: "live",
+            lastPongAt: NOW - 1_000,
+            lastActivityAt: NOW - 10_000,
+          },
           { sessionKey: "chanB-main", state: "live", lastPongAt: NOW, lastActivityAt: NOW },
           { sessionKey: "thread:discord:T-B1", state: "spawning", lastPongAt: NOW, lastActivityAt: NOW },
         ],

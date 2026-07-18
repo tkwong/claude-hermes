@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import { getRow, getRowByMsgId, latestChatFor, markAnsweredThrough, markDelivered, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { getRow, getRowByMsgId, latestChatFor, markAnsweredThrough, markDelivered, markDeliveredAnsweredThrough, maxDeliveredSeq, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
 export const PING_INTERVAL_MS = 10_000;
@@ -786,6 +786,13 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
             // a lane that answers a multi-row replay with one final reply otherwise
             // leaves the earlier rows delivered-not-answered → they replay forever.
             markAnsweredThrough(db, sessionKey, seq);
+            // 2026-07-18 又答兩次: the shim's FIFO correlates a final reply to the
+            // OLDEST open row, so one reply covering several delivered rows left
+            // the newer ones owed — the nudge then chased an already-sent answer
+            // and the lane "answered twice". A FINAL reply closes everything the
+            // lane has SEEN (delivered); pending (unseen) rows stay replayable.
+            const widen = maxDeliveredSeq(db, sessionKey);
+            if (widen !== null && widen > seq) markDeliveredAnsweredThrough(db, sessionKey, widen);
           } catch (e) {
             logErr(`markAnsweredThrough(${sessionKey}, ${seq}) failed: ${String(e)}`);
           }
@@ -804,6 +811,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
               markAnsweredThrough(db, sessionKey, open.seq);
               seqToMsgId.delete(open.seq);
             }
+            // Same widen as the resolvable-seq path: final = the lane is done
+            // with everything it has seen.
+            const widen = maxDeliveredSeq(db, sessionKey);
+            if (widen !== null) markDeliveredAnsweredThrough(db, sessionKey, widen);
           } catch (e) {
             logErr(`final-no-seq close for ${sessionKey} failed: ${String(e)}`);
           }

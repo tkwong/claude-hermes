@@ -11,6 +11,8 @@ import {
   markAnswered,
   markAnsweredThrough,
   markDelivered,
+  markDeliveredAnsweredThrough,
+  maxDeliveredSeq,
   MESSAGE_LOG_CHAT_CAP,
   openInbox,
   pruneAnsweredRows,
@@ -183,6 +185,25 @@ describe("workflow_watches table — #55 (replaces the JSON watch store)", () =>
     expect(got.map((w) => w.chatId)).toEqual(["fresh"]);
     // the old row was deleted, not just filtered
     expect(loadWorkflowWatches(db, 0).map((w) => w.chatId)).toEqual(["fresh"]);
+    closeInbox(db);
+  });
+});
+
+describe("maxDeliveredSeq + markDeliveredAnsweredThrough — final-reply widen-close (2026-07-18 又答兩次)", () => {
+  test("widen-close touches only DELIVERED rows; pending (unseen) rows survive", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:widen";
+    const a = record(db, sk, "wa");
+    markDelivered(db, a.seq);
+    const b = record(db, sk, "wb");
+    markDelivered(db, b.seq);
+    const c = record(db, sk, "wc"); // pending — never delivered to the lane
+    expect(maxDeliveredSeq(db, sk)).toBe(b.seq);
+    markDeliveredAnsweredThrough(db, sk, b.seq);
+    expect(getRow(db, a.seq)?.state).toBe("answered");
+    expect(getRow(db, b.seq)?.state).toBe("answered");
+    expect(getRow(db, c.seq)?.state).toBe("pending"); // at-least-once preserved
+    expect(maxDeliveredSeq(db, sk)).toBeNull();
     closeInbox(db);
   });
 });
