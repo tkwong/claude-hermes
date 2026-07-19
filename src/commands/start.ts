@@ -1070,6 +1070,33 @@ export async function start(args: string[] = []) {
           void discordSendToChannel(chatId, text).catch(() => {});
         }
       },
+      // Post-final ⏳ working indicator (spec 2026-07-19): a lane that replied
+      // final:true and kept working autonomously was invisible from the channel
+      // (typing follows open inbounds → "係唔係做緊野?"). The supervisor detects
+      // the burst; the FEED machinery surfaces it — one edit-in-place message
+      // (post/edit/delete, source-aware, #67 guards), deleted on burst-end
+      // (text=null) and by the existing disarmFeed calls when a new turn starts
+      // or the final reply lands. Off-switch: <platform>.workingIndicator=false.
+      onWorking: (sk, text) => {
+        const chatId = latestChatFor(inboxDb, sk);
+        if (!chatId) return;
+        if (text === null) {
+          // Clears run regardless of the flag — a mid-burst settings flip must
+          // not strand a posted indicator.
+          void feedClear(chatId).catch(() => {});
+          return;
+        }
+        const src = latestChatSource(inboxDb, sk, chatId);
+        const enabled =
+          egressTarget(src) === "telegram"
+            ? currentSettings.telegram.workingIndicator !== false
+            : currentSettings.discord.workingIndicator !== false;
+        if (!enabled) return;
+        // A live activity feed (streamChannels) already shows richer status —
+        // don't fight it for the same chat's feed message slot.
+        if (streamWatchers.has(chatId)) return;
+        void feedStatus(chatId, text, src);
+      },
       // Prompt egress: post a structured selector as Discord buttons so the user
       // can click to answer instead of typing. #72: Telegram lanes (no buttons
       // wired) get the prompt as TEXT — the relay arms regardless of source, so

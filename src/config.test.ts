@@ -286,6 +286,24 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().telegram.respondToAllGroupMessages).toBe(false);
   });
 
+  test("workingIndicator parses on both platforms (default true, explicit false honored)", async () => {
+    // Default-on: the post-final ⏳ must work with zero config (spec 2026-07-19).
+    await writeSettings(JSON.stringify({ telegram: { token: "t", allowedUserIds: [1] } }));
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.workingIndicator).toBe(true);
+    expect(config.getSettings().discord.workingIndicator).toBe(true);
+
+    await writeSettings(
+      JSON.stringify({
+        telegram: { token: "t", allowedUserIds: [1], workingIndicator: false },
+        discord: { token: "d", workingIndicator: false },
+      }),
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.workingIndicator).toBe(false);
+    expect(config.getSettings().discord.workingIndicator).toBe(false);
+  });
+
   test("reloadSettings bypasses cache and picks up on-disk changes", async () => {
     // Seed an initial settings file and prime the cache via reloadSettings
     // (loadSettings would return whatever a previous test left cached).

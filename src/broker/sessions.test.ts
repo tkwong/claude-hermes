@@ -1545,6 +1545,298 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("post-final working indicator: sustained busy with no owed row → ⏳ posts once, edits only on text change", async () => {
+    // Spec 2026-07-19: the lane replied final (no owed row) and kept working —
+    // from the channel that phase was invisible ("係唔係做緊野?"). The sweep posts
+    // ONE edit-in-place ⏳ via onWorking once the work sustains past the grace.
+    let clock = 9_000_000;
+    let paneText = "✶ Cogitating… (12s)";
+    const calls: Array<string | null> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 1, // ancient — busy comes from the pane
+      oldestUnansweredAt: () => null,
+      capturePaneText: () => paneText,
+      onWorking: (_sk, text) => {
+        calls.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:wk", "/tmp/p");
+    sup.markPong("workspace:wk");
+    await sup.sweep(); // busy first seen — under the 45s grace, no post yet
+    expect(calls).toHaveLength(0);
+    clock += 80_000;
+    sup.markPong("workspace:wk");
+    await sup.sweep(); // sustained 80s ≥ grace → ⏳ posts
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("⏳");
+    expect(calls[0]).toContain("✶ Cogitating");
+    clock += 80_000;
+    sup.markPong("workspace:wk");
+    await sup.sweep(); // same pane text → NO duplicate emit (Telegram edit-identical 400s)
+    expect(calls).toHaveLength(1);
+    paneText = "✶ Reticulating… (1m 30s)";
+    clock += 80_000;
+    sup.markPong("workspace:wk");
+    await sup.sweep(); // text changed → edit emitted
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain("Reticulating");
+    await sup.shutdown();
+  });
+
+  test("post-final working indicator: an open owed row suppresses it (typing owns that phase) — and skips the pane capture", async () => {
+    let clock = 9_000_000;
+    let captures = 0;
+    const calls: Array<string | null> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 1,
+      oldestUnansweredAt: () => 9_000_000, // an open row, still fresh vs the 300s SLA
+      capturePaneText: () => {
+        captures++;
+        return "✶ Working… (9s)";
+      },
+      onWorking: (_sk, text) => {
+        calls.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:wo", "/tmp/p");
+    sup.markPong("workspace:wo");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:wo");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:wo");
+    await sup.sweep();
+    expect(calls).toHaveLength(0);
+    expect(captures).toBe(0); // owed phase never captures for the indicator
+    await sup.shutdown();
+  });
+
+  test("post-final working indicator: a turn-end transcript tail alone never fires", async () => {
+    // Every final reply leaves a fresh transcript mtime for a beat. The grace
+    // (45s) outlives the mtime active-window (45s), so a lane that STOPPED after
+    // its reply can never accrue enough sustained busy to post.
+    let clock = 9_000_000;
+    const calls: Array<string | null> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 9_000_000, // the reply's own write, then nothing
+      oldestUnansweredAt: () => null,
+      capturePaneText: () => "", // idle pane (turn ended)
+      onWorking: (_sk, text) => {
+        calls.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:wt", "/tmp/p");
+    sup.markPong("workspace:wt");
+    await sup.sweep(); // mtime fresh (age 0) → burst opens, under grace
+    clock += 80_000;
+    sup.markPong("workspace:wt");
+    await sup.sweep(); // mtime stale (80s ≥ 45s), pane idle → silent reset
+    clock += 80_000;
+    sup.markPong("workspace:wt");
+    await sup.sweep();
+    expect(calls).toHaveLength(0);
+    await sup.shutdown();
+  });
+
+  test("post-final working indicator: quiet clears it (null) and the min-gap bounds the next burst's post", async () => {
+    let clock = 9_000_000;
+    let paneText = "✶ Cogitating… (12s)";
+    const calls: Array<string | null> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      workingMinGapMs: 300_000,
+      transcriptMtimeMs: () => 1,
+      oldestUnansweredAt: () => null,
+      capturePaneText: () => paneText,
+      onWorking: (_sk, text) => {
+        calls.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:wq", "/tmp/p");
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // burst opens
+    clock += 80_000;
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // ⏳ posts
+    expect(calls).toHaveLength(1);
+    paneText = ""; // work stops
+    clock += 80_000;
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // quiet countdown starts — no clear yet (0 < 60s)
+    expect(calls).toHaveLength(1);
+    clock += 80_000;
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // quiet 80s ≥ 60s → cleared
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toBeNull();
+    const clearedAt = clock;
+    paneText = "✶ Cogitating… (12s)"; // work resumes immediately
+    clock += 80_000;
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // new burst opens
+    clock += 80_000;
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // grace passed but min-gap (300s since clear) blocks the post
+    expect(clock - clearedAt).toBeLessThan(300_000);
+    expect(calls).toHaveLength(2);
+    clock += 80_000;
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // still inside the gap
+    expect(calls).toHaveLength(2);
+    clock += 80_000;
+    sup.markPong("workspace:wq");
+    await sup.sweep(); // gap elapsed → the new burst posts
+    expect(clock - clearedAt).toBeGreaterThanOrEqual(300_000);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toContain("⏳");
+    await sup.shutdown();
+  });
+
+  test("post-final working indicator: an inbound arriving mid-burst clears it once without stamping the min-gap", async () => {
+    // The handoff to an open turn (typing takes over) is NOT a burst end: the
+    // continue-after-final case — the feature's whole point — must not be
+    // delayed by a min-gap stamped at handoff time.
+    let clock = 9_000_000;
+    let owed: number | null = null;
+    const calls: Array<string | null> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      workingMinGapMs: 600_000, // a handoff stamp would block the re-post for 10 min
+      transcriptMtimeMs: () => 1,
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => "✶ Cogitating… (12s)",
+      onWorking: (_sk, text) => {
+        calls.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:wi", "/tmp/p");
+    sup.markPong("workspace:wi");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:wi");
+    await sup.sweep(); // ⏳ posts
+    expect(calls).toHaveLength(1);
+    owed = clock; // a new message arrives (fresh row — SLA quiet)
+    clock += 80_000;
+    sup.markPong("workspace:wi");
+    await sup.sweep(); // handoff: cleared exactly once
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toBeNull();
+    clock += 80_000;
+    sup.markPong("workspace:wi");
+    await sup.sweep(); // still owed → no further calls
+    expect(calls).toHaveLength(2);
+    owed = null; // the lane replied final again and keeps working
+    clock += 80_000;
+    sup.markPong("workspace:wi");
+    await sup.sweep(); // new burst opens
+    clock += 80_000;
+    sup.markPong("workspace:wi");
+    await sup.sweep(); // grace passed → posts (no min-gap from the handoff)
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toContain("⏳");
+    await sup.shutdown();
+  });
+
+  test("post-final working indicator: transcript-only activity (unparseable pane) fires with the prefix-only text", async () => {
+    let clock = 9_000_000;
+    const calls: Array<string | null> = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => clock - 10_000, // always 10s old → active
+      oldestUnansweredAt: () => null,
+      capturePaneText: () => "", // pane shows nothing parseable
+      onWorking: (_sk, text) => {
+        calls.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:wm", "/tmp/p");
+    sup.markPong("workspace:wm");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:wm");
+    await sup.sweep();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("⏳");
+    expect(calls[0]).not.toContain("\n"); // no pane status line to append
+    clock += 80_000;
+    sup.markPong("workspace:wm");
+    await sup.sweep(); // unchanged text → no duplicate
+    expect(calls).toHaveLength(1);
+    await sup.shutdown();
+  });
+
+  test("post-final working indicator: a recycle mid-burst clears it", async () => {
+    let clock = 9_000_000;
+    const calls: Array<string | null> = [];
+    const { sup, live } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 1,
+      oldestUnansweredAt: () => null,
+      capturePaneText: () => "✶ Cogitating… (12s)",
+      onWorking: (_sk, text) => {
+        calls.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:wr", "/tmp/p");
+    sup.markPong("workspace:wr");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:wr");
+    await sup.sweep(); // ⏳ posts
+    expect(calls).toHaveLength(1);
+    live.delete(sup.get("workspace:wr")!.tmuxName); // tmux dies under the burst
+    clock += 80_000;
+    sup.markPong("workspace:wr");
+    await sup.sweep(); // recycle path → the stale ⏳ is cleared
+    expect(calls[calls.length - 1]).toBeNull();
+    expect(calls.filter((c) => c === null)).toHaveLength(1);
+    await sup.shutdown();
+  });
+
+  test("post-final working indicator: not wired → the sweep never pays the pane capture", async () => {
+    let clock = 9_000_000;
+    let captures = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 1,
+      oldestUnansweredAt: () => null,
+      capturePaneText: () => {
+        captures++;
+        return "✶ Working… (9s)";
+      },
+      // no onWorking wired
+    });
+    await sup.ensureSession("workspace:wn2", "/tmp/p");
+    sup.markPong("workspace:wn2");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:wn2");
+    await sup.sweep();
+    expect(captures).toBe(0);
+    await sup.shutdown();
+  });
+
   test("reply-egress nudge: a NEW owed row resets the nudge budget", async () => {
     let clock = 9_000_000;
     let owed = 9_000_000;

@@ -53,8 +53,8 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToTelegram: false,
     forwardToDiscord: false,
   },
-  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, streamChannels: [] },
-  discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false },
+  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, streamChannels: [], workingIndicator: true },
+  discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "" },
   plugins: { preflightOnStart: false },
@@ -103,6 +103,13 @@ export interface TelegramConfig {
   respondToAllGroupMessages?: boolean;
   /** Chat IDs (as strings) that get the opt-in live activity feed (native status line + subagent tree). */
   streamChannels?: string[];
+  /**
+   * Post-final ⏳ working indicator (spec 2026-07-19): when a broker lane replies
+   * final and keeps working autonomously, post ONE edit-in-place ⏳ status to the
+   * chat (cleared when the work stops or the next turn starts). Default true —
+   * set false to opt a platform out.
+   */
+  workingIndicator?: boolean;
 }
 
 export interface DiscordConfig {
@@ -133,6 +140,13 @@ export interface DiscordConfig {
    * which got legitimately-booting lanes killed mid-resume. Default 120; min 30.
    */
   connectTimeoutSeconds?: number;
+  /**
+   * Post-final ⏳ working indicator (spec 2026-07-19): when a broker lane replies
+   * final and keeps working autonomously, post ONE edit-in-place ⏳ status to the
+   * channel (cleared when the work stops or the next turn starts). Default true —
+   * set false to opt a platform out.
+   */
+  workingIndicator?: boolean;
 }
 
 export type SecurityLevel =
@@ -397,6 +411,9 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
         : Array.isArray(raw.telegram?.streamChannels)
           ? raw.telegram.streamChannels.map(String)
           : [],
+      // Default-on (only an explicit false opts out): the post-final ⏳ must work
+      // with zero config — the complaint case IS the unconfigured default.
+      workingIndicator: raw.telegram?.workingIndicator !== false,
     },
     discord: {
       token: typeof raw.discord?.token === "string" ? raw.discord.token.trim() : "",
@@ -440,6 +457,8 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
         typeof raw.discord?.connectTimeoutSeconds === "number" && raw.discord.connectTimeoutSeconds >= 30
           ? raw.discord.connectTimeoutSeconds
           : undefined,
+      // Default-on (only an explicit false opts out) — see the telegram twin.
+      workingIndicator: raw.discord?.workingIndicator !== false,
     },
     security: {
       level,

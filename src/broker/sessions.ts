@@ -118,6 +118,14 @@ export interface SessionEntry {
   /** The owedAt already announced by the busy-defer's ⏳ one-shot status, so a
    *  long busy stretch posts ONE notice per owed row, not one per 30s sweep. */
   deferNotedOwedAt?: number;
+  /**
+   * Post-final working-indicator burst (spec 2026-07-19): the lane owes nothing
+   * but its pane/transcript show sustained autonomous work. Runtime-only —
+   * reconcileOnBoot cold-starts entries, so a daemon restart just re-detects.
+   */
+  working?: { busySince: number; noted: boolean; lastText?: string; quietSince?: number };
+  /** When the last NOTED burst cleared (quiet/recycle) — drives workingMinGapMs. */
+  workingLastEndAt?: number;
 }
 
 /**
@@ -261,6 +269,26 @@ export interface SessionSupervisorOptions {
   sendKeys?: (tmuxName: string, keys: string, opts: { enter: boolean }) => boolean | void;
   /** Post a language-neutral symbol status to the lane's channel (egress). */
   onStatus?: (sessionKey: string, text: string) => void;
+  /**
+   * Post-final working indicator (spec 2026-07-19). A lane with NO owed row whose
+   * pane/transcript show sustained work replied final and kept going — invisible
+   * from the channel (the typing indicator follows open inbounds). The sweep
+   * calls onWorking(sessionKey, text) to post/edit ONE ⏳ status and
+   * onWorking(sessionKey, null) to clear it when the burst ends. The feature is
+   * off unless this callback is wired; text re-emits only on CHANGE (a Telegram
+   * edit with identical text 400s).
+   */
+  onWorking?: (sessionKey: string, text: string | null) => void;
+  /** Transcript mtime younger than this = active work. Default 45s. */
+  workingActiveWindowMs?: number;
+  /** Busy must sustain this long before the ⏳ posts. Must be ≥ the active window
+   *  so a plain turn-end transcript tail can never fire. Default 45s. */
+  workingGraceMs?: number;
+  /** Quiet must sustain this long before the ⏳ clears. Default 60s. */
+  workingQuietMs?: number;
+  /** Min gap between burst posts (message-churn bound for a flapping lane).
+   *  Not stamped on an inbound handoff. Default 120s. */
+  workingMinGapMs?: number;
   /**
    * Post a selector prompt as interactive buttons to the lane's channel. Called
    * when an SLA breach finds a structured selector (numbered-menu, y/n, Enter).
@@ -809,6 +837,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const nudgeBootGraceMs = opts.nudgeBootGraceMs ?? 180_000;
   const relayVerifyDelayMs = opts.relayVerifyDelayMs ?? 600;
   const onStatus = opts.onStatus;
+  const onWorking = opts.onWorking;
+  const workingActiveWindowMs = opts.workingActiveWindowMs ?? 45_000;
+  const workingGraceMs = opts.workingGraceMs ?? 45_000;
+  const workingQuietMs = opts.workingQuietMs ?? 60_000;
+  const workingMinGapMs = opts.workingMinGapMs ?? 120_000;
   const onPrompt = opts.onPrompt;
   const onAlert = opts.onAlert;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
@@ -1442,6 +1475,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // longer sitting at that prompt, and leaving relayPending set would make the
       // owed row's replay type itself into the fresh REPL (final-review CRITICAL).
       entry.relayPending = undefined;
+      // A stale ⏳ working indicator must not outlive the process it described
+      // (spec 2026-07-19) — the respawned lane re-detects if it works again.
+      endWorkingBurst(entry, { stampGap: true });
       log(`recycling lane ${sessionKey} (${manual ? "manual" : "auto"}): ${reason}`);
       // #84: count this committed recycle (entry exists → tmux is about to be
       // killed). A manual (/reset, /recycle) recycle is bucketed as "manual" via
@@ -1606,6 +1642,25 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   /** Returns the lane's current transcript mtime (epoch-ms) or null. */
   function laneTranscriptMtime(entry: SessionEntry): number | null {
     return transcriptMtimeFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
+  }
+
+  /**
+   * End a working burst (spec 2026-07-19): clear the channel ⏳ if one was posted
+   * (onWorking null), drop the state, and stamp the min-gap unless the clear is a
+   * handoff to an open turn — the continue-after-final case (the feature's whole
+   * point) must not be delayed by a gap stamped at handoff time.
+   */
+  function endWorkingBurst(entry: SessionEntry, o: { stampGap: boolean }): void {
+    const w = entry.working;
+    if (!w) return;
+    entry.working = undefined;
+    if (!w.noted) return;
+    if (o.stampGap) entry.workingLastEndAt = now();
+    try {
+      onWorking?.(entry.sessionKey, null);
+    } catch {
+      /* never crash the sweep/recycle */
+    }
   }
 
   /** #80: kill hermes-* tmux sessions that carry OUR sock in their env but are
@@ -1940,6 +1995,62 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   pending.push(recycleSession(entry.sessionKey, "reply-SLA breach (sweep)").catch(() => undefined));
                 }
                 }
+              }
+            }
+          }
+        }
+        // Post-final working indicator (spec 2026-07-19): no owed row (the lane
+        // replied final) yet the pane/transcript show sustained work — the typing
+        // indicator follows open inbounds, so this autonomous follow-up phase is
+        // otherwise invisible from the channel (2026-07-19 "係唔係做緊野?").
+        // Healthy lanes only: a wedged/disconnected lane's recycle clears instead.
+        if (onWorking && alive && now() > suspendGraceUntil) {
+          const wOwedAt = oldestUnansweredAt?.(entry.sessionKey) ?? null;
+          const wHealthy = entry.connected !== false && now() - entry.lastPongAt <= staleLanePongMs;
+          if (wOwedAt !== null || entry.relayPending || !wHealthy) {
+            // An open turn / armed relay owns the channel surface now — hand off
+            // without stamping the min-gap (see endWorkingBurst).
+            endWorkingBurst(entry, { stampGap: false });
+          } else {
+            const wPane = capturePaneFn(entry.tmuxName);
+            const wStatus = parsePaneStatus(wPane);
+            const wTx = laneTranscriptMtime(entry);
+            const wBusy = wStatus !== null || (wTx !== null && now() - wTx < workingActiveWindowMs);
+            if (wBusy) {
+              const w = entry.working ?? { busySince: now(), noted: false };
+              entry.working = w;
+              w.quietSince = undefined; // a busy sweep cancels any quiet countdown
+              if (
+                now() - w.busySince >= workingGraceMs &&
+                now() - (entry.workingLastEndAt ?? 0) >= workingMinGapMs
+              ) {
+                const text =
+                  "⏳ 覆完之後仲做緊嘢 / still working (post-reply)" +
+                  (wStatus ? `\n${wStatus}` : "");
+                if (!w.noted || w.lastText !== text) {
+                  if (!w.noted) {
+                    log(
+                      `sweep: lane ${entry.sessionKey} post-final work detected (busy ${Math.round((now() - w.busySince) / 1000)}s, no owed row); posting ⏳ indicator`,
+                    );
+                  }
+                  w.noted = true;
+                  w.lastText = text;
+                  try {
+                    onWorking(entry.sessionKey, text);
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                }
+              }
+            } else if (entry.working) {
+              if (!entry.working.noted) {
+                // a blip that never posted (e.g. the turn-end transcript tail)
+                entry.working = undefined;
+              } else if (entry.working.quietSince === undefined) {
+                entry.working.quietSince = now();
+              } else if (now() - entry.working.quietSince >= workingQuietMs) {
+                log(`sweep: lane ${entry.sessionKey} post-final work went quiet; clearing the ⏳ indicator`);
+                endWorkingBurst(entry, { stampGap: true });
               }
             }
           }
