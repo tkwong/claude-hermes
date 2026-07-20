@@ -993,6 +993,10 @@ export async function start(args: string[] = []) {
       // path got opus/max — broker lanes were quietly weaker.
       model: currentSettings.model,
       effort: currentSettings.effort,
+      // cliproxy flip (2026-07-20): route lanes through the Anthropic-compatible
+      // proxy when settings.laneApi is present (token keychain-read at spawn).
+      // Spawn-time config — flipping needs a daemon restart, like model/effort.
+      laneApi: currentSettings.laneApi,
       // Reap a lane after N min idle (config: discord.idleReapMinutes; 0 = off).
       // Safe to enable since #1: egress (reply/progress) bumps the activity clock
       // so a long-running turn isn't killed, only live lanes are reaped (breaker

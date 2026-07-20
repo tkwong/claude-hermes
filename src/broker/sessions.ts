@@ -290,6 +290,19 @@ export interface SessionSupervisorOptions {
    *  Not stamped on an inbound handoff. Default 120s. */
   workingMinGapMs?: number;
   /**
+   * Route lanes through an Anthropic-compatible proxy (2026-07-20 cliproxy
+   * flip): inject ANTHROPIC_BASE_URL + the keychain-read token into the lane
+   * env at spawn (tmux -e, same mechanism as HERMES_*). Absent = direct-OAuth
+   * behavior (the pre-flip default). The token is read from the macOS keychain
+   * at each spawn — it never touches settings.json, argv files, or the repo.
+   * A failed keychain read falls back to direct OAuth + ONE alert per daemon
+   * (a broken keychain must not hold the fleet hostage).
+   */
+  laneApi?: { baseUrl: string; keychainService: string };
+  /** Injectable keychain reader (tests). Default shells out to
+   *  `security find-generic-password -w`. Null/empty = read failed. */
+  readKeychainSecret?: (service: string) => string | null;
+  /**
    * Post a selector prompt as interactive buttons to the lane's channel. Called
    * when an SLA breach finds a structured selector (numbered-menu, y/n, Enter).
    * If provided and the pane has parseable options, this is called instead of
@@ -837,6 +850,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const nudgeBootGraceMs = opts.nudgeBootGraceMs ?? 180_000;
   const relayVerifyDelayMs = opts.relayVerifyDelayMs ?? 600;
   const onStatus = opts.onStatus;
+  const laneApi = opts.laneApi;
+  const readKeychainSecret = opts.readKeychainSecret ?? defaultReadKeychainSecret;
   const onWorking = opts.onWorking;
   const workingActiveWindowMs = opts.workingActiveWindowMs ?? 45_000;
   const workingGraceMs = opts.workingGraceMs ?? 45_000;
@@ -873,6 +888,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // socket server) and per-lane recycle can't help — exit for a clean launchd respawn.
   let lastAnyPongAt = now();
   let everPonged = false;
+  // One-shot flag: the laneApi keychain-read-failure alert fires once per daemon
+  // lifetime, not once per spawn (a broken keychain would otherwise spam every
+  // respawn while lanes run happily on the OAuth fallback).
+  let laneApiAlerted = false;
   // Deadline of the post-wake reconnect window opened by the last suspend gap. While
   // now() < suspendGraceUntil the sweep skips the wedge recycle (lanes are mid-reconnect),
   // but the real lastPongAt is left UNTOUCHED so a genuinely dead lane is still caught the
@@ -1093,8 +1112,37 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    * success (best-effort), or undefined.
    */
   function tmuxSpawnLane(entry: SessionEntry): { ok: boolean; pid?: number; stderr: string } {
+    // cliproxy routing (2026-07-20): resolve the proxy token at spawn time so a
+    // rotated keychain value is picked up on the next natural respawn. Both
+    // AUTH_TOKEN and API_KEY are set to the same value (mirrors the known-good
+    // zshrc/mini-fleet shape — cliproxy accepts either header).
+    let apiEnv: Record<string, string> | null = null;
+    if (laneApi) {
+      const apiTok = readKeychainSecret(laneApi.keychainService);
+      if (apiTok) {
+        apiEnv = {
+          ANTHROPIC_BASE_URL: laneApi.baseUrl,
+          ANTHROPIC_AUTH_TOKEN: apiTok,
+          ANTHROPIC_API_KEY: apiTok,
+        };
+      } else if (!laneApiAlerted) {
+        laneApiAlerted = true;
+        log(
+          `laneApi: keychain service "${laneApi.keychainService}" unreadable — lanes falling back to direct OAuth`,
+        );
+        try {
+          onAlert?.(
+            entry.sessionKey,
+            `laneApi keychain read failed (${laneApi.keychainService}) — lanes running on direct-OAuth fallback`,
+          );
+        } catch {
+          /* an alert callback must never block a spawn */
+        }
+      }
+    }
     const childEnv: Record<string, string> = {
       ...process.env,
+      ...(apiEnv ?? {}),
       HERMES_BROKER_SOCK: sockPath,
       HERMES_SESSION_KEY: entry.sessionKey,
       HERMES_TOKEN: entry.token,
@@ -1229,6 +1277,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         `HERMES_TOKEN=${entry.token}`,
         "-e",
         "DISABLE_AUTOUPDATER=1",
+        // cliproxy env rides the same -e path as HERMES_* (spawn env alone only
+        // reaches the tmux CLIENT — see the comment above).
+        ...(apiEnv ? Object.entries(apiEnv).flatMap(([k, v]) => ["-e", `${k}=${v}`]) : []),
         claudeCmd,
       ],
       entry.cwd,
@@ -2285,6 +2336,26 @@ export function transcriptPathFor(cwd: string, uuid: string, home = process.env.
 }
 
 /** The file's mtime in epoch-ms, or null if it doesn't exist. */
+/**
+ * Default keychain reader for laneApi (2026-07-20 cliproxy flip): the proxy
+ * token lives ONLY in the macOS keychain (`security add-generic-password -s
+ * <service>`), read fresh at each lane spawn. Null on any failure — the caller
+ * falls back to direct OAuth.
+ */
+export function defaultReadKeychainSecret(service: string): string | null {
+  try {
+    const r = spawnSync(
+      "/usr/bin/security",
+      ["find-generic-password", "-a", process.env.USER ?? "", "-s", service, "-w"],
+      { encoding: "utf8" },
+    );
+    const v = r.status === 0 ? r.stdout.trim() : "";
+    return v || null;
+  } catch {
+    return null;
+  }
+}
+
 export function transcriptMtimeMs(cwd: string, uuid: string, home = process.env.HOME ?? homedir()): number | null {
   try {
     return statSync(transcriptPathFor(cwd, uuid, home)).mtimeMs;

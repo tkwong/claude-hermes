@@ -304,6 +304,26 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().discord.workingIndicator).toBe(false);
   });
 
+  test("laneApi parses when complete and drops when partial or absent", async () => {
+    // cliproxy flip (2026-07-20): both fields required; trailing slash trimmed.
+    await writeSettings(
+      JSON.stringify({ laneApi: { baseUrl: " https://cp.example/ ", keychainService: "svc" } }),
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().laneApi).toEqual({
+      baseUrl: "https://cp.example",
+      keychainService: "svc",
+    });
+
+    await writeSettings(JSON.stringify({ laneApi: { baseUrl: "https://cp.example" } }));
+    await config.reloadSettings();
+    expect(config.getSettings().laneApi).toBeUndefined();
+
+    await writeSettings(JSON.stringify({ telegram: { token: "t", allowedUserIds: [] } }));
+    await config.reloadSettings();
+    expect(config.getSettings().laneApi).toBeUndefined();
+  });
+
   test("reloadSettings bypasses cache and picks up on-disk changes", async () => {
     // Seed an initial settings file and prime the cache via reloadSettings
     // (loadSettings would return whatever a previous test left cached).

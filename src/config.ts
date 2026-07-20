@@ -175,6 +175,15 @@ export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export interface Settings {
   model: string;
   api: string;
+  /**
+   * Route BROKER LANES through an Anthropic-compatible proxy (2026-07-20
+   * cliproxy flip). Both fields required; the token is read from the macOS
+   * keychain at spawn time (`security find-generic-password -s
+   * <keychainService>`) and never stored here. Absent = lanes run direct
+   * subscription OAuth (pre-flip behavior). Flipping requires a daemon
+   * restart (spawn-time config, like model/effort).
+   */
+  laneApi?: { baseUrl: string; keychainService: string };
   effort?: EffortLevel; // Passed to `claude --effort`; unset = CLI default
   fallback: ModelConfig;
   agentic: AgenticConfig;
@@ -365,6 +374,18 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
   return {
     model: typeof raw.model === "string" ? raw.model.trim() : "",
     api: typeof raw.api === "string" ? raw.api.trim() : "",
+    // cliproxy flip (2026-07-20): both fields required or the block is dropped;
+    // trailing slashes trimmed (claude appends /v1/... itself).
+    laneApi:
+      typeof raw.laneApi?.baseUrl === "string" &&
+      raw.laneApi.baseUrl.trim() &&
+      typeof raw.laneApi?.keychainService === "string" &&
+      raw.laneApi.keychainService.trim()
+        ? {
+            baseUrl: raw.laneApi.baseUrl.trim().replace(/\/+$/, ""),
+            keychainService: raw.laneApi.keychainService.trim(),
+          }
+        : undefined,
     effort:
       raw.effort === "low" || raw.effort === "medium" || raw.effort === "high" || raw.effort === "xhigh" || raw.effort === "max"
         ? raw.effort

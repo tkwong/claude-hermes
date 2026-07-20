@@ -1837,6 +1837,49 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("laneApi: spawn injects the cliproxy env via tmux -e AND the spawn env", async () => {
+    // 2026-07-20 cliproxy flip: lanes route through an Anthropic-compatible
+    // proxy via env injected at spawn; the token is keychain-read, never argv/file.
+    const { sup, calls } = makeSup({
+      laneApi: { baseUrl: "https://cp.test", keychainService: "svc-x" },
+      readKeychainSecret: (svc) => (svc === "svc-x" ? "tok-abc" : null),
+    });
+    await sup.ensureSession("workspace:la", "/tmp/p");
+    const ns = calls.find((c) => c.args[0] === "new-session");
+    expect(ns?.args).toContain("ANTHROPIC_BASE_URL=https://cp.test");
+    expect(ns?.args).toContain("ANTHROPIC_AUTH_TOKEN=tok-abc");
+    expect(ns?.args).toContain("ANTHROPIC_API_KEY=tok-abc");
+    expect(ns?.env?.ANTHROPIC_BASE_URL).toBe("https://cp.test");
+    expect(ns?.env?.ANTHROPIC_AUTH_TOKEN).toBe("tok-abc");
+    await sup.shutdown();
+  });
+
+  test("laneApi absent → no ANTHROPIC vars in the tmux -e args", async () => {
+    const { sup, calls } = makeSup();
+    await sup.ensureSession("workspace:ln", "/tmp/p");
+    const ns = calls.find((c) => c.args[0] === "new-session");
+    expect((ns?.args ?? []).join(" ")).not.toContain("ANTHROPIC");
+    await sup.shutdown();
+  });
+
+  test("laneApi: keychain read failure → OAuth fallback spawn + ONE alert total", async () => {
+    const alerts: string[] = [];
+    const { sup, calls } = makeSup({
+      laneApi: { baseUrl: "https://cp.test", keychainService: "svc-miss" },
+      readKeychainSecret: () => null,
+      onAlert: (_sk, msg) => {
+        alerts.push(msg);
+      },
+    });
+    await sup.ensureSession("workspace:lf1", "/tmp/p");
+    await sup.ensureSession("workspace:lf2", "/tmp/p2");
+    const spawns = calls.filter((c) => c.args[0] === "new-session");
+    expect(spawns).toHaveLength(2); // a broken keychain must not hold lanes hostage
+    expect(spawns.every((s) => !s.args.join(" ").includes("ANTHROPIC"))).toBe(true);
+    expect(alerts.filter((m) => /keychain/i.test(m))).toHaveLength(1); // once per daemon, not per spawn
+    await sup.shutdown();
+  });
+
   test("reply-egress nudge: a NEW owed row resets the nudge budget", async () => {
     let clock = 9_000_000;
     let owed = 9_000_000;
