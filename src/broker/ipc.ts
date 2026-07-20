@@ -34,7 +34,8 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import { getRow, getRowByMsgId, latestChatFor, markAnsweredThrough, markDelivered, markDeliveredAnsweredThrough, maxDeliveredSeq, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markDeliveredAnsweredThrough, maxDeliveredSeq, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
 export const PING_INTERVAL_MS = 10_000;
@@ -1250,6 +1251,168 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     }
   }
 
+  // ---- persistent schedules (spec 2026-07-20): schedule_task / list_schedules /
+  // cancel_schedule ----
+  // Same auth model as fetch_history/list_lanes: only a hello-bound socket, and
+  // the OWNER is always the AUTHED c.sessionKey (never a frame-body key). The
+  // schedules table lives in the inbox DB this module already owns, so these are
+  // direct synchronous store calls — no daemon callback to wire, nothing that can
+  // be "not supported". Creation derives chat_id + cwd + source from the caller's
+  // OWN latest inbox row (latestRouteFor — the same chat-ownership data that
+  // scopes fetch_history), fail-closed when the lane owns no chat yet.
+
+  /** Parse the optional expires_at field: epoch ms number or ISO string.
+   *  Returns null when absent, undefined when present-but-invalid. */
+  function parseExpiresAt(v: unknown): number | null | undefined {
+    if (v === undefined || v === null) return null;
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string") {
+      const t = Date.parse(v);
+      if (!Number.isNaN(t)) return t;
+    }
+    return undefined;
+  }
+
+  function handleScheduleTask(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`schedule_task from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    if (rpcId === null) {
+      logErr(`schedule_task from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    const spec = asString(msg.spec) ?? "";
+    const prompt = (asString(msg.prompt) ?? "").trim();
+    if (!spec || !prompt) {
+      safeWrite(c, { type: "schedule_task_ack", sessionKey, rpcId, ok: false, error: "spec and prompt required" });
+      return;
+    }
+    const expiresAt = parseExpiresAt(msg.expires_at);
+    if (expiresAt === undefined) {
+      safeWrite(c, {
+        type: "schedule_task_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: "expires_at must be epoch milliseconds or an ISO date string",
+      });
+      return;
+    }
+    try {
+      const route = latestRouteFor(db, sessionKey);
+      if (!route) {
+        safeWrite(c, {
+          type: "schedule_task_ack",
+          sessionKey,
+          rpcId,
+          ok: false,
+          error: "no chat ownership for this lane yet",
+        });
+        return;
+      }
+      const row = createSchedule(
+        db,
+        {
+          sessionKey,
+          chatId: route.chatId,
+          source: route.source,
+          cwd: route.cwd,
+          spec,
+          prompt,
+          expiresAt,
+        },
+        now(),
+      );
+      safeWrite(c, {
+        type: "schedule_task_ack",
+        sessionKey,
+        rpcId,
+        ok: true,
+        id: row.id,
+        nextFireAt: row.nextFireAt,
+      });
+    } catch (e) {
+      const error = e instanceof Error ? e.message : `schedule_task failed: ${String(e)}`;
+      logErr(`schedule_task for ${sessionKey} failed: ${String(e)}`);
+      safeWrite(c, { type: "schedule_task_ack", sessionKey, rpcId, ok: false, error });
+    }
+  }
+
+  function handleListSchedules(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`list_schedules from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    if (rpcId === null) {
+      logErr(`list_schedules from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    try {
+      const schedules = listSchedules(db, sessionKey).map((s) => ({
+        id: s.id,
+        spec: s.spec,
+        prompt: s.prompt,
+        enabled: s.enabled,
+        nextFireAt: s.nextFireAt,
+        lastFiredAt: s.lastFiredAt,
+        expiresAt: s.expiresAt,
+      }));
+      safeWrite(c, { type: "list_schedules_ack", sessionKey, rpcId, ok: true, schedules });
+    } catch (e) {
+      logErr(`list_schedules for ${sessionKey} failed: ${String(e)}`);
+      safeWrite(c, {
+        type: "list_schedules_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: `list_schedules failed: ${String(e)}`,
+      });
+    }
+  }
+
+  function handleCancelSchedule(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`cancel_schedule from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    if (rpcId === null) {
+      logErr(`cancel_schedule from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    const id = asNumber(msg.id);
+    if (id === null) {
+      safeWrite(c, { type: "cancel_schedule_ack", sessionKey, rpcId, ok: false, error: "id required" });
+      return;
+    }
+    try {
+      // Owner-scoped delete; a wrong owner or unknown id both read as not-found
+      // (fail-closed, no oracle distinguishing "exists but not yours").
+      const ok = cancelSchedule(db, sessionKey, id);
+      safeWrite(
+        c,
+        ok
+          ? { type: "cancel_schedule_ack", sessionKey, rpcId, ok: true }
+          : { type: "cancel_schedule_ack", sessionKey, rpcId, ok: false, error: `schedule ${id} not found (or not yours)` },
+      );
+    } catch (e) {
+      logErr(`cancel_schedule for ${sessionKey} failed: ${String(e)}`);
+      safeWrite(c, {
+        type: "cancel_schedule_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: `cancel_schedule failed: ${String(e)}`,
+      });
+    }
+  }
+
   // ---- pong: heartbeat liveness ----
   function handlePong(c: Conn, msg: Record<string, unknown>): void {
     void msg;
@@ -1332,6 +1495,18 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
             case "list_lanes":
               // Read-only registry+inbox view; synchronous (error acks ok:false).
               handleListLanes(conn, msg);
+              break;
+            case "schedule_task":
+              // Durable schedule create (inbox DB write); synchronous store call.
+              handleScheduleTask(conn, msg);
+              break;
+            case "list_schedules":
+              // Read-only own-rows view; synchronous (error acks ok:false).
+              handleListSchedules(conn, msg);
+              break;
+            case "cancel_schedule":
+              // Owner-scoped delete; synchronous (error acks ok:false).
+              handleCancelSchedule(conn, msg);
               break;
             case "pong":
               handlePong(conn, msg);

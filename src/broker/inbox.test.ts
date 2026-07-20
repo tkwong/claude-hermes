@@ -7,6 +7,7 @@ import {
   getRowByMsgId,
   latestChatFor,
   latestChatSource,
+  latestRouteFor,
   logMessage,
   markAnswered,
   markAnsweredThrough,
@@ -564,6 +565,60 @@ describe("latestChatSource — source resolution for fetch_history", () => {
       [SK, "msg-lat-bad", CHAT, "x", "not-valid-json{{{", Date.now()]
     );
     expect(latestChatSource(db, SK, CHAT)).toBe("discord");
+    closeInbox(db);
+  });
+});
+
+describe("latestRouteFor — schedule-creation ownership route (chat + cwd + source)", () => {
+  const SK = "workspace:route";
+
+  function insertRow(db: ReturnType<typeof openInbox>, msgId: string, chatId: string, m: InboxMeta) {
+    recordInbound(db, {
+      sessionKey: SK,
+      discordMsgId: msgId,
+      chatId,
+      threadId: null,
+      content: "x",
+      meta: m,
+    });
+  }
+
+  test("returns the LATEST row's chat, cwd and source", () => {
+    const db = openInbox(":memory:");
+    insertRow(db, "r-1", "chan-old", {
+      chat_id: "chan-old", message_id: "r-1", user: "", user_id: "", ts: "t", cwd: "/tmp/old",
+    });
+    insertRow(db, "r-2", "chan-new", {
+      chat_id: "chan-new", message_id: "r-2", user: "", user_id: "", ts: "t", cwd: "/tmp/new",
+    });
+    expect(latestRouteFor(db, SK)).toEqual({ chatId: "chan-new", cwd: "/tmp/new", source: "discord" });
+    closeInbox(db);
+  });
+
+  test("honours a telegram source", () => {
+    const db = openInbox(":memory:");
+    insertRow(db, "r-tg", "188021034", {
+      chat_id: "188021034", message_id: "r-tg", user: "", user_id: "", ts: "t", cwd: "/tmp/tg",
+      source: "telegram",
+    });
+    expect(latestRouteFor(db, SK)).toEqual({ chatId: "188021034", cwd: "/tmp/tg", source: "telegram" });
+    closeInbox(db);
+  });
+
+  test("fail-closed: null when the lane owns no rows", () => {
+    const db = openInbox(":memory:");
+    expect(latestRouteFor(db, SK)).toBeNull();
+    closeInbox(db);
+  });
+
+  test("fail-closed: null when the latest row's meta is malformed or missing cwd", () => {
+    const db = openInbox(":memory:");
+    db.run(
+      `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
+      [SK, "r-bad", "chan-x", "x", "not-json{{{", Date.now()],
+    );
+    expect(latestRouteFor(db, SK)).toBeNull();
     closeInbox(db);
   });
 });

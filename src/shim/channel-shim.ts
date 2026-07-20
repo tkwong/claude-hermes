@@ -255,6 +255,69 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {},
       },
     },
+    {
+      name: "schedule_task",
+      // Load-bearing description (like recall_memory's): it is the only thing
+      // that steers the lane AWAY from /loop and ScheduleWakeup — in-session
+      // timers die on every recycle/restart; broker schedules do not.
+      description:
+        "Register a RECURRING task with the broker — it SURVIVES session recycles and daemon " +
+        "restarts. Whenever the user asks for a recurring duty ('every hour check X', '每朝 9 點 " +
+        "send digest', 'poll this until further notice'), register it HERE — do NOT use /loop or " +
+        "ScheduleWakeup, which are bound to this process and silently die on the next restart. " +
+        "At each fire the broker injects `prompt` into this chat as a new message for you to act " +
+        "on (do the duty, then close with ONE final reply). `spec` accepts exactly two forms: " +
+        "`every:<seconds>` (min 60 — e.g. every:3600 = hourly) or `daily:HH:MM` (host-local time, " +
+        "e.g. daily:09:00). Optional `expires_at` (ISO date or epoch ms) auto-cancels it. If the " +
+        "daemon was down past a fire time it fires ONCE on boot (catch-up), never a burst. " +
+        "Returns the schedule id + first fire time. Check list_schedules first to avoid " +
+        "registering a duplicate.",
+      inputSchema: {
+        type: "object",
+        required: ["spec", "prompt"],
+        properties: {
+          spec: {
+            type: "string",
+            description: "every:<seconds> (>= 60) or daily:HH:MM (host-local)",
+          },
+          prompt: {
+            type: "string",
+            description:
+              "The task text injected into this chat at each fire — write it as an instruction " +
+              "to your future self (it arrives with no other context)",
+          },
+          expires_at: {
+            type: "string",
+            description: "Optional: stop firing after this time (ISO date string or epoch ms)",
+          },
+        },
+      },
+    },
+    {
+      name: "list_schedules",
+      description:
+        "List YOUR OWN broker-registered recurring schedules — id, spec, prompt, enabled, next " +
+        "fire time, last fired, expiry. Call it before schedule_task (avoid duplicates), when " +
+        "the user asks what recurring duties are set up, or to find the id to cancel. Other " +
+        "lanes' schedules are never visible. No arguments needed.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
+    {
+      name: "cancel_schedule",
+      description:
+        "Cancel one of YOUR OWN recurring schedules by id (from list_schedules or the " +
+        "schedule_task result). Only the owning session can cancel its schedules.",
+      inputSchema: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "number", description: "Schedule id to cancel" },
+        },
+      },
+    },
   ],
 }));
 
@@ -279,6 +342,55 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return { isError: true, content: [{ type: "text", text: ack.error ?? "list_lanes failed" }] };
     }
     return { content: [{ type: "text", text: renderLanes(ack.lanes ?? []) }] };
+  }
+  if (req.params.name === "schedule_task") {
+    const a = req.params.arguments as { spec: string; prompt: string; expires_at?: string | number };
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "schedule_task requires broker mode" }] };
+    }
+    const spec = (a.spec ?? "").trim();
+    const prompt = (a.prompt ?? "").trim();
+    if (!spec || !prompt) {
+      return { isError: true, content: [{ type: "text", text: "spec and prompt are required" }] };
+    }
+    const ack = await rpcScheduleTask({ spec, prompt, expires_at: a.expires_at });
+    if (!ack.ok || ack.id === undefined) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "schedule_task failed" }] };
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `schedule #${ack.id} registered (${spec}) — first fire ${ack.nextFireAt !== undefined ? new Date(ack.nextFireAt).toISOString() : "unknown"}. ` +
+            "It survives session recycles and daemon restarts; cancel with cancel_schedule.",
+        },
+      ],
+    };
+  }
+  if (req.params.name === "list_schedules") {
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "list_schedules requires broker mode" }] };
+    }
+    const ack = await rpcListSchedules();
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "list_schedules failed" }] };
+    }
+    return { content: [{ type: "text", text: renderSchedules(ack.schedules ?? []) }] };
+  }
+  if (req.params.name === "cancel_schedule") {
+    const a = req.params.arguments as { id: number };
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "cancel_schedule requires broker mode" }] };
+    }
+    if (typeof a.id !== "number" || !Number.isFinite(a.id)) {
+      return { isError: true, content: [{ type: "text", text: "id (number) is required" }] };
+    }
+    const ack = await rpcCancelSchedule({ id: a.id });
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "cancel_schedule failed" }] };
+    }
+    return { content: [{ type: "text", text: `schedule #${a.id} cancelled` }] };
   }
   if (req.params.name === "workflow_watch") {
     const a = req.params.arguments as { run_dir: string; chat_id: string; label?: string };
@@ -611,6 +723,36 @@ interface ListLanesAck {
 }
 const pendingListLanes = new Map<string, (ack: ListLanesAck) => void>();
 
+interface ScheduleTaskAck {
+  ok: boolean;
+  id?: number;
+  nextFireAt?: number;
+  error?: string;
+}
+const pendingScheduleTask = new Map<string, (ack: ScheduleTaskAck) => void>();
+
+interface ScheduleInfo {
+  id: number;
+  spec: string;
+  prompt: string;
+  enabled: boolean;
+  nextFireAt: number;
+  lastFiredAt: number | null;
+  expiresAt: number | null;
+}
+interface ListSchedulesAck {
+  ok: boolean;
+  schedules?: ScheduleInfo[];
+  error?: string;
+}
+const pendingListSchedules = new Map<string, (ack: ListSchedulesAck) => void>();
+
+interface CancelScheduleAck {
+  ok: boolean;
+  error?: string;
+}
+const pendingCancelSchedule = new Map<string, (ack: CancelScheduleAck) => void>();
+
 /**
  * Render history rows as readable tool-result text, oldest-first (the broker
  * returns them oldest-first for chronological reading). One line per message:
@@ -641,6 +783,26 @@ function renderLanes(lanes: LaneInfo[]): string {
       const label = l.threadName ? `"${l.threadName}"` : "main";
       const owed = l.oldestOwedAgo === null ? "nothing owed" : `owed ${l.oldestOwedAgo}s`;
       return `- ${label} [${l.state}] chat=${l.chatId} · active ${l.lastActivityAgo}s ago · pong ${l.lastPongAgo}s ago · ${owed}`;
+    })
+    .join("\n");
+}
+
+/**
+ * Render schedule rows as readable tool-result text, one per line. Times as ISO
+ * so the lane can reason about them; the prompt is truncated to keep the result
+ * scannable. An explicit "none" marker keeps a blank result from reading as an
+ * error.
+ */
+function renderSchedules(schedules: ScheduleInfo[]): string {
+  if (!schedules || schedules.length === 0) {
+    return "no schedules registered for this session";
+  }
+  return schedules
+    .map((s) => {
+      const head = s.prompt.length > 80 ? `${s.prompt.slice(0, 77)}...` : s.prompt;
+      const last = s.lastFiredAt === null ? "never fired" : `last fired ${new Date(s.lastFiredAt).toISOString()}`;
+      const expiry = s.expiresAt === null ? "" : ` · expires ${new Date(s.expiresAt).toISOString()}`;
+      return `- #${s.id} ${s.spec} [${s.enabled ? "on" : "off"}] · next ${new Date(s.nextFireAt).toISOString()} · ${last}${expiry} · "${head}"`;
     })
     .join("\n");
 }
@@ -895,6 +1057,64 @@ function rpcListLanes(): Promise<ListLanesAck> {
   });
 }
 
+function rpcScheduleTask(args: {
+  spec: string;
+  prompt: string;
+  expires_at?: string | number;
+}): Promise<ScheduleTaskAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<ScheduleTaskAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingScheduleTask, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    writeFrame({
+      type: "schedule_task",
+      sessionKey: SESSION_KEY,
+      rpcId,
+      spec: args.spec,
+      prompt: args.prompt,
+      expires_at: args.expires_at,
+    });
+  });
+}
+
+function rpcListSchedules(): Promise<ListSchedulesAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<ListSchedulesAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingListSchedules, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    // No sessionKey scoping argument on purpose: the broker lists under the
+    // AUTHED sessionKey only (hello-bound), same model as list_lanes.
+    writeFrame({ type: "list_schedules", sessionKey: SESSION_KEY, rpcId });
+  });
+}
+
+function rpcCancelSchedule(args: { id: number }): Promise<CancelScheduleAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<CancelScheduleAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingCancelSchedule, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    writeFrame({ type: "cancel_schedule", sessionKey: SESSION_KEY, rpcId, id: args.id });
+  });
+}
+
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
@@ -1062,6 +1282,58 @@ function handleFrame(msg: Record<string, unknown>): void {
       }
       break;
     }
+    case "schedule_task_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingScheduleTask.get(rpcId);
+      if (resolve) {
+        pendingScheduleTask.delete(rpcId);
+        resolve({
+          ok: msg.ok === true,
+          id: typeof msg.id === "number" ? msg.id : undefined,
+          nextFireAt: typeof msg.nextFireAt === "number" ? msg.nextFireAt : undefined,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
+    case "list_schedules_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingListSchedules.get(rpcId);
+      if (resolve) {
+        pendingListSchedules.delete(rpcId);
+        const schedules = Array.isArray(msg.schedules)
+          ? (msg.schedules as unknown[])
+              .filter((s): s is Record<string, unknown> => !!s && typeof s === "object")
+              .map((s) => ({
+                id: typeof s.id === "number" ? s.id : 0,
+                spec: typeof s.spec === "string" ? s.spec : "",
+                prompt: typeof s.prompt === "string" ? s.prompt : "",
+                enabled: s.enabled === true,
+                nextFireAt: typeof s.nextFireAt === "number" ? s.nextFireAt : 0,
+                lastFiredAt: typeof s.lastFiredAt === "number" ? s.lastFiredAt : null,
+                expiresAt: typeof s.expiresAt === "number" ? s.expiresAt : null,
+              }))
+          : undefined;
+        resolve({
+          ok: msg.ok === true,
+          schedules,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
+    case "cancel_schedule_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingCancelSchedule.get(rpcId);
+      if (resolve) {
+        pendingCancelSchedule.delete(rpcId);
+        resolve({
+          ok: msg.ok === true,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
     case "ping": {
       const ts = typeof msg.ts === "number" ? msg.ts : Date.now();
       writeFrame({ type: "pong", sessionKey: SESSION_KEY, ts });
@@ -1116,6 +1388,18 @@ function failAllPending(reason: string): void {
   }
   for (const [rpcId, resolve] of pendingListLanes) {
     pendingListLanes.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingScheduleTask) {
+    pendingScheduleTask.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingListSchedules) {
+    pendingListSchedules.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingCancelSchedule) {
+    pendingCancelSchedule.delete(rpcId);
     resolve({ ok: false, error: reason });
   }
 }

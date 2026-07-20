@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openInbox, getRowByMsgId, markAnsweredThrough, type InboxMeta } from "./inbox";
+import { createSchedule, listSchedules } from "./schedules";
 import { startBrokerIpc, frame, createFrameDecoder, type BrokerIpc } from "./ipc";
 import type { Database } from "bun:sqlite";
 
@@ -1289,6 +1290,159 @@ describe("broker ipc (fake shim)", () => {
       expect(ack.ok).toBe(false);
       expect(typeof ack.error).toBe("string");
       shim.close();
+    });
+  });
+  // Persistent schedules (spec 2026-07-20): the three lane-facing shim tools.
+  // Auth model mirrors fetch_history/list_lanes — only a hello-bound socket, and
+  // the OWNER is always the AUTHED c.sessionKey (never a frame-body key). The
+  // creation route (chat_id + cwd + source) comes from the caller's OWN latest
+  // inbox row, so a lane can only ever schedule into its own chat.
+  describe("persistent schedules — shim tool handlers", () => {
+    test("schedule_task creates a row for the AUTHED lane from its own inbox route (forged frame key ignored)", async () => {
+      const sk = "lane-sched-1";
+      const shim = new FakeShim(sockPath);
+      await shim.hello(sk, token, 1);
+      await shim.waitFor((m) => m.type === "hello_ack");
+      // Establish chat ownership: one real inbound (chan-A, cwd /tmp/projA).
+      await ipc.sendInbound(sk, "hi", metaFor(sk, "sched-own-1"));
+
+      shim.send({
+        type: "schedule_task",
+        sessionKey: "attacker-lane", // forged — MUST be ignored
+        rpcId: "s1",
+        spec: "every:3600",
+        prompt: "check MONITORING.md",
+      });
+      const ack = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "s1");
+      expect(ack.ok).toBe(true);
+      expect(typeof ack.id).toBe("number");
+      expect(typeof ack.nextFireAt).toBe("number");
+      expect(ack.nextFireAt as number).toBeGreaterThan(Date.now());
+
+      const mine = listSchedules(db, sk);
+      expect(mine).toHaveLength(1);
+      expect(mine[0]!.chatId).toBe("chan-A");
+      expect(mine[0]!.cwd).toBe("/tmp/projA");
+      expect(mine[0]!.spec).toBe("every:3600");
+      expect(listSchedules(db, "attacker-lane")).toHaveLength(0);
+      shim.close();
+    });
+
+    test("schedule_task fail-closed when the lane owns no chat yet", async () => {
+      const sk = "lane-sched-empty";
+      const shim = new FakeShim(sockPath);
+      await shim.hello(sk, token, 1);
+      await shim.waitFor((m) => m.type === "hello_ack");
+      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "s2", spec: "every:3600", prompt: "x" });
+      const ack = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "s2");
+      expect(ack.ok).toBe(false);
+      expect(String(ack.error)).toMatch(/ownership|chat/i);
+      expect(listSchedules(db, sk)).toHaveLength(0);
+      shim.close();
+    });
+
+    test("schedule_task rejects an invalid spec (nothing stored)", async () => {
+      const sk = "lane-sched-bad";
+      const shim = new FakeShim(sockPath);
+      await shim.hello(sk, token, 1);
+      await shim.waitFor((m) => m.type === "hello_ack");
+      await ipc.sendInbound(sk, "hi", metaFor(sk, "sched-own-bad"));
+      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "s3", spec: "cron:* * *", prompt: "x" });
+      const ack = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "s3");
+      expect(ack.ok).toBe(false);
+      expect(String(ack.error)).toMatch(/spec/i);
+      expect(listSchedules(db, sk)).toHaveLength(0);
+      shim.close();
+    });
+
+    test("schedule_task accepts expires_at as epoch ms or ISO string; garbage is rejected", async () => {
+      const sk = "lane-sched-exp";
+      const shim = new FakeShim(sockPath);
+      await shim.hello(sk, token, 1);
+      await shim.waitFor((m) => m.type === "hello_ack");
+      await ipc.sendInbound(sk, "hi", metaFor(sk, "sched-own-exp"));
+
+      const epoch = Date.now() + 3_600_000;
+      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "e1", spec: "every:3600", prompt: "a", expires_at: epoch });
+      const a1 = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "e1");
+      expect(a1.ok).toBe(true);
+
+      const iso = new Date(Date.now() + 7_200_000).toISOString();
+      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "e2", spec: "every:3600", prompt: "b", expires_at: iso });
+      const a2 = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "e2");
+      expect(a2.ok).toBe(true);
+
+      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "e3", spec: "every:3600", prompt: "c", expires_at: "not-a-date" });
+      const a3 = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "e3");
+      expect(a3.ok).toBe(false);
+
+      const rows = listSchedules(db, sk);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]!.expiresAt).toBe(epoch);
+      expect(rows[1]!.expiresAt).toBe(Date.parse(iso));
+      shim.close();
+    });
+
+    test("list_schedules returns ONLY the caller's schedules", async () => {
+      const skA = "lane-sched-A";
+      const shimA = new FakeShim(sockPath);
+      await shimA.hello(skA, token, 1);
+      await shimA.waitFor((m) => m.type === "hello_ack");
+      await ipc.sendInbound(skA, "hi", metaFor(skA, "sched-own-A"));
+      shimA.send({ type: "schedule_task", sessionKey: skA, rpcId: "lsA", spec: "every:3600", prompt: "mine" });
+      await shimA.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "lsA");
+      // Another lane's schedule, seeded directly in the store.
+      createSchedule(db, {
+        sessionKey: "lane-sched-B", chatId: "chan-B", source: "discord", cwd: "/tmp/projB",
+        spec: "daily:09:00", prompt: "theirs",
+      });
+
+      shimA.send({ type: "list_schedules", sessionKey: skA, rpcId: "ls1" });
+      const ack = await shimA.waitFor((m) => m.type === "list_schedules_ack" && m.rpcId === "ls1");
+      expect(ack.ok).toBe(true);
+      const rows = ack.schedules as Array<{ id: number; spec: string; prompt: string }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.prompt).toBe("mine");
+      shimA.close();
+    });
+
+    test("cancel_schedule is owner-scoped (fail-closed)", async () => {
+      const owner = "lane-sched-owner";
+      const other = "lane-sched-other";
+      const shimO = new FakeShim(sockPath);
+      await shimO.hello(owner, token, 1);
+      await shimO.waitFor((m) => m.type === "hello_ack");
+      await ipc.sendInbound(owner, "hi", metaFor(owner, "sched-own-O"));
+      shimO.send({ type: "schedule_task", sessionKey: owner, rpcId: "c0", spec: "every:3600", prompt: "dur" });
+      const created = await shimO.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "c0");
+      const id = created.id as number;
+
+      const shimX = new FakeShim(sockPath);
+      await shimX.hello(other, token, 2);
+      await shimX.waitFor((m) => m.type === "hello_ack");
+      shimX.send({ type: "cancel_schedule", sessionKey: other, rpcId: "c1", id });
+      const denied = await shimX.waitFor((m) => m.type === "cancel_schedule_ack" && m.rpcId === "c1");
+      expect(denied.ok).toBe(false);
+      expect(listSchedules(db, owner)).toHaveLength(1); // survived
+
+      shimO.send({ type: "cancel_schedule", sessionKey: owner, rpcId: "c2", id });
+      const okAck = await shimO.waitFor((m) => m.type === "cancel_schedule_ack" && m.rpcId === "c2");
+      expect(okAck.ok).toBe(true);
+      expect(listSchedules(db, owner)).toHaveLength(0);
+      shimO.close();
+      shimX.close();
+    });
+
+    test("SECURITY: unauthenticated socket cannot use any schedule tool", async () => {
+      const attacker = new FakeShim(sockPath);
+      await attacker.connected;
+      attacker.send({ type: "schedule_task", sessionKey: "victim", rpcId: "x1", spec: "every:3600", prompt: "evil" });
+      attacker.send({ type: "list_schedules", sessionKey: "victim", rpcId: "x2" });
+      attacker.send({ type: "cancel_schedule", sessionKey: "victim", rpcId: "x3", id: 1 });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(attacker.frames.filter((m) => String(m.type).endsWith("_ack"))).toHaveLength(0);
+      expect(listSchedules(db, "victim")).toHaveLength(0);
+      attacker.close();
     });
   });
 });

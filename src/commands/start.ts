@@ -784,6 +784,7 @@ export async function start(args: string[] = []) {
     const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
     const { watchTranscriptActivity, parsePaneStatus } = await import("../broker/transcript-activity");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
+    const { countEnabledSchedules, fireDueSchedules } = await import("../broker/schedules");
     const {
       brokerReply,
       brokerCreateThread,
@@ -1443,6 +1444,35 @@ export async function start(args: string[] = []) {
       console.log(`[${ts()}] [broker] re-arming workflow watch for chat ${w.chatId} (${w.label ?? "workflow"})`);
       armWorkflowWatch(w.sessionKey, w.chatId, w.runDir, w.label, w.laneCwd, w.startedAt);
     }
+    // Persistent schedules (spec 2026-07-20): re-arm on boot like the workflow
+    // watches above — except schedules are pure DB rows + a sweep, so "re-arm"
+    // is just starting the sweep. Each due row injects a synthetic inbound
+    // through the normal sendInbound path (durable, UNIQUE de-dup on the
+    // deterministic `sched:<id>:<slot>` id, lazy lane spawn). A fire missed
+    // while the daemon was down lands on the first boot pass as a SINGLE
+    // catch-up (fireDueSchedules advances past all missed slots in one jump).
+    const SCHEDULE_SWEEP_MS = 30_000;
+    const runScheduleSweep = () => {
+      void fireDueSchedules(
+        inboxDb,
+        (sk, content, meta) => ipc.sendInbound(sk, content, meta),
+        Date.now(),
+        (m) => console.log(`[${ts()}] ${m}`),
+      ).catch((e) => console.error(`[${ts()}] [broker] schedule sweep failed: ${String(e)}`));
+    };
+    const scheduleTimer = setInterval(runScheduleSweep, SCHEDULE_SWEEP_MS);
+    scheduleTimer.unref?.();
+    setTimeout(runScheduleSweep, 15_000).unref?.(); // boot catch-up pass
+    try {
+      const enabledSchedules = countEnabledSchedules(inboxDb);
+      if (enabledSchedules > 0) {
+        console.log(
+          `[${ts()}] [broker] schedules: re-armed ${enabledSchedules} enabled schedule(s) (sweep every ${SCHEDULE_SWEEP_MS / 1000}s)`,
+        );
+      }
+    } catch (e) {
+      console.error(`[${ts()}] [broker] schedule boot count failed: ${String(e)}`);
+    }
     // Drain inbox backlog left by a restart: a message acked (delivered) but never
     // answered because its lane was killed mid-turn won't auto-respawn its lane
     // (lanes spawn lazily on new inbound). Spawn each backlogged session now so
@@ -1473,6 +1503,7 @@ export async function start(args: string[] = []) {
       setBrokerIpc(null);
       setBrokerSupervisor(null);
       clearInterval(retentionTimer);
+      clearInterval(scheduleTimer);
       for (const t of typingTimers.values()) clearInterval(t);
       typingTimers.clear();
       typingDeadline.clear();

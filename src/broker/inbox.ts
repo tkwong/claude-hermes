@@ -111,6 +111,21 @@ CREATE TABLE IF NOT EXISTS message_log (
   ts          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_message_log_chat ON message_log (source, chat_id, session_key, id);
+CREATE TABLE IF NOT EXISTS schedules (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_key   TEXT    NOT NULL,
+  chat_id       TEXT    NOT NULL,
+  source        TEXT    NOT NULL DEFAULT 'discord',
+  cwd           TEXT    NOT NULL,
+  spec          TEXT    NOT NULL,
+  prompt        TEXT    NOT NULL,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  created_at    INTEGER NOT NULL,
+  last_fired_at INTEGER,
+  next_fire_at  INTEGER NOT NULL,
+  expires_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules (enabled, next_fire_at);
 `;
 
 /**
@@ -485,6 +500,32 @@ export function unansweredSince(
     )
     .get(sessionKey) as { seq: number; created_at: number; chat_id: string } | null;
   return r ? { seq: r.seq, createdAt: r.created_at, chatId: r.chat_id } : null;
+}
+
+/**
+ * The caller's current routing identity for schedule creation: chat_id + cwd +
+ * source recovered from its LATEST inbox row (the same chat-ownership data that
+ * scopes fetch_history/list_lanes). Fail-closed: null when the lane owns no
+ * rows, or when the latest row's meta can't yield a cwd — a schedule persisted
+ * with a broken route would mis-spawn its lane at every future fire, so refusing
+ * at creation (the lane sees a clear error) beats storing bad durable state.
+ */
+export function latestRouteFor(
+  db: Database,
+  sessionKey: string,
+): { chatId: string; cwd: string; source: MessageSource } | null {
+  const r = db
+    .query(`SELECT chat_id, meta_json FROM inbox WHERE session_key = ? ORDER BY seq DESC LIMIT 1`)
+    .get(sessionKey) as { chat_id: string; meta_json: string } | null;
+  if (!r) return null;
+  let cwd = "";
+  try {
+    cwd = (JSON.parse(r.meta_json) as InboxMeta).cwd ?? "";
+  } catch {
+    return null;
+  }
+  if (!cwd) return null;
+  return { chatId: r.chat_id, cwd, source: latestChatSource(db, sessionKey, r.chat_id) };
 }
 
 /** Most-recent chat_id for a session (status endpoint targets the channel by
