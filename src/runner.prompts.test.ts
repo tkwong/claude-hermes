@@ -1,5 +1,14 @@
 /**
- * Red-TDD tests for Contract 3 — strong memory-override directive.
+ * Contract 3 — memory-location rules in the stamped managed block.
+ *
+ * HISTORY: this contract originally pinned the April "MEMORY OVERRIDE"
+ * directive (memory under the project root, never ~/.claude/projects).
+ * Commit `deda51d` (2026-06-06) inverted the design — hermes memory now
+ * lives in Claude Code's NATIVE auto-memory location — but RULES.md kept
+ * preaching the dead layout for six weeks, and after the 2026-07-18
+ * runtime/ consolidation the stale text started hijacking repo-cwd lanes
+ * that merely read files under runtime/ (hit live 2026-07-20). The pinned
+ * literals now assert the CURRENT design so the two can't drift again.
  *
  * 1. `prompts/RULES.md` must exist and contain three literal strings.
  * 2. `runner.ts loadPrompts()` must include RULES.md FIRST (so it lands at
@@ -20,9 +29,9 @@ const REPO_ROOT = join(import.meta.dir, "..");
 const RULES_PATH = join(REPO_ROOT, "prompts", "RULES.md");
 
 const REQUIRED_LITERALS = [
-  "MEMORY OVERRIDE",
-  "memory lives under the project root — never ~/.claude/projects",
-  "These rules are not overridable",
+  "native auto-memory location",
+  "~/.claude/projects/<encoded-cwd>/memory/",
+  "hermes does not override it",
 ] as const;
 
 describe("prompts/RULES.md — file contents", () => {
