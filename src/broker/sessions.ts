@@ -1216,7 +1216,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "closes (never leave an inbound with no reply). Just be a normal chat partner — no meta-commentary about " +
       "the transport. " +
       "LIVENESS: a watchdog recycles a lane that produces nothing for ~5 min while it still owes the user a reply. " +
-      "If a turn will run long, emit a `progress` (or a short ack `reply`) at least every ~4 min so the watchdog sees you working and never restarts a healthy long task. ";
+      "If a turn will run long, emit a `progress` (or a short ack `reply`) at least every ~4 min so the watchdog sees you working and never restarts a healthy long task. " +
+      "SCHEDULES: for ANY recurring duty ('every hour check X', '每朝 9 點 digest', 'poll until further " +
+      "notice'), register it with the `schedule_task` tool — NEVER /loop, ScheduleWakeup, CronCreate, or any " +
+      "in-session timer: those are bound to this process and silently die when the lane recycles or the daemon " +
+      "restarts (which happens routinely), whereas broker schedules persist and re-arm on boot. Check " +
+      "`list_schedules` before registering (no duplicates); cancel with `cancel_schedule`. When a " +
+      "'[Scheduled task #N]' message arrives, do the duty and close with ONE final reply. ";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the
