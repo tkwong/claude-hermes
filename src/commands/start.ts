@@ -837,11 +837,16 @@ export async function start(args: string[] = []) {
     // broker shutdown. postProgress is source-aware (Telegram-origin workflows edit
     // their TG status line; Discord keeps brokerProgress) — see armWorkflowWatch.
     const workflowWatchers = new Map<string, WorkflowWatcher>();
-    function startTyping(chatId: string, source: MessageSource = "discord"): void {
+    function startTyping(chatId: string, source: MessageSource = "discord", sessionKey?: string): void {
       // Pick the platform typing-send ONCE from the inbound's source; the Discord
-      // path stays exactly `brokerSendTyping(chatId)` as before.
+      // path stays exactly `brokerSendTyping(chatId)` as before. The Telegram
+      // path threads the lane's sessionKey through so a legacyBots lane's
+      // typing rides its own bot's token (the main bot isn't in a legacy team
+      // group — its chat action would 400 and the indicator silently vanish).
       const sendTypingFor =
-        egressTarget(source) === "telegram" ? brokerTelegramSendTyping : brokerSendTyping;
+        egressTarget(source) === "telegram"
+          ? (id: string) => brokerTelegramSendTyping(id, sessionKey)
+          : brokerSendTyping;
       typingDeadline.set(chatId, Date.now() + TYPING_MAX_MS);
       void sendTypingFor(chatId);
       if (typingTimers.has(chatId)) return;
@@ -1279,7 +1284,7 @@ export async function start(args: string[] = []) {
         }
         void statusPoster.clearFor(chatId).catch(() => {});
         disarmFeed(chatId);
-        startTyping(chatId, source);
+        startTyping(chatId, source, sessionKey);
         armFeed(sessionKey, chatId);
       },
       onProgress: ({ sessionKey, chatId, text }) => {

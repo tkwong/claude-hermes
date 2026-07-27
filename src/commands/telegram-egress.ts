@@ -40,6 +40,7 @@
 import { basename } from "node:path";
 import { existsSync } from "node:fs";
 import { getSettings } from "../config";
+import type { TelegramLegacyBot } from "../config";
 import { workspaceKey } from "../router/session-key";
 
 const API_BASE = "https://api.telegram.org/bot";
@@ -66,6 +67,30 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 export interface TelegramEgressConfig {
   groupDirectories: Record<string, string>;
   allowedUserIds: number[];
+  /**
+   * legacyBots (TEMPORARY, strangler): per-project bots hard-bound to one cwd.
+   * A lane whose sessionKey matches workspaceKey(entry.cwd) egresses via that
+   * bot's token and gets the legacy ownership branch of the gate. Absent/empty
+   * = the gate and token resolution behave exactly as before.
+   */
+  legacyBots?: TelegramLegacyBot[];
+}
+
+/**
+ * Resolve which bot token a lane's egress rides (pure). The legacyBots entry
+ * whose workspaceKey(cwd) === sessionKey owns that lane — its messages must go
+ * out via ITS bot (the one the team sees); every other lane keeps the main
+ * token. Deleting legacyBots from settings makes this a constant main-token
+ * pass-through (strangler removal).
+ */
+export function resolveEgressBot(
+  sessionKey: string,
+  cfg: { token: string; legacyBots?: Array<{ token: string; cwd: string }> },
+): { token: string } {
+  for (const bot of cfg.legacyBots ?? []) {
+    if (workspaceKey(bot.cwd) === sessionKey) return { token: bot.token };
+  }
+  return { token: cfg.token };
 }
 
 /**
@@ -234,6 +259,35 @@ export function assertTelegramEgressAllowed(
   chatId: string,
   cfg: TelegramEgressConfig,
 ): void {
+  // legacyBots branch (TEMPORARY, strangler): a lane owned by a legacy bot
+  // (workspaceKey(entry.cwd) === sessionKey) may write to
+  //   (a) a group mapped to its OWN cwd in groupDirectories,
+  //   (b) an UNMAPPED group — its team group. Intake's defaultCwd path accepts
+  //       any group the legacy bot is a member of (bot membership is the trust
+  //       boundary, and the team group is deliberately NOT in config: zero
+  //       per-group setup is the point of legacyBots). Refusing it here would
+  //       recreate #87(b) — accepted at intake, refused at egress → the lane
+  //       burns tokens and the row replays to the 48h cap. The reachable
+  //       surface stays bounded: this lane's sends ride the legacy bot's OWN
+  //       token (resolveEgressBot), and the Bot API refuses sends to chats
+  //       that bot is not in — i.e. exactly its own team group. A group mapped
+  //       to ANOTHER cwd is NOT allowed (falls through to the ownership check
+  //       below, which rejects it).
+  //   (c) a DM to a user on the bot's allowlist (falling back to the main
+  //       allowedUserIds when the per-bot list is empty/absent — the same
+  //       fallback rule the ingress gateway uses, or a DM accepted at intake
+  //       via the main list could never be answered).
+  // Everything else falls through UNCHANGED to the existing gate (which stays
+  // byte-identical for non-legacy sessions).
+  const legacy = (cfg.legacyBots ?? []).find((b) => workspaceKey(b.cwd) === sessionKey);
+  if (legacy) {
+    const mapped = cfg.groupDirectories[chatId];
+    const ownMappedGroup = mapped !== undefined && mapped === legacy.cwd;
+    const unmappedGroup = mapped === undefined && chatId.startsWith("-");
+    const dmUserIds = legacy.allowedUserIds?.length ? legacy.allowedUserIds : cfg.allowedUserIds;
+    const allowedDm = dmUserIds.map(String).includes(chatId);
+    if (ownMappedGroup || unmappedGroup || allowedDm) return;
+  }
   const allowed =
     Boolean(cfg.groupDirectories[chatId]) ||
     cfg.allowedUserIds.map(String).includes(chatId);
@@ -256,8 +310,8 @@ export function assertTelegramEgressAllowed(
  * them directly from `getSettings().telegram` — no raw file read needed.
  */
 function buildEgressCfg(): TelegramEgressConfig {
-  const { groupDirectories, allowedUserIds } = getSettings().telegram;
-  return { groupDirectories: groupDirectories ?? {}, allowedUserIds };
+  const { groupDirectories, allowedUserIds, legacyBots } = getSettings().telegram;
+  return { groupDirectories: groupDirectories ?? {}, allowedUserIds, legacyBots };
 }
 
 async function sendDocumentToChat(token: string, chatId: string, filePath: string): Promise<void> {
@@ -269,7 +323,10 @@ async function sendDocumentToChat(token: string, chatId: string, filePath: strin
   const form = new FormData();
   form.append("chat_id", chatId);
   form.append("document", file, basename(filePath));
-  const res = await fetch(`${API_BASE}${getSettings().telegram.token}/sendDocument`, {
+  // Uses the token PARAM (latent bug fix: this fetch read
+  // getSettings().telegram.token, silently ignoring the caller's token — a
+  // legacy lane's attachment would have gone out via the main bot).
+  const res = await fetch(`${API_BASE}${token}/sendDocument`, {
     method: "POST",
     body: form,
     // multipart can't route through callApi (JSON-only); it needs its own
@@ -328,7 +385,9 @@ export async function brokerTelegramReply(
   files?: string[],
 ): Promise<void> {
   const tg = getSettings().telegram;
-  const token = tg.token;
+  // A legacy lane's reply rides ITS bot's token (the one the team sees);
+  // everyone else keeps the main token.
+  const { token } = resolveEgressBot(sessionKey, { token: tg.token, legacyBots: tg.legacyBots });
   if (!token) throw new Error("brokerTelegramReply: Telegram token not configured");
   const cfg = buildEgressCfg();
   assertTelegramEgressAllowed("brokerTelegramReply", sessionKey, chatId, cfg);
@@ -386,8 +445,9 @@ export async function brokerTelegramProgress(
   chatId: string,
   text: string,
 ): Promise<void> {
-  const tg = getSettings().telegram as { token: string };
-  const token = tg.token;
+  const tg = getSettings().telegram;
+  // Same per-lane token routing as brokerTelegramReply.
+  const { token } = resolveEgressBot(sessionKey, { token: tg.token, legacyBots: tg.legacyBots });
   if (!token) return;
   const cfg = buildEgressCfg();
   assertTelegramEgressAllowed("brokerTelegramProgress", sessionKey, chatId, cfg);
@@ -479,12 +539,17 @@ export async function assertTelegramCanAccessChat(
  * Broker "typing…" indicator, Telegram side. Sends a sendChatAction("typing")
  * for the chat — TG typing auto-expires after ~5s, so the daemon refreshes it
  * on an interval (start.ts's typing loop) until the turn-final reply. Fully
- * best-effort (no gate: chat action is harmless and onInbound has no sessionKey
- * ownership context to check — same shape as discord's brokerSendTyping).
+ * best-effort (no gate: chat action is harmless and the caller may have no
+ * sessionKey ownership context to check — same shape as discord's
+ * brokerSendTyping). When the caller DOES have the lane's sessionKey (start.ts
+ * onInbound), pass it so a legacy lane's typing rides its own bot's token —
+ * the main bot isn't in a legacy team group and its chat action would 400.
  */
-export async function brokerTelegramSendTyping(chatId: string): Promise<void> {
-  const tg = getSettings().telegram as { token: string };
-  const token = tg.token;
+export async function brokerTelegramSendTyping(chatId: string, sessionKey?: string): Promise<void> {
+  const tg = getSettings().telegram;
+  const token = sessionKey
+    ? resolveEgressBot(sessionKey, { token: tg.token, legacyBots: tg.legacyBots }).token
+    : tg.token;
   if (!token) return;
   await callApi(token, "sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
 }

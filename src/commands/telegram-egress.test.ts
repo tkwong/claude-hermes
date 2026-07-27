@@ -7,8 +7,10 @@ import { reloadSettings, resetSettingsCacheForTest } from "../config";
 import { workspaceKey } from "../router/session-key";
 import {
   assertTelegramEgressAllowed,
+  brokerTelegramProgress,
   brokerTelegramReply,
   chunkTelegramText,
+  resolveEgressBot,
   resolveGroupCwd,
   telegramFeedTransport,
   TELEGRAM_MAX_LEN,
@@ -133,6 +135,130 @@ describe("assertTelegramEgressAllowed — fail-closed pure function", () => {
     expect(() =>
       assertTelegramEgressAllowed("test", sessionKey, "999999", cfg),
     ).toThrow(/allowlist/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// legacyBots egress: token resolution + the legacy branch of the ownership gate
+// ---------------------------------------------------------------------------
+
+describe("resolveEgressBot — legacy lane → its own token, everything else → main", () => {
+  const cfg = {
+    token: "main-token",
+    legacyBots: [
+      { token: "tok-a", cwd: "/p/projA" },
+      { token: "tok-b", cwd: "/p/projB" },
+    ],
+  };
+
+  test("a legacy project's lane resolves that bot's token", () => {
+    expect(resolveEgressBot(workspaceKey("/p/projA"), cfg)).toEqual({ token: "tok-a" });
+    expect(resolveEgressBot(workspaceKey("/p/projB"), cfg)).toEqual({ token: "tok-b" });
+  });
+
+  test("a non-legacy lane resolves the main token", () => {
+    expect(resolveEgressBot(workspaceKey("/somewhere/else"), cfg)).toEqual({ token: "main-token" });
+  });
+
+  test("without legacyBots every lane resolves the main token (strangler: deleting the block removes the path)", () => {
+    expect(resolveEgressBot(workspaceKey("/p/projA"), { token: "main-token" })).toEqual({
+      token: "main-token",
+    });
+    expect(
+      resolveEgressBot(workspaceKey("/p/projA"), { token: "main-token", legacyBots: [] }),
+    ).toEqual({ token: "main-token" });
+  });
+});
+
+describe("assertTelegramEgressAllowed — legacy branch", () => {
+  // Real dirs: the fall-through ownership check resolves mapped chats via
+  // resolveGroupCwd, whose existsSync fallback would otherwise mask rejections.
+  let fixtureDir: string;
+  let LEGACY_CWD: string;
+  let OTHER_CWD: string;
+  let legacyKey: string;
+  let baseCfg: {
+    groupDirectories: Record<string, string>;
+    allowedUserIds: number[];
+    legacyBots: Array<{ token: string; cwd: string; allowedUserIds?: number[] }>;
+  };
+
+  beforeAll(async () => {
+    fixtureDir = await mkdtemp(join(tmpdir(), "hermes-tg-legacy-gate-"));
+    LEGACY_CWD = join(fixtureDir, "legacyProj");
+    OTHER_CWD = join(fixtureDir, "otherProj");
+    await mkdir(LEGACY_CWD, { recursive: true });
+    await mkdir(OTHER_CWD, { recursive: true });
+    legacyKey = workspaceKey(LEGACY_CWD);
+    baseCfg = {
+      groupDirectories: {},
+      allowedUserIds: [111222333],
+      legacyBots: [{ token: "tok-a", cwd: LEGACY_CWD }],
+    };
+  });
+
+  afterAll(async () => {
+    await rm(fixtureDir, { recursive: true, force: true });
+  });
+
+  test("legacy lane may write its own UNMAPPED team group (bot membership is the trust boundary)", () => {
+    // Intake accepted this group into the legacy lane via defaultCwd; refusing
+    // here would recreate #87(b) (accepted at intake, refused at egress → lane
+    // burn + replay). Reachability is bounded by the legacy bot's OWN token —
+    // the Bot API refuses sends to groups the bot is not a member of.
+    expect(() =>
+      assertTelegramEgressAllowed("test", legacyKey, "-500", baseCfg),
+    ).not.toThrow();
+  });
+
+  test("legacy lane may write a group mapped to its OWN cwd", () => {
+    const cfg = { ...baseCfg, groupDirectories: { "-600": LEGACY_CWD } };
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "-600", cfg)).not.toThrow();
+  });
+
+  test("legacy lane may NOT write a group mapped to ANOTHER project's cwd", () => {
+    const cfg = { ...baseCfg, groupDirectories: { "-700": OTHER_CWD } };
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "-700", cfg)).toThrow(
+      /allowlist/i,
+    );
+  });
+
+  test("legacy lane may DM a user on its per-bot allowlist", () => {
+    const cfg = {
+      ...baseCfg,
+      legacyBots: [{ token: "tok-a", cwd: LEGACY_CWD, allowedUserIds: [777] }],
+    };
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "777", cfg)).not.toThrow();
+    // The per-bot list REPLACES the main list for this bot's DM gate.
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "111222333", cfg)).toThrow(
+      /allowlist/i,
+    );
+  });
+
+  test("legacy lane without a per-bot allowlist falls back to the main allowedUserIds for DMs", () => {
+    expect(() =>
+      assertTelegramEgressAllowed("test", legacyKey, "111222333", baseCfg),
+    ).not.toThrow();
+  });
+
+  test("legacy lane may NOT DM a stranger (positive chat id not on any allowlist)", () => {
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "999999", baseCfg)).toThrow(
+      /allowlist/i,
+    );
+  });
+
+  test("non-legacy sessions are unaffected by the presence of legacyBots", () => {
+    // The daemon-cwd DM lane behaves exactly as without legacyBots.
+    const dmKey = workspaceKey(process.cwd());
+    expect(() =>
+      assertTelegramEgressAllowed("test", dmKey, "111222333", baseCfg),
+    ).not.toThrow();
+    expect(() => assertTelegramEgressAllowed("test", dmKey, "999999", baseCfg)).toThrow(
+      /allowlist/i,
+    );
+    // And another lane still cannot write into a legacy bot's mapped group.
+    const cfg = { ...baseCfg, groupDirectories: { "-600": LEGACY_CWD } };
+    expect(() => assertTelegramEgressAllowed("test", dmKey, "-600", cfg)).toThrow(/allowlist/i);
   });
 });
 
@@ -301,5 +427,117 @@ describe("brokerTelegramReply — egress gate + no-retry POST (#44)", () => {
 
     // Exactly one attempt — no retries.
     expect(postCount).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// legacyBots token routing through the REAL broker egress paths: a legacy
+// project's lane must send via ITS bot's token; every other lane keeps the
+// main token. Also covers the sendDocumentToChat latent bug — it took a token
+// param but the fetch inside read getSettings().telegram.token.
+// ---------------------------------------------------------------------------
+
+describe("brokerTelegramReply/Progress — legacy token routing", () => {
+  const originalFetch = globalThis.fetch;
+  const originalCwd = process.cwd();
+  let tempDir: string;
+  let legacyProj: string;
+  let legacySessionKey: string;
+  let dmSessionKey: string;
+
+  const LEGACY_GROUP = "-100555"; // the legacy bot's team group — deliberately UNMAPPED
+  const DM_USER_ID = 111222333;
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-legacy-egress-"));
+    legacyProj = join(tempDir, "legacyProj");
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    await mkdir(legacyProj, { recursive: true });
+    await Bun.write(
+      join(tempDir, ".claude", "hermes", "settings.json"),
+      JSON.stringify({
+        telegram: {
+          token: "main-token",
+          allowedUserIds: [DM_USER_ID],
+          useBrokerSessions: true,
+          legacyBots: [{ token: "legacy-token-a", cwd: legacyProj, label: "teamA" }],
+        },
+      }),
+    );
+    process.chdir(tempDir);
+    await reloadSettings();
+    legacySessionKey = workspaceKey(legacyProj);
+    dmSessionKey = workspaceKey(process.cwd());
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    resetSettingsCacheForTest();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  function captureSends() {
+    const sends: Array<{ url: string; body: unknown }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const body =
+        typeof init?.body === "string" ? JSON.parse(init.body) : (init?.body ?? null);
+      sends.push({ url, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+    return sends;
+  }
+
+  test("legacy lane replies into its team group via the LEGACY token", async () => {
+    const sends = captureSends();
+    await brokerTelegramReply(legacySessionKey, LEGACY_GROUP, "hi team");
+    const sent = sends.filter((s) => s.url.includes("/sendMessage"));
+    expect(sent.length).toBe(1);
+    expect(sent[0].url).toContain("/botlegacy-token-a/");
+    expect(sent[0].url).not.toContain("/botmain-token/");
+  });
+
+  test("main DM lane still replies via the MAIN token (legacyBots presence must not reroute it)", async () => {
+    const sends = captureSends();
+    await brokerTelegramReply(dmSessionKey, String(DM_USER_ID), "hi dm");
+    const sent = sends.filter((s) => s.url.includes("/sendMessage"));
+    expect(sent.length).toBe(1);
+    expect(sent[0].url).toContain("/botmain-token/");
+  });
+
+  test("legacy lane progress edits ride the LEGACY token", async () => {
+    const sends = captureSends();
+    await brokerTelegramProgress(legacySessionKey, LEGACY_GROUP, "working…");
+    const sent = sends.filter((s) => s.url.includes("/sendMessage"));
+    expect(sent.length).toBe(1);
+    expect(sent[0].url).toContain("/botlegacy-token-a/");
+  });
+
+  test("file attachments (sendDocument) use the resolved token, not getSettings().telegram.token", async () => {
+    // The latent bug: sendDocumentToChat took a token param but its fetch read
+    // the settings token — a legacy lane's attachment would have gone out via
+    // the MAIN bot (wrong bot, and not even a member of the team group).
+    const filePath = join(tempDir, "report.txt");
+    await Bun.write(filePath, "attachment body");
+    const sends = captureSends();
+    await brokerTelegramReply(legacySessionKey, LEGACY_GROUP, "with file", undefined, [filePath]);
+    const doc = sends.filter((s) => s.url.includes("/sendDocument"));
+    expect(doc.length).toBe(1);
+    expect(doc[0].url).toContain("/botlegacy-token-a/");
+    expect(doc[0].url).not.toContain("/botmain-token/");
+  });
+
+  test("legacy lane may NOT reply into another lane's chat (gate still fail-closed)", async () => {
+    captureSends();
+    await expect(
+      brokerTelegramReply(legacySessionKey, "999888", "leak attempt"),
+    ).rejects.toThrow(/allowlist/i);
   });
 });
