@@ -152,6 +152,19 @@ The worst a gated lane can reach is a DM with an already-allowlisted user.
 | `listenChannels` | 4 ids | channels the bot answers without an @-mention |
 | `allowedUserIds` | 1 id | fail-closed allowlist (snowflakes kept as strings) |
 
+### legacyBots (temporary)
+
+`telegram.legacyBots` is an explicitly-temporary strangler config for the
+macmini fleet migration: `[{ "token", "cwd", "label?", "allowedUserIds?" }]` —
+each entry runs one extra getUpdates gateway whose bot is hard-bound to that
+project `cwd`, so DMs **and** group messages to a legacy team bot all land in
+that project's lane and replies go back out via the same bot (zero
+team-visible change). Per-bot `allowedUserIds` falls back to the main
+`telegram.allowedUserIds`; `label` names the per-bot offset file
+(`telegram-offset-<label>.json`). Duplicate `cwd`s keep the first entry only.
+Deleting the block fully removes the legacy path — no other config or code
+references it.
+
 ---
 
 ## 6. Known follow-ups (deferred, tracked)
