@@ -254,6 +254,99 @@ describe("per-bot offset persistence (key param)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// legacyBots ingress: a gateway with defaultCwd set (a legacy per-project bot)
+// routes DMs AND its own (unmapped) team group to that project's lane. A
+// mapped group still wins via groupDirectories. Without defaultCwd, behavior
+// is byte-identical to today (the existing tests above must stay green).
+// ---------------------------------------------------------------------------
+
+describe("legacy gateway ingress (defaultCwd)", () => {
+  let tempDir: string;
+  let legacyCwd: string;
+  let mappedDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-legacy-"));
+    legacyCwd = join(tempDir, "legacyProj");
+    mappedDir = join(tempDir, "mappedProj");
+    await mkdir(legacyCwd, { recursive: true });
+    await mkdir(mappedDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const alice = { id: 42, username: "alice", first_name: "Alice" };
+
+  test("DM resolves to defaultCwd (not the daemon cwd)", () => {
+    const dm = { message_id: 1, chat: { id: 42, type: "private" as const }, from: alice, text: "hi" };
+    const inbound = telegramMessageToInbound(dm, {
+      groupDirectories: {},
+      allowedUserIds: [42],
+      defaultCwd: legacyCwd,
+    });
+    expect(inbound).not.toBeNull();
+    expect(inbound?.cwd).toBe(legacyCwd);
+    expect(inbound?.sessionKey).toBe(workspaceKey(legacyCwd));
+  });
+
+  test("an UNMAPPED group resolves to defaultCwd (bot membership is the trust boundary)", () => {
+    // The #87(b) unmapped-group skip is bypassed for a legacy bot: it only
+    // lives in its own team group, so an unmapped group IS its team group.
+    const groupMsg = {
+      message_id: 2,
+      chat: { id: -777, type: "supergroup" as const },
+      from: alice,
+      text: "hi team",
+    };
+    const inbound = telegramMessageToInbound(groupMsg, {
+      groupDirectories: {},
+      allowedUserIds: [42],
+      defaultCwd: legacyCwd,
+    });
+    expect(inbound).not.toBeNull();
+    expect(inbound?.cwd).toBe(legacyCwd);
+    expect(inbound?.sessionKey).toBe(workspaceKey(legacyCwd));
+  });
+
+  test("a MAPPED group still wins over defaultCwd", () => {
+    const groupMsg = {
+      message_id: 3,
+      chat: { id: -888, type: "supergroup" as const },
+      from: alice,
+      text: "hi mapped",
+    };
+    const inbound = telegramMessageToInbound(groupMsg, {
+      groupDirectories: { "-888": mappedDir },
+      allowedUserIds: [42],
+      defaultCwd: legacyCwd,
+    });
+    expect(inbound?.cwd).toBe(mappedDir);
+    expect(inbound?.sessionKey).toBe(workspaceKey(mappedDir));
+  });
+
+  test("without defaultCwd an unmapped group is still skipped (existing #87(b) behavior)", () => {
+    const groupMsg = {
+      message_id: 4,
+      chat: { id: -777, type: "supergroup" as const },
+      from: alice,
+      text: "hi",
+    };
+    expect(
+      telegramMessageToInbound(groupMsg, { groupDirectories: {}, allowedUserIds: [42] }),
+    ).toBeNull();
+  });
+
+  test("the allowlist still gates WHO on a legacy gateway", () => {
+    const dm = { message_id: 5, chat: { id: 99, type: "private" as const }, from: { id: 99, first_name: "Eve" }, text: "hi" };
+    expect(
+      telegramMessageToInbound(dm, { groupDirectories: {}, allowedUserIds: [42], defaultCwd: legacyCwd }),
+    ).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Durability invariant: offset must NOT advance past a failed sendInbound
 // ---------------------------------------------------------------------------
 
@@ -691,6 +784,92 @@ describe("getUpdates offset durability", () => {
     };
     await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
     expect(forwarded).toBe(1);
+  });
+
+  test("legacy gateway: offsetKey routes offset persistence to telegram-offset-<key>.json", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      defaultCwd: tempDir,
+      offsetKey: "teamA",
+    };
+    const updates = [
+      {
+        update_id: 6000,
+        message: {
+          message_id: 95,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "hello legacy",
+        },
+      },
+    ];
+    globalThis.fetch = makeMockFetch(updates) as typeof fetch;
+
+    const seen: string[] = [];
+    const sendInbound = async (sessionKey: string) => {
+      seen.push(sessionKey);
+      return { seq: 1, inserted: true };
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+
+    // The DM landed in the defaultCwd lane…
+    expect(seen).toEqual([workspaceKey(tempDir)]);
+    // …and the offset went to the keyed file, NOT the main telegram-offset.json.
+    const keyed = JSON.parse(
+      await readFile(join(tempDir, ".claude", "hermes", "telegram-offset-teamA.json"), "utf8"),
+    ) as { offset?: number };
+    expect(keyed.offset).toBe(6001);
+    await expect(
+      readFile(join(tempDir, ".claude", "hermes", "telegram-offset.json"), "utf8"),
+    ).rejects.toThrow();
+  });
+
+  test("legacy gateway: a daemon command keys onDaemonCommand on the defaultCwd lane", async () => {
+    // /reset in a legacy bot's DM must reset the legacy project's lane, not the
+    // daemon-cwd lane (same one-resolver rule as intake/egress, #87).
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      defaultCwd: tempDir,
+    };
+    const updates = [
+      {
+        update_id: 6100,
+        message: {
+          message_id: 96,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "/reset",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+    const calls: Array<{ sessionKey: string; command: string }> = [];
+    const onDaemonCommand = async (sessionKey: string, command: string) => {
+      calls.push({ sessionKey, command });
+      return "LEGACY-RESET-OK";
+    };
+    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir, onDaemonCommand);
+    expect(calls).toEqual([{ sessionKey: workspaceKey(tempDir), command: "/reset" }]);
+  });
+
+  test("N gateways do not stack per-call SIGTERM/SIGINT listeners (shared handlers)", async () => {
+    // startTelegramGateway used to process.on() per call — 8 legacy bots + main
+    // would pile up listeners toward the MaxListeners warning. The handlers are
+    // hoisted: listener count must not grow with gateway count.
+    globalThis.fetch = makeMockFetch([]) as typeof fetch;
+    const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
+    const before = process.listenerCount("SIGTERM");
+    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+    globalThis.fetch = makeMockFetch([]) as typeof fetch;
+    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+    const after = process.listenerCount("SIGTERM");
+    // At most the single shared handler was added across BOTH runs.
+    expect(after - before).toBeLessThanOrEqual(1);
   });
 
   test("#90 real execution: a daemon command routes to onDaemonCommand and replies ITS result (not the static notice)", async () => {

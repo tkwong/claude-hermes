@@ -104,6 +104,21 @@ export interface TelegramGatewayConfig {
    * processed). Default (false) = the conservative mention/command/reply gate.
    */
   respondToAllGroupMessages?: boolean;
+  /**
+   * legacyBots (TEMPORARY): this gateway serves a legacy per-project bot
+   * hard-bound to ONE project cwd. When set, DMs resolve to this cwd (instead
+   * of the daemon-cwd fallback) and an UNMAPPED group also resolves here — a
+   * legacy bot only lives in its own team group, so bot membership is the
+   * trust boundary and the #87(b) unmapped-group skip is bypassed. Mapped
+   * groups still win via groupDirectories. Absent = existing behavior.
+   */
+  defaultCwd?: string;
+  /**
+   * legacyBots (TEMPORARY): per-bot offset-file key — the gateway persists its
+   * getUpdates offset to `telegram-offset-<key>.json` instead of the shared
+   * fixed filename, so N gateways never clobber each other's resume position.
+   */
+  offsetKey?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -337,9 +352,26 @@ export function groupTriggerReason(
  *
  * Takes config as a parameter so it is unit-testable without live settings.
  */
+/**
+ * Resolve the lane cwd for a chat on THIS gateway — the single resolver used by
+ * both the inbound mapper and the daemon-command intercept (one resolver, or
+ * the sessionKeys diverge — the #87 lesson). Without defaultCwd this is exactly
+ * resolveGroupCwd (mapped dir, existsSync fallback to daemon cwd). With
+ * defaultCwd (a legacy bot), any chat NOT in groupDirectories — DMs and the
+ * bot's own unmapped team group — resolves to the bot's project cwd instead;
+ * mapped groups still win via resolveGroupCwd.
+ */
+function resolveInboundCwd(
+  chatIdStr: string,
+  config: Pick<TelegramGatewayConfig, "groupDirectories" | "defaultCwd">,
+): string {
+  if (config.defaultCwd && !config.groupDirectories[chatIdStr]) return config.defaultCwd;
+  return resolveGroupCwd(chatIdStr, config.groupDirectories);
+}
+
 export function telegramMessageToInbound(
   message: TelegramMessage,
-  config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories">,
+  config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories" | "defaultCwd">,
 ): {
   sessionKey: string;
   cwd: string;
@@ -366,7 +398,11 @@ export function telegramMessageToInbound(
   // group accepted here would run a lane whose every reply is refused — burning
   // tokens and replaying the row to the 48h cap. A DM (chat_id == user id) is
   // never a group, so this never blocks DMs.
-  if (isGroup && !config.groupDirectories[chatIdStr]) return null;
+  // legacyBots exception: a gateway with defaultCwd set serves a legacy bot
+  // that only lives in its own team group — bot membership is the trust
+  // boundary, and the egress gate has a matching legacy branch, so an unmapped
+  // group is accepted into the bot's own lane instead of skipped.
+  if (isGroup && !config.groupDirectories[chatIdStr] && !config.defaultCwd) return null;
 
   const text = getMessageText(message);
   if (!text.trim()) return null;
@@ -377,7 +413,9 @@ export function telegramMessageToInbound(
   // to the daemon cwd diverged the sessionKey, so every reply threw the
   // ownership gate forever. Sharing resolveGroupCwd makes the two keys equal by
   // construction (a DM's chat_id is never in groupDirectories → daemon cwd).
-  const cwd = resolveGroupCwd(chatIdStr, config.groupDirectories);
+  // With defaultCwd (legacy bot), unmapped chats key on the bot's project cwd
+  // — resolveInboundCwd is the one resolver for both cases.
+  const cwd = resolveInboundCwd(chatIdStr, config);
   const sessionKey = workspaceKey(cwd);
 
   const label = message.from?.username ?? String(userId);
@@ -433,6 +471,28 @@ export type TelegramAwaitDelivered = (
   timeoutMs?: number,
 ) => Promise<void>;
 
+// ---------------------------------------------------------------------------
+// Shared SIGTERM/SIGINT handling for ALL gateways in this process. Each
+// startTelegramGateway call used to process.on() its own pair of listeners —
+// with legacyBots running main + N legacy gateways that stacks toward the
+// MaxListeners warning. One process-level handler per signal flips every
+// registered gateway's stop flag; a gateway removes its stop callback when its
+// loop exits so finished/test gateways don't linger.
+// ---------------------------------------------------------------------------
+
+const gatewayStops = new Set<() => void>();
+let gatewaySignalHandlersInstalled = false;
+
+function installGatewaySignalHandlers(): void {
+  if (gatewaySignalHandlersInstalled) return;
+  gatewaySignalHandlersInstalled = true;
+  const stopAll = (): void => {
+    for (const stop of gatewayStops) stop();
+  };
+  process.on("SIGTERM", stopAll);
+  process.on("SIGINT", stopAll);
+}
+
 /**
  * Start the getUpdates long-poll loop.
  *
@@ -477,15 +537,20 @@ export async function startTelegramGateway(
     `  Allowed users: ${config.allowedUserIds.length === 0 ? "none (fail-closed)" : config.allowedUserIds.join(", ")}`,
   );
 
-  // Resume from persisted offset (gap recovery)
-  let offset = await readOffset(workCwd);
+  // Resume from persisted offset (gap recovery). A legacy gateway (offsetKey
+  // set) reads/writes its own per-bot file so N gateways never clobber each
+  // other's resume position.
+  let offset = await readOffset(workCwd, config.offsetKey);
   if (offset > 0) {
     console.log(`  Resuming getUpdates from offset ${offset}`);
   }
 
   let running = true;
-  process.on("SIGTERM", () => { running = false; });
-  process.on("SIGINT", () => { running = false; });
+  const stopThisGateway = (): void => {
+    running = false;
+  };
+  gatewayStops.add(stopThisGateway);
+  installGatewaySignalHandlers();
 
   // #68: exponential backoff on consecutive poll errors (was a fixed 5s cadence
   // that spammed one identical error line every 5s for entire sleep windows).
@@ -566,7 +631,7 @@ export async function startTelegramGateway(
             // Key on the SAME lane the chat maps to (resolveGroupCwd — matches
             // both intake and egress) so /reset resets the RIGHT lane.
             const cmd = extractTelegramCommand(getMessageText(msg)) ?? "";
-            const sessionKey = workspaceKey(resolveGroupCwd(String(msg.chat.id), config.groupDirectories));
+            const sessionKey = workspaceKey(resolveInboundCwd(String(msg.chat.id), config));
             const reply = onDaemonCommand
               ? await onDaemonCommand(sessionKey, cmd).catch(() => TELEGRAM_DAEMON_COMMAND_NOTICE)
               : TELEGRAM_DAEMON_COMMAND_NOTICE;
@@ -638,7 +703,7 @@ export async function startTelegramGateway(
         // re-delivered update into a no-op for already-persisted messages.
         if (allPersisted) {
           offset = candidateOffset;
-          await writeOffset(offset, workCwd);
+          await writeOffset(offset, workCwd, config.offsetKey);
         } else {
           // B2: a message in THIS update failed to persist. STOP processing the
           // rest of the batch. If we continued and a LATER update succeeded, its
@@ -657,6 +722,11 @@ export async function startTelegramGateway(
       await Bun.sleep(5000);
     }
   }
+
+  // Loop exited (signal / test shutdown): deregister this gateway's stop
+  // callback so the shared signal handler doesn't hold dead closures. Nothing
+  // in the loop can throw past its try/catch, so this is always reached.
+  gatewayStops.delete(stopThisGateway);
 }
 
 // ---------------------------------------------------------------------------
