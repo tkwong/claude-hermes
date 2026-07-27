@@ -112,10 +112,26 @@ export interface TelegramGatewayConfig {
 
 const OFFSET_FILE = "telegram-offset.json";
 
+/**
+ * Resolve the offset filename for a gateway. No key (the main bot) keeps the
+ * historical fixed name so existing deployments resume seamlessly; a keyed
+ * gateway (one per telegram.legacyBots entry) gets its own
+ * `telegram-offset-<key>.json` so N gateways in one process never clobber each
+ * other's resume position. The key is sanitized to [a-zA-Z0-9_-] (it comes from
+ * operator config — the bot label — but a filename must never be able to
+ * traverse out of the hermes dir); disallowed chars become "-" so a non-empty
+ * key always yields a non-empty, distinct-from-main filename.
+ */
+function offsetFileName(key?: string): string {
+  if (key === undefined) return OFFSET_FILE;
+  const sanitized = key.replace(/[^a-zA-Z0-9_-]/g, "-");
+  return `telegram-offset-${sanitized}.json`;
+}
+
 /** Read the persisted getUpdates offset; 0 on any error (safe restart). */
-export async function readOffset(cwd?: string): Promise<number> {
+export async function readOffset(cwd?: string, key?: string): Promise<number> {
   try {
-    const path = join(hermesDir(cwd ?? process.cwd()), OFFSET_FILE);
+    const path = join(hermesDir(cwd ?? process.cwd()), offsetFileName(key));
     const raw = await readFile(path, "utf8");
     const { offset } = JSON.parse(raw) as { offset?: unknown };
     return typeof offset === "number" && Number.isFinite(offset) ? offset : 0;
@@ -125,9 +141,9 @@ export async function readOffset(cwd?: string): Promise<number> {
 }
 
 /** Persist the current getUpdates offset (best-effort; never throws). */
-export async function writeOffset(offset: number, cwd?: string): Promise<void> {
+export async function writeOffset(offset: number, cwd?: string, key?: string): Promise<void> {
   try {
-    const path = join(hermesDir(cwd ?? process.cwd()), OFFSET_FILE);
+    const path = join(hermesDir(cwd ?? process.cwd()), offsetFileName(key));
     await writeFile(path, JSON.stringify({ offset }), "utf8");
   } catch {
     // best-effort — a lost offset means a gap on next restart, not a crash

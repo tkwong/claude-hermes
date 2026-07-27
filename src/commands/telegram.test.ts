@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { telegramMessageToInbound, isTelegramAllowed, isTelegramDaemonCommand, startTelegramGateway } from "./telegram";
+import {
+  telegramMessageToInbound,
+  isTelegramAllowed,
+  isTelegramDaemonCommand,
+  startTelegramGateway,
+  readOffset,
+  writeOffset,
+} from "./telegram";
 import type { TelegramGatewayConfig } from "./telegram";
 import { resolveGroupCwd } from "./telegram-egress";
 import { workspaceKey } from "../router/session-key";
@@ -102,6 +109,64 @@ describe("telegram intake/egress cwd symmetry (#87)", () => {
     const inbound = telegramMessageToInbound(dm, { groupDirectories: {}, allowedUserIds: [42] });
     expect(inbound).not.toBeNull();
     expect(inbound?.cwd).toBe(process.cwd());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Per-bot offset files (legacyBots): a keyed gateway persists its getUpdates
+// offset independently of the main gateway's telegram-offset.json, so N
+// gateways in one process never clobber each other's resume position.
+// ---------------------------------------------------------------------------
+
+describe("per-bot offset persistence (key param)", () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-offset-key-"));
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  test("distinct keys persist independently (and independently of the no-key file)", async () => {
+    await writeOffset(100, tempDir);
+    await writeOffset(200, tempDir, "botA");
+    await writeOffset(300, tempDir, "botB");
+
+    expect(await readOffset(tempDir)).toBe(100);
+    expect(await readOffset(tempDir, "botA")).toBe(200);
+    expect(await readOffset(tempDir, "botB")).toBe(300);
+  });
+
+  test("no-key behavior unchanged: writes the fixed telegram-offset.json filename", async () => {
+    await writeOffset(42, tempDir);
+    const raw = await readFile(join(tempDir, ".claude", "hermes", "telegram-offset.json"), "utf8");
+    expect(JSON.parse(raw)).toEqual({ offset: 42 });
+  });
+
+  test("keyed write lands in telegram-offset-<key>.json", async () => {
+    await writeOffset(7, tempDir, "teamA");
+    const raw = await readFile(
+      join(tempDir, ".claude", "hermes", "telegram-offset-teamA.json"),
+      "utf8",
+    );
+    expect(JSON.parse(raw)).toEqual({ offset: 7 });
+  });
+
+  test("key is sanitized to [a-zA-Z0-9_-] (no path traversal / weird filenames)", async () => {
+    // "../x y!" must not escape the hermes dir or emit disallowed filename chars.
+    await writeOffset(9, tempDir, "../x y!");
+    expect(await readOffset(tempDir, "../x y!")).toBe(9);
+    const files = await readdir(join(tempDir, ".claude", "hermes"));
+    const offsetFiles = files.filter((f) => f.startsWith("telegram-offset-"));
+    expect(offsetFiles.length).toBe(1);
+    expect(offsetFiles[0]).toMatch(/^telegram-offset-[a-zA-Z0-9_-]+\.json$/);
+  });
+
+  test("unknown key reads 0 (safe restart)", async () => {
+    expect(await readOffset(tempDir, "never-written")).toBe(0);
   });
 });
 
