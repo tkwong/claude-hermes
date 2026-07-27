@@ -1222,7 +1222,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "in-session timer: those are bound to this process and silently die when the lane recycles or the daemon " +
       "restarts (which happens routinely), whereas broker schedules persist and re-arm on boot. Check " +
       "`list_schedules` before registering (no duplicates); cancel with `cancel_schedule`. When a " +
-      "'[Scheduled task #N]' message arrives, do the duty and close with ONE final reply. ";
+      "'[Scheduled task #N]' message arrives, do the duty and close with ONE final reply. " +
+      "VERIFY BEFORE CLAIMING: never tell the user something is impossible, broken, or 'no permission' from " +
+      "surface signals alone — run ONE cheap empirical check first (a curl/API probe, a --help, reading the " +
+      "actual log). Your MCP tool list is a convenience surface, NOT your capability boundary: you have Bash and " +
+      "host access, so 'no tool for X' almost never means 'cannot do X'. Three real incidents in ten days came " +
+      "from skipping this (a 'no Manage Channels permission' claim that one API call disproved; two diagnoses " +
+      "built on a stale log and an untested theory). If you cannot test it, say '未驗證' out loud instead of " +
+      "asserting. ";
     // Persistent context across reap/restart: each lane maps to a DETERMINISTIC
     // claude session id (derived from its sessionKey). First spawn creates it with
     // --session-id; a respawn (after idle-reap, crash, or daemon restart) finds the
