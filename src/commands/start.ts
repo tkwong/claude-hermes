@@ -583,6 +583,10 @@ export async function start(args: string[] = []) {
   // daemons long-polling getUpdates on one bot token collide (409 / stolen
   // updates). Released on shutdown.
   let telegramGatewayLockPath: string | null = null;
+  // legacyBots (TEMPORARY): one lock per legacy bot token, same #79 hazard —
+  // a second same-machine daemon must not double-poll a legacy token either.
+  // Released on shutdown alongside the main Telegram lock.
+  const legacyTelegramGatewayLockPaths: string[] = [];
   // Phase-1 broker handle + supervisor shutdown. Null unless
   // discord.useBrokerSessions is true (default off = metered path only).
   let brokerIpc: BrokerIpc | null = null;
@@ -595,6 +599,7 @@ export async function start(args: string[] = []) {
     // never claimed or a successor already took over).
     if (discordGatewayLockPath) releaseGatewayLock({ path: discordGatewayLockPath, selfPid: process.pid });
     if (telegramGatewayLockPath) releaseGatewayLock({ path: telegramGatewayLockPath, selfPid: process.pid });
+    for (const p of legacyTelegramGatewayLockPaths) releaseGatewayLock({ path: p, selfPid: process.pid });
     if (brokerShutdown) await brokerShutdown().catch(() => {});
     await teardownStatusline();
     await unregisterDaemon(process.pid).catch(() => {});
@@ -810,7 +815,7 @@ export async function start(args: string[] = []) {
       clearTelegramStatus,
       telegramFeedTransport,
     } = await import("./telegram-egress");
-    const { startTelegramGateway } = await import("./telegram");
+    const { startTelegramGateway, buildLegacyGatewayConfigs } = await import("./telegram");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
     // high-effort) turn. Started on inbound delivery, refreshed every 8s (Discord
@@ -1386,6 +1391,25 @@ export async function start(args: string[] = []) {
       const tgAllowed = tg.allowedUserIds;
       const tgUseBroker = tg.useBrokerSessions === true;
       const tgGroupDirs = tg.groupDirectories ?? {};
+      // #90: real daemon-command execution on Telegram — /reset resets the
+      // lane (was only a "not supported" notice), /status reports lane state,
+      // /compact stays a notice (broker lanes don't use the metered compact
+      // path). Keyed on the chat's own lane sessionKey inside the gateway.
+      // Shared by the main gateway and every legacy gateway (the gateway
+      // resolves the RIGHT lane per chat, including a legacy bot's defaultCwd).
+      const tgDaemonCommand = async (sessionKey: string, command: string): Promise<string> => {
+        if (command === "/reset") {
+          await supervisor.resetLane(sessionKey);
+          return "🔄 Broker lane reset — next turn starts a fresh conversation.";
+        }
+        if (command === "/status") {
+          const entry = supervisor.get(sessionKey);
+          return entry
+            ? `Lane \`${sessionKey.slice(0, 12)}\`: ${entry.state}`
+            : "No active lane for this chat yet.";
+        }
+        return "ℹ️ /compact isn't wired for Telegram broker lanes yet — use /reset to start fresh.";
+      };
       if (tgToken && tgUseBroker) {
         // #79: refuse a second getUpdates long-poll on the same bot token from a
         // different-cwd daemon (Telegram 409s / the two daemons steal each
@@ -1410,25 +1434,50 @@ export async function start(args: string[] = []) {
             (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
             inboxDb,
             undefined,
-            // #90: real daemon-command execution on Telegram — /reset resets the
-            // lane (was only a "not supported" notice), /status reports lane state,
-            // /compact stays a notice (broker lanes don't use the metered compact
-            // path). Keyed on the chat's own lane sessionKey inside the gateway.
-            async (sessionKey: string, command: string): Promise<string> => {
-              if (command === "/reset") {
-                await supervisor.resetLane(sessionKey);
-                return "🔄 Broker lane reset — next turn starts a fresh conversation.";
-              }
-              if (command === "/status") {
-                const entry = supervisor.get(sessionKey);
-                return entry
-                  ? `Lane \`${sessionKey.slice(0, 12)}\`: ${entry.state}`
-                  : "No active lane for this chat yet.";
-              }
-              return "ℹ️ /compact isn't wired for Telegram broker lanes yet — use /reset to start fresh.";
-            },
+            tgDaemonCommand,
           ).catch((err) => {
             console.error(`[${ts()}] [broker] Telegram gateway exited: ${String(err)}`);
+          });
+
+          // legacyBots (TEMPORARY, strangler — macmini fleet migration): one
+          // extra gateway per configured legacy per-project bot, each hard-bound
+          // to its project cwd so DMs AND its own team group land in that
+          // project's lane with zero team-visible change. Only started when the
+          // MAIN gateway's lock was claimed: a lock-losing daemon must not
+          // start legacy polls either (the winning daemon serves the same
+          // settings, so its legacy gateways are already up). Failure-isolated:
+          // each gateway runs as its own fired-and-forgotten async task — a bad
+          // token 401s inside that gateway's own poll loop and never blocks the
+          // main or sibling gateways. Deleting telegram.legacyBots from
+          // settings removes this whole path on the next restart.
+          buildLegacyGatewayConfigs(tg).forEach((legacyCfg) => {
+            const label = legacyCfg.offsetKey ?? "legacy";
+            // Same #79 per-token lock as the main gateway — a second
+            // same-machine daemon must not double-poll a legacy token.
+            const legacyLockPath = gatewayLockFile(legacyCfg.token);
+            const legacyClaim = claimGatewayLock({ path: legacyLockPath, selfPid: process.pid });
+            if (!legacyClaim.ok) {
+              console.error(
+                `[${ts()}] [broker] [FATAL-SUPPRESSED] Telegram legacy gateway "${label}" already served by live daemon pid ${legacyClaim.heldBy} — skipping this bot.`,
+              );
+              return;
+            }
+            legacyTelegramGatewayLockPaths.push(legacyLockPath);
+            console.log(
+              `[${ts()}] [broker] starting Telegram legacy gateway "${label}" → ${legacyCfg.defaultCwd}`,
+            );
+            void startTelegramGateway(
+              legacyCfg,
+              (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
+              (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
+              inboxDb,
+              undefined,
+              tgDaemonCommand,
+            ).catch((err) => {
+              console.error(
+                `[${ts()}] [broker] Telegram legacy gateway "${label}" exited: ${String(err)}`,
+              );
+            });
           });
         }
       }

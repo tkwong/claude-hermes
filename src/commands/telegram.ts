@@ -122,6 +122,35 @@ export interface TelegramGatewayConfig {
 }
 
 // ---------------------------------------------------------------------------
+// legacyBots gateway derivation (pure — start.ts maps over this to spin one
+// extra gateway per configured legacy bot)
+// ---------------------------------------------------------------------------
+
+/**
+ * Derive one TelegramGatewayConfig per telegram.legacyBots entry. Each legacy
+ * gateway is the bot's own token hard-bound to its project cwd (defaultCwd),
+ * inheriting the main gateway's groupDirectories + respondToAllGroupMessages;
+ * a bot's own non-empty allowedUserIds wins, otherwise the main allowlist
+ * gates WHO. offsetKey = label, falling back to the positional `legacy<index>`
+ * (stable across restarts as long as config order holds — give bots labels).
+ */
+export function buildLegacyGatewayConfigs(tg: {
+  allowedUserIds: number[];
+  groupDirectories?: Record<string, string>;
+  respondToAllGroupMessages?: boolean;
+  legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[] }>;
+}): TelegramGatewayConfig[] {
+  return (tg.legacyBots ?? []).map((bot, index) => ({
+    token: bot.token,
+    allowedUserIds: bot.allowedUserIds?.length ? bot.allowedUserIds : tg.allowedUserIds,
+    groupDirectories: tg.groupDirectories ?? {},
+    respondToAllGroupMessages: tg.respondToAllGroupMessages,
+    defaultCwd: bot.cwd,
+    offsetKey: bot.label ?? `legacy${index}`,
+  }));
+}
+
+// ---------------------------------------------------------------------------
 // Offset persistence (gap recovery: #18-equivalent)
 // ---------------------------------------------------------------------------
 

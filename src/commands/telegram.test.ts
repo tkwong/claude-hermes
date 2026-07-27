@@ -10,6 +10,7 @@ import {
   readOffset,
   writeOffset,
   groupTriggerReason,
+  buildLegacyGatewayConfigs,
 } from "./telegram";
 import type { TelegramGatewayConfig } from "./telegram";
 import { resolveGroupCwd } from "./telegram-egress";
@@ -343,6 +344,65 @@ describe("legacy gateway ingress (defaultCwd)", () => {
     expect(
       telegramMessageToInbound(dm, { groupDirectories: {}, allowedUserIds: [42], defaultCwd: legacyCwd }),
     ).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// buildLegacyGatewayConfigs: the pure derivation start.ts uses to spin one
+// extra gateway per telegram.legacyBots entry. Tested here (start.ts's daemon
+// body is subprocess/smoke-tested only).
+// ---------------------------------------------------------------------------
+
+describe("buildLegacyGatewayConfigs", () => {
+  const main = {
+    allowedUserIds: [42, 43],
+    groupDirectories: { "-100": "/p/mapped" },
+    respondToAllGroupMessages: true,
+  };
+
+  test("derives one gateway config per legacy bot (defaultCwd bound, main group map + flags inherited)", () => {
+    const configs = buildLegacyGatewayConfigs({
+      ...main,
+      legacyBots: [
+        { token: "tok-a", cwd: "/p/projA", label: "teamA" },
+        { token: "tok-b", cwd: "/p/projB" },
+      ],
+    });
+    expect(configs).toEqual([
+      {
+        token: "tok-a",
+        allowedUserIds: [42, 43],
+        groupDirectories: { "-100": "/p/mapped" },
+        respondToAllGroupMessages: true,
+        defaultCwd: "/p/projA",
+        offsetKey: "teamA",
+      },
+      {
+        token: "tok-b",
+        allowedUserIds: [42, 43],
+        groupDirectories: { "-100": "/p/mapped" },
+        respondToAllGroupMessages: true,
+        defaultCwd: "/p/projB",
+        offsetKey: "legacy1", // no label → positional key (stable across restarts as long as order holds)
+      },
+    ]);
+  });
+
+  test("a bot's own allowedUserIds wins; empty/absent falls back to the main allowlist", () => {
+    const configs = buildLegacyGatewayConfigs({
+      ...main,
+      legacyBots: [
+        { token: "tok-a", cwd: "/p/a", allowedUserIds: [7] },
+        { token: "tok-b", cwd: "/p/b", allowedUserIds: [] },
+        { token: "tok-c", cwd: "/p/c" },
+      ],
+    });
+    expect(configs.map((c) => c.allowedUserIds)).toEqual([[7], [42, 43], [42, 43]]);
+  });
+
+  test("absent/empty legacyBots derives nothing", () => {
+    expect(buildLegacyGatewayConfigs({ allowedUserIds: [1] })).toEqual([]);
+    expect(buildLegacyGatewayConfigs({ allowedUserIds: [1], legacyBots: [] })).toEqual([]);
   });
 });
 
