@@ -246,11 +246,17 @@ export function isTelegramDaemonCommand(text: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Bot identity (module-level; populated by getMe on startup)
+// Bot identity (per-gateway; populated by each gateway's getMe on startup).
+// Was a pair of MODULE-LEVEL vars — with N gateways in one process (legacyBots)
+// the last getMe clobbered every other gateway's identity, so @-mention /
+// reply-to-bot detection matched the wrong bot. Nothing outside this module
+// read the old vars (grep 2026-07-27), so they are gone, not kept as fallback.
 // ---------------------------------------------------------------------------
 
-let botUsername: string | null = null;
-let botId: number | null = null;
+export interface TelegramBotIdentity {
+  username: string | null;
+  id: number | null;
+}
 
 // ---------------------------------------------------------------------------
 // Allowlist (pure, fail-closed)
@@ -275,7 +281,18 @@ export function isTelegramAllowed(
 // Group trigger detection
 // ---------------------------------------------------------------------------
 
-function groupTriggerReason(message: TelegramMessage): string | null {
+/**
+ * Group trigger detection for ONE gateway's bot. `identity` is that gateway's
+ * own getMe result (per-gateway — see TelegramBotIdentity above); the
+ * single-bot behavior is unchanged from the old module-level form, including
+ * the conservative pre-getMe fallbacks when identity fields are still null.
+ * Exported for unit tests.
+ */
+export function groupTriggerReason(
+  message: TelegramMessage,
+  identity: TelegramBotIdentity,
+): string | null {
+  const { username: botUsername, id: botId } = identity;
   if (botId && message.reply_to_message?.from?.id === botId) return "reply_to_bot";
   const text = getMessageText(message);
   if (!text) return null;
@@ -314,8 +331,8 @@ function groupTriggerReason(message: TelegramMessage): string | null {
  *
  * NOTE: group trigger detection (mention/command/reply-to-bot) is done by
  * the caller (the getUpdates loop) BEFORE calling this function, because
- * trigger detection depends on module-level bot identity state (botUsername,
- * botId) that is not available in unit tests. This function is a pure
+ * trigger detection depends on the gateway's own bot identity (its getMe
+ * result, passed to groupTriggerReason per-gateway). This function is a pure
  * mapper: given an accepted, trigger-checked message, emit the inbound shape.
  *
  * Takes config as a parameter so it is unit-testable without live settings.
@@ -438,13 +455,15 @@ export async function startTelegramGateway(
 ): Promise<void> {
   const workCwd = cwd ?? process.cwd();
 
-  // Resolve bot identity
+  // Resolve bot identity — PER-GATEWAY local state (legacyBots runs N gateways
+  // in one process; a module-level identity would be clobbered by the last getMe).
+  const identity: TelegramBotIdentity = { username: null, id: null };
   try {
     const me = await callApi<{ ok: boolean; result: TelegramMe }>(config.token, "getMe");
     if (me.ok) {
-      botUsername = me.result.username ?? null;
-      botId = me.result.id;
-      console.log(`  Telegram bot: ${botUsername ? `@${botUsername}` : botId}`);
+      identity.username = me.result.username ?? null;
+      identity.id = me.result.id;
+      console.log(`  Telegram bot: ${identity.username ? `@${identity.username}` : identity.id}`);
       console.log(
         `  Group privacy: ${me.result.can_read_all_group_messages ? "disabled (reads all messages)" : "enabled (commands & mentions only)"}`,
       );
@@ -525,7 +544,7 @@ export async function startTelegramGateway(
           const chatType = msg.chat.type;
           const isGroup = chatType === "group" || chatType === "supergroup";
           if (isGroup) {
-            const _r = groupTriggerReason(msg);
+            const _r = groupTriggerReason(msg, identity);
             // Full same-brain mode bypasses the @-mention/command/reply gate:
             // every allowlisted-user group message is handled (allowlist still
             // gates WHO via telegramMessageToInbound's isTelegramAllowed).

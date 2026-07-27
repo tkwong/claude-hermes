@@ -9,6 +9,7 @@ import {
   startTelegramGateway,
   readOffset,
   writeOffset,
+  groupTriggerReason,
 } from "./telegram";
 import type { TelegramGatewayConfig } from "./telegram";
 import { resolveGroupCwd } from "./telegram-egress";
@@ -109,6 +110,88 @@ describe("telegram intake/egress cwd symmetry (#87)", () => {
     const inbound = telegramMessageToInbound(dm, { groupDirectories: {}, allowedUserIds: [42] });
     expect(inbound).not.toBeNull();
     expect(inbound?.cwd).toBe(process.cwd());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Per-gateway bot identity: groupTriggerReason takes the bot identity as a
+// PARAMETER. It used to read module-level botUsername/botId assigned by
+// startTelegramGateway's getMe — with N gateways in one process (legacyBots)
+// the last getMe clobbered every other gateway's identity, so @-mention /
+// reply-to-bot detection matched the WRONG bot.
+// ---------------------------------------------------------------------------
+
+describe("groupTriggerReason — explicit per-gateway identity", () => {
+  const identity = { username: "teambot", id: 999 };
+  const groupChat = { id: -100, type: "supergroup" as const };
+  const alice = { id: 42, username: "alice", first_name: "Alice" };
+
+  test("reply to THIS bot triggers; reply to a DIFFERENT bot does not", () => {
+    const replyToThis = {
+      message_id: 1,
+      chat: groupChat,
+      from: alice,
+      reply_to_message: { message_id: 5, from: { id: 999, first_name: "bot" } },
+      text: "sounds good",
+    };
+    expect(groupTriggerReason(replyToThis, identity)).toBe("reply_to_bot");
+    // Same message evaluated with ANOTHER gateway's identity must NOT trigger —
+    // this is exactly the clobber bug: bot A's gateway must not claim a reply
+    // addressed to bot B.
+    expect(groupTriggerReason(replyToThis, { username: "otherbot", id: 111 })).toBeNull();
+  });
+
+  test("@username mention in text matches only THIS bot's identity", () => {
+    const msg = {
+      message_id: 2,
+      chat: groupChat,
+      from: alice,
+      text: "hey @TeamBot can you check",
+    };
+    expect(groupTriggerReason(msg, identity)).toBe("text_contains_mention");
+    expect(groupTriggerReason(msg, { username: "otherbot", id: 111 })).toBeNull();
+  });
+
+  test("scoped /command@bot matches only THIS bot; bare /command triggers for any identity", () => {
+    const scoped = {
+      message_id: 3,
+      chat: groupChat,
+      from: alice,
+      text: "/deploy@teambot now",
+      entities: [{ type: "bot_command", offset: 0, length: "/deploy@teambot".length }],
+    };
+    // The text-contains-@username check fires before the entity loop (existing
+    // single-bot behavior, unchanged) — what matters is THIS bot triggers…
+    expect(groupTriggerReason(scoped, identity)).not.toBeNull();
+    // …and a different gateway's identity does not.
+    expect(groupTriggerReason(scoped, { username: "otherbot", id: 111 })).toBeNull();
+
+    const bare = {
+      message_id: 4,
+      chat: groupChat,
+      from: alice,
+      text: "/deploy now",
+      entities: [{ type: "bot_command", offset: 0, length: "/deploy".length }],
+    };
+    expect(groupTriggerReason(bare, identity)).toBe("bare_bot_command");
+    expect(groupTriggerReason(bare, { username: "otherbot", id: 111 })).toBe("bare_bot_command");
+  });
+
+  test("unloaded identity (getMe not yet answered) keeps the conservative pre-load fallbacks", () => {
+    const unloaded = { username: null, id: null };
+    const mention = {
+      message_id: 5,
+      chat: groupChat,
+      from: alice,
+      text: "@somebot hello",
+      entities: [{ type: "mention", offset: 0, length: "@somebot".length }],
+    };
+    expect(groupTriggerReason(mention, unloaded)).toBe("mention_entity_before_botname_loaded");
+  });
+
+  test("plain group chatter is not a trigger", () => {
+    const msg = { message_id: 6, chat: groupChat, from: alice, text: "just chatting" };
+    expect(groupTriggerReason(msg, identity)).toBeNull();
   });
 });
 
