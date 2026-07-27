@@ -110,6 +110,26 @@ export interface TelegramConfig {
    * set false to opt a platform out.
    */
   workingIndicator?: boolean;
+  /**
+   * TEMPORARY (strangler, 2026-07-27 macmini fleet migration): extra bot
+   * tokens, each hard-bound to ONE project cwd, so existing per-project team
+   * bots can be served by this broker with zero team-visible change. DMs AND
+   * group messages to a legacy bot all land in its project's lane. Deleting
+   * this block fully removes the legacy path — nothing else references it.
+   * Entries whose cwd duplicates an earlier entry are dropped (cwd is the
+   * routing identity; a duplicate would make egress token resolution ambiguous).
+   */
+  legacyBots?: TelegramLegacyBot[];
+}
+
+/** One temporary legacy per-project bot (see TelegramConfig.legacyBots). */
+export interface TelegramLegacyBot {
+  token: string;
+  cwd: string;
+  /** Human-readable name; also the per-bot offset-file key (default `legacy<index>`). */
+  label?: string;
+  /** Per-bot allowlist; empty/absent falls back to the main telegram.allowedUserIds. */
+  allowedUserIds?: number[];
 }
 
 export interface DiscordConfig {
@@ -357,6 +377,42 @@ function parseAgenticConfig(raw: any): AgenticConfig {
   };
 }
 
+/**
+ * Parse telegram.legacyBots defensively (matching the rest of parseSettings):
+ * accept only entries where token and cwd are non-empty strings; label optional
+ * string; allowedUserIds optional (coerced like the main list — string ids in
+ * settings.json otherwise fail === checks, #91). Invalid entries are dropped
+ * silently. Entries whose cwd equals an earlier entry's cwd are duplicates —
+ * keep the first, drop the rest (cwd is the routing identity: resolveEgressBot
+ * matches workspaceKey(cwd) === sessionKey, so a duplicate cwd would make
+ * egress token resolution ambiguous). Absent/non-array → [].
+ */
+function parseLegacyBots(rawList: unknown): TelegramLegacyBot[] {
+  if (!Array.isArray(rawList)) return [];
+  const seenCwds = new Set<string>();
+  const out: TelegramLegacyBot[] = [];
+  for (const entry of rawList) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const e = entry as Record<string, unknown>;
+    const token = typeof e.token === "string" ? e.token.trim() : "";
+    const cwd = typeof e.cwd === "string" ? e.cwd.trim() : "";
+    if (!token || !cwd) continue;
+    if (seenCwds.has(cwd)) continue;
+    seenCwds.add(cwd);
+    const label = typeof e.label === "string" && e.label.trim() ? e.label.trim() : undefined;
+    const allowedUserIds = Array.isArray(e.allowedUserIds)
+      ? e.allowedUserIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isFinite(n))
+      : undefined;
+    out.push({
+      token,
+      cwd,
+      ...(label !== undefined ? { label } : {}),
+      ...(allowedUserIds !== undefined ? { allowedUserIds } : {}),
+    });
+  }
+  return out;
+}
+
 function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings {
   // Precision-safe id lists regex'd straight from the raw JSON text (see
   // extractRawIdLists / #81). Empty when parseSettings is called with an
@@ -435,6 +491,8 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
       // Default-on (only an explicit false opts out): the post-final ⏳ must work
       // with zero config — the complaint case IS the unconfigured default.
       workingIndicator: raw.telegram?.workingIndicator !== false,
+      // TEMPORARY strangler config (macmini fleet migration) — absent → [].
+      legacyBots: parseLegacyBots(raw.telegram?.legacyBots),
     },
     discord: {
       token: typeof raw.discord?.token === "string" ? raw.discord.token.trim() : "",

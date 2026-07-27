@@ -286,6 +286,87 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().telegram.respondToAllGroupMessages).toBe(false);
   });
 
+  test("telegram.legacyBots parses valid entries (token+cwd required, label/allowedUserIds optional)", async () => {
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "main-token",
+          allowedUserIds: [1],
+          legacyBots: [
+            { token: " tok-a ", cwd: "/p/projA", label: "teamA", allowedUserIds: [11, "22"] },
+            { token: "tok-b", cwd: "/p/projB" },
+          ],
+        },
+      }),
+    );
+    await config.reloadSettings();
+    const bots = config.getSettings().telegram.legacyBots;
+    expect(bots).toEqual([
+      { token: "tok-a", cwd: "/p/projA", label: "teamA", allowedUserIds: [11, 22] },
+      { token: "tok-b", cwd: "/p/projB" },
+    ]);
+  });
+
+  test("telegram.legacyBots drops invalid entries silently (missing/empty token or cwd, non-objects)", async () => {
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "main-token",
+          allowedUserIds: [1],
+          legacyBots: [
+            { token: "", cwd: "/p/projA" }, // empty token
+            { token: "tok-b" }, // missing cwd
+            { cwd: "/p/projC" }, // missing token
+            { token: 42, cwd: "/p/projD" }, // non-string token
+            "not-an-object",
+            null,
+            { token: "tok-ok", cwd: "/p/projOk", allowedUserIds: "nope", label: 7 },
+          ],
+        },
+      }),
+    );
+    await config.reloadSettings();
+    // Only the last entry survives; its invalid label/allowedUserIds are dropped.
+    expect(config.getSettings().telegram.legacyBots).toEqual([
+      { token: "tok-ok", cwd: "/p/projOk" },
+    ]);
+  });
+
+  test("telegram.legacyBots dedupes by cwd — first entry wins (cwd is the routing identity)", async () => {
+    // Two bots on one cwd would make egress token resolution ambiguous
+    // (resolveEgressBot matches on workspaceKey(cwd) === sessionKey).
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "main-token",
+          allowedUserIds: [1],
+          legacyBots: [
+            { token: "tok-first", cwd: "/p/shared" },
+            { token: "tok-dup", cwd: "/p/shared" },
+            { token: "tok-other", cwd: "/p/other" },
+          ],
+        },
+      }),
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.legacyBots).toEqual([
+      { token: "tok-first", cwd: "/p/shared" },
+      { token: "tok-other", cwd: "/p/other" },
+    ]);
+  });
+
+  test("telegram.legacyBots defaults to [] when absent or non-array", async () => {
+    await writeSettings(JSON.stringify({ telegram: { token: "t", allowedUserIds: [1] } }));
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.legacyBots).toEqual([]);
+
+    await writeSettings(
+      JSON.stringify({ telegram: { token: "t", allowedUserIds: [1], legacyBots: "bogus" } }),
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.legacyBots).toEqual([]);
+  });
+
   test("workingIndicator parses on both platforms (default true, explicit false honored)", async () => {
     // Default-on: the post-final ⏳ must work with zero config (spec 2026-07-19).
     await writeSettings(JSON.stringify({ telegram: { token: "t", allowedUserIds: [1] } }));
