@@ -67,6 +67,33 @@ export function parsePaneStatus(paneText: string): string | null {
   return truncateSurrogateSafe(result, 600);
 }
 
+/** How many trailing non-empty pane lines the context% scan may match against.
+ *  The footer renders at the pane bottom (last 1–2 non-empty lines in live
+ *  captures); the tail bound keeps "NN% context used" quoted in claude's own
+ *  chat prose from ever reading as the footer. */
+const CONTEXT_PCT_TAIL_LINES = 5;
+
+/**
+ * Parse the Claude Code footer's "NN% context used" indicator from a captured
+ * tmux pane (context-relief spec 2026-08-05). The footer only renders the
+ * percentage when context is high — absence is normal and returns null (the
+ * caller must skip, never assume 0). An out-of-range render (>100) is rejected
+ * as noise. Pure function — no I/O.
+ */
+export function parseContextPct(paneText: string): number | null {
+  const tail = paneText
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .slice(-CONTEXT_PCT_TAIL_LINES);
+  let pct: number | null = null;
+  for (const line of tail) {
+    const m = line.match(/(\d{1,3})%\s*context used/);
+    if (m) pct = Number.parseInt(m[1], 10); // last match wins (closest to the footer)
+  }
+  if (pct === null || pct > 100) return null;
+  return pct;
+}
+
 export interface ActivityWatcher { stop: () => void; }
 
 export function watchTranscriptActivity(opts: {

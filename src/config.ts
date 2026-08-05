@@ -61,6 +61,7 @@ const DEFAULT_SETTINGS: Settings = {
   logging: { includeBodies: false },
   memory: { dreamCron: false, dreamIntervalHours: 24, dreamAgeDays: 7 },
   learning: { captureCandidateSkills: true },
+  contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000 },
 };
 
 export interface HeartbeatExcludeWindow {
@@ -230,6 +231,27 @@ export interface Settings {
    * before reading.
    */
   learning?: LearningConfig;
+  /**
+   * Idle context-relief cycle (spec 2026-08-05): a long-lived broker lane whose
+   * context is nearly full and that has been idle for hours gets a distill
+   * inbound (flush the important stuff to memory), then a session RESET (fresh
+   * id — a recycle's --resume would keep the bloated context). Global, v1 —
+   * no per-platform / per-lane override. Optional in the type so legacy
+   * fixtures stay typecheck-green; always populated at runtime by
+   * `parseSettings`.
+   */
+  contextRelief?: ContextReliefConfig;
+}
+
+export interface ContextReliefConfig {
+  /** Master switch — default true. */
+  enabled: boolean;
+  /** How long a lane must be idle before relief may trigger. Default 3h. */
+  idleMs: number;
+  /** Pane-footer "NN% context used" threshold (1..100). Default 65. */
+  contextPct: number;
+  /** Minimum gap between two relief cycles on the SAME lane. Default 24h. */
+  minGapMs: number;
 }
 
 export interface LearningConfig {
@@ -561,6 +583,31 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
     },
     memory: parseMemoryConfig(raw.memory),
     learning: parseLearningConfig(raw.learning),
+    contextRelief: parseContextReliefConfig(raw.contextRelief),
+  };
+}
+
+function parseContextReliefConfig(raw: any): ContextReliefConfig {
+  const defaults: ContextReliefConfig = {
+    enabled: true,
+    idleMs: 3 * 60 * 60_000,
+    contextPct: 65,
+    minGapMs: 24 * 60 * 60_000,
+  };
+  if (!raw || typeof raw !== "object") return { ...defaults };
+  const idleMs = Number(raw.idleMs);
+  const contextPct = Number(raw.contextPct);
+  const minGapMs = Number(raw.minGapMs);
+  return {
+    enabled: raw.enabled !== false,
+    idleMs: Number.isFinite(idleMs) && idleMs > 0 ? idleMs : defaults.idleMs,
+    // 1..100: a threshold of 0 (or a nonsense >100) would fire on every sweep /
+    // never — both are config mistakes, not intents. Fall back to the default.
+    contextPct:
+      Number.isFinite(contextPct) && contextPct >= 1 && contextPct <= 100
+        ? contextPct
+        : defaults.contextPct,
+    minGapMs: Number.isFinite(minGapMs) && minGapMs > 0 ? minGapMs : defaults.minGapMs,
   };
 }
 

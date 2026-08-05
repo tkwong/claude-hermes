@@ -151,3 +151,67 @@ test("watchTranscriptActivity posts only on change, stops cleanly", async () => 
   await new Promise((r) => setTimeout(r, 30));    // stopped → no further posts
   expect(posts.length).toBe(n);
 });
+
+// ── parseContextPct (context-relief spec 2026-08-05) ─────────────────────────
+// Fixtures captured from LIVE hermes lane panes on 2026-08-05 — the footer line
+// is `  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent  NN% context used`.
+
+import { parseContextPct } from "./transcript-activity";
+
+test("parseContextPct: real footer fixture (93%) parses", () => {
+  const pane = [
+    "  go(或改字眼)先至真正發個 draft 俾 Norman。",
+    "✻ Sautéed for 1m 26s",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "❯ go 發俾 Norman",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent   93% context used",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBe(93);
+});
+
+test("parseContextPct: real footer fixture (100%) parses", () => {
+  const pane = [
+    "✻ Churned for 1m 52s",
+    "❯ ",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent  100% context used",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBe(100);
+});
+
+test("parseContextPct: footer without the percentage (low context) → null", () => {
+  const pane = [
+    "✻ Cooked for 1m 26s",
+    "❯ ",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+    "                                        new task? /clear to save 133.6k tokens",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBeNull();
+});
+
+test("parseContextPct: trailing-text variant ('100% context used · /model …') parses", () => {
+  const pane = ["❯ ", "  100% context used · /model to change model"].join("\n");
+  expect(parseContextPct(pane)).toBe(100);
+});
+
+test("parseContextPct: the string in CHAT PROSE above the pane tail is ignored", () => {
+  const pane = [
+    "  我頭先講過 88% context used 呢個字眼只係例子。",
+    "  more chat",
+    "  more chat",
+    "  more chat",
+    "  more chat",
+    "  more chat",
+    "❯ ",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBeNull();
+});
+
+test("parseContextPct: an out-of-range render (>100) is rejected → null", () => {
+  expect(parseContextPct("❯ \n  999% context used")).toBeNull();
+});
+
+test("parseContextPct: empty pane → null", () => {
+  expect(parseContextPct("")).toBeNull();
+});

@@ -2275,8 +2275,16 @@ describe("session supervisor (stubbed spawn)", () => {
     // A manual (operator) recycle → the "manual" bucket, so it never inflates
     // the automatic-watchdog evidence.
     await sup.recycleSession("workspace:tally", "operator /recycle", true);
+    // A context-relief reset is manual=true (rides resetLane) but AUTOMATED —
+    // it must land in its own bucket, not "manual".
+    await sup.recycleSession("workspace:tally", "context-relief reset", true);
 
-    expect(sup.recycleTally()).toEqual({ "reply-sla": 1, "pong-wedge": 1, manual: 1 });
+    expect(sup.recycleTally()).toEqual({
+      "reply-sla": 1,
+      "pong-wedge": 1,
+      manual: 1,
+      "context-relief": 1,
+    });
     await sup.shutdown();
   });
 
@@ -2313,6 +2321,357 @@ describe("session supervisor (stubbed spawn)", () => {
     }
     await sup.shutdown();
   });
+
+  // ── idle context-relief cycle (spec 2026-08-05): distill → reset → viking ──
+  // Pane fixtures mirror LIVE captures (2026-08-05): the footer only renders
+  // "NN% context used" when context is high; an idle pane has no spinner line.
+  const RELIEF_IDLE_PANE_93 = [
+    "❯ ",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent   93% context used",
+  ].join("\n");
+  const RELIEF_IDLE_PANE_LOW = ["❯ ", "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent"].join(
+    "\n"
+  );
+
+  interface ReliefHarness {
+    sup: SessionSupervisor;
+    calls: SpawnCall[];
+    injects: Array<{ sessionKey: string; cwd: string; content: string; dedupId: string }>;
+    statuses: string[];
+    alerts: string[];
+  }
+
+  function makeReliefSup(
+    o?: Partial<Parameters<typeof createSessionSupervisor>[0]> & {
+      clock?: () => number;
+      pane?: () => string;
+      owed?: () => number | null;
+      answered?: () => boolean;
+      injectResult?: () => { seq: number; inserted: boolean } | null;
+    }
+  ): ReliefHarness {
+    const injects: ReliefHarness["injects"] = [];
+    const statuses: string[] = [];
+    const alerts: string[] = [];
+    const { clock, pane, owed, answered, injectResult, ...supExtra } = o ?? {};
+    const { sup, calls } = makeSup({
+      now: clock ?? (() => 1_000_000),
+      transcriptMtimeMs: () => 1, // ancient transcript = idle
+      oldestUnansweredAt: owed ?? (() => null),
+      capturePaneText: pane ?? (() => RELIEF_IDLE_PANE_93),
+      contextRelief: { idleMs: 1000, contextPct: 65, minGapMs: 100_000, distillTimeoutMs: 5_000 },
+      injectRelief: async (sessionKey, cwd, content, dedupId) => {
+        injects.push({ sessionKey, cwd, content, dedupId });
+        return injectResult ? injectResult() : { seq: 42, inserted: true };
+      },
+      reliefRowAnswered: (seq: number) => (answered ? answered() : false) && seq === 42,
+      onStatus: (_sk: string, text: string) => {
+        statuses.push(text);
+      },
+      onAlert: (_sk: string, msg: string) => {
+        alerts.push(msg);
+      },
+      ...supExtra,
+    });
+    return { sup, calls, injects, statuses, alerts };
+  }
+
+  test("context-relief: full cycle — one distill inject (dedup id + pct), ♻️, answered → resetLane + ✅, min-gap stamps", async () => {
+    let clock = 1_000_000;
+    let answered = false;
+    const h = makeReliefSup({ clock: () => clock, answered: () => answered });
+    await h.sup.ensureSession("workspace:cr", "/tmp/p");
+    h.sup.markPong("workspace:cr");
+
+    clock += 2000; // past idleMs (1s)
+    h.sup.markPong("workspace:cr");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(1);
+    expect(h.injects[0].sessionKey).toBe("workspace:cr");
+    expect(h.injects[0].cwd).toBe("/tmp/p");
+    expect(h.injects[0].dedupId).toBe(`relief:workspace:cr:${clock}`);
+    expect(h.injects[0].content).toContain("[Context relief]");
+    expect(h.injects[0].content).toContain("93%");
+    expect(h.statuses.some((s) => s.includes("♻️") && s.includes("93%"))).toBe(true);
+    expect(h.sup.get("workspace:cr")!.relief).toEqual({ phase: "distill", seq: 42, startedAt: clock });
+    expect(h.sup.get("workspace:cr")!.reliefLastAt).toBe(clock);
+
+    // In-flight phase: another sweep never re-injects.
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(1);
+
+    // Distill answered → resetLane (fresh session id) + ✅ notice, state cleared.
+    answered = true;
+    clock += 500;
+    h.sup.markPong("workspace:cr");
+    await h.sup.sweep();
+    const entry = h.sup.get("workspace:cr")!;
+    expect(entry.relief).toBeUndefined();
+    expect(entry.freshSessionId).toBeDefined();
+    expect(entry.freshSessionId).not.toBe(sessionUuidFor("workspace:cr"));
+    expect(h.statuses.some((s) => s.includes("✅"))).toBe(true);
+
+    // Min-gap: conditions all green again, but inside minGapMs → no new inject.
+    answered = false;
+    clock += 2000;
+    h.sup.markPong("workspace:cr");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(1);
+
+    // Past the gap → a second cycle may start.
+    clock += 100_000;
+    h.sup.markPong("workspace:cr");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(2);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: distill timeout aborts — alert, NO reset, state cleared", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({ clock: () => clock });
+    await h.sup.ensureSession("workspace:to", "/tmp/p");
+    h.sup.markPong("workspace:to");
+    clock += 2000;
+    h.sup.markPong("workspace:to");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(1);
+
+    clock += 5_001; // past distillTimeoutMs, never answered
+    h.sup.markPong("workspace:to");
+    await h.sup.sweep();
+    const entry = h.sup.get("workspace:to")!;
+    expect(entry.relief).toBeUndefined();
+    expect(entry.freshSessionId).toBeUndefined(); // NEVER reset without a completed distill
+    expect(h.alerts.some((a) => a.includes("distill"))).toBe(true);
+    // min-gap stamped at inject time → no immediate re-trigger after the abort.
+    clock += 2000;
+    h.sup.markPong("workspace:to");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(1);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: injection failure clears the phase and the next sweep retries", async () => {
+    let clock = 1_000_000;
+    let fail = true;
+    const h = makeReliefSup({
+      clock: () => clock,
+      injectResult: () => (fail ? null : { seq: 42, inserted: true }),
+    });
+    await h.sup.ensureSession("workspace:if", "/tmp/p");
+    h.sup.markPong("workspace:if");
+    clock += 2000;
+    h.sup.markPong("workspace:if");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(1);
+    expect(h.sup.get("workspace:if")!.relief).toBeUndefined(); // failed inject → no phantom phase
+    expect(h.sup.get("workspace:if")!.reliefLastAt).toBeUndefined(); // gap NOT stamped on failure
+
+    fail = false;
+    clock += 1000;
+    h.sup.markPong("workspace:if");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(2);
+    expect(h.sup.get("workspace:if")!.relief).toEqual({
+      phase: "distill",
+      seq: 42,
+      startedAt: clock,
+    });
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: each trigger guard individually blocks the inject", async () => {
+    // owed row
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({ clock: () => clock, owed: () => clock - 100 });
+      await h.sup.ensureSession("workspace:g1", "/tmp/p");
+      h.sup.markPong("workspace:g1");
+      clock += 2000;
+      h.sup.markPong("workspace:g1");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+    // relayPending
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({ clock: () => clock });
+      await h.sup.ensureSession("workspace:g2", "/tmp/p");
+      h.sup.markPong("workspace:g2");
+      h.sup.get("workspace:g2")!.relayPending = { since: clock, promptTail: "x" };
+      clock += 2000;
+      h.sup.markPong("workspace:g2");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+    // active post-final working burst
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({ clock: () => clock });
+      await h.sup.ensureSession("workspace:g3", "/tmp/p");
+      h.sup.markPong("workspace:g3");
+      h.sup.get("workspace:g3")!.working = { busySince: clock, noted: true };
+      clock += 2000;
+      h.sup.markPong("workspace:g3");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+    // idle too short
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({ clock: () => clock });
+      await h.sup.ensureSession("workspace:g4", "/tmp/p");
+      h.sup.markPong("workspace:g4");
+      clock += 500; // < idleMs (1s)
+      h.sup.markPong("workspace:g4");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+    // context % below threshold / absent
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({ clock: () => clock, pane: () => RELIEF_IDLE_PANE_LOW });
+      await h.sup.ensureSession("workspace:g5", "/tmp/p");
+      h.sup.markPong("workspace:g5");
+      clock += 2000;
+      h.sup.markPong("workspace:g5");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+    // busy pane (live status line visible)
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({
+        clock: () => clock,
+        pane: () => `✶ Cogitating… (1m 17s)\n${RELIEF_IDLE_PANE_93}`,
+      });
+      await h.sup.ensureSession("workspace:g6", "/tmp/p");
+      h.sup.markPong("workspace:g6");
+      clock += 2000;
+      h.sup.markPong("workspace:g6");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+    // unhealthy: shim socket dropped (connected === false)
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({ clock: () => clock });
+      await h.sup.ensureSession("workspace:g7", "/tmp/p");
+      h.sup.markPong("workspace:g7");
+      clock += 2000;
+      h.sup.markDisconnect("workspace:g7");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+    // config off-switch
+    {
+      let clock = 1_000_000;
+      const h = makeReliefSup({
+        clock: () => clock,
+        contextRelief: {
+          enabled: false,
+          idleMs: 1000,
+          contextPct: 65,
+          minGapMs: 100_000,
+          distillTimeoutMs: 5_000,
+        },
+      });
+      await h.sup.ensureSession("workspace:g8", "/tmp/p");
+      h.sup.markPong("workspace:g8");
+      clock += 2000;
+      h.sup.markPong("workspace:g8");
+      await h.sup.sweep();
+      expect(h.injects).toHaveLength(0);
+      await h.sup.shutdown();
+    }
+  });
+
+  test("context-relief: suspend-grace window blocks the trigger until it passes", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      sweepIntervalMs: 30_000,
+      suspendGraceMs: 30_000,
+      idleReapMs: 0, // the 3h sleep jump would otherwise idle-reap the lane first
+    });
+    await h.sup.ensureSession("workspace:sg", "/tmp/p");
+    h.sup.markPong("workspace:sg");
+    clock += 3 * 60 * 60_000; // machine slept 3h
+    h.sup.markPong("workspace:sg");
+    await h.sup.sweep(); // gap detected → grace window opens, sweep returns early
+    expect(h.injects).toHaveLength(0);
+    await h.sup.sweep(); // still inside the grace window
+    expect(h.injects).toHaveLength(0);
+    clock += 31_000; // grace passed
+    h.sup.markPong("workspace:sg");
+    await h.sup.sweep();
+    expect(h.injects).toHaveLength(1);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: not wired (no injectRelief) → the sweep never triggers anything", async () => {
+    let clock = 1_000_000;
+    const statuses: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      transcriptMtimeMs: () => 1,
+      oldestUnansweredAt: () => null,
+      capturePaneText: () => RELIEF_IDLE_PANE_93,
+      contextRelief: { idleMs: 1000, contextPct: 65, minGapMs: 100_000 },
+      onStatus: (_sk: string, text: string) => {
+        statuses.push(text);
+      },
+    });
+    await sup.ensureSession("workspace:nw", "/tmp/p");
+    sup.markPong("workspace:nw");
+    clock += 2000;
+    sup.markPong("workspace:nw");
+    await sup.sweep();
+    expect(sup.get("workspace:nw")!.relief).toBeUndefined();
+    expect(statuses).toHaveLength(0);
+    await sup.shutdown();
+  });
+
+  test("context-relief: restart-resume — relief + reliefLastAt carried, answered distill resets without a double-inject", async () => {
+    let clock = 1_000_000;
+    const h1 = makeReliefSup({ clock: () => clock });
+    await h1.sup.ensureSession("workspace:rr", "/tmp/p");
+    h1.sup.markPong("workspace:rr");
+    clock += 2000;
+    h1.sup.markPong("workspace:rr");
+    await h1.sup.sweep();
+    expect(h1.injects).toHaveLength(1);
+    const startedAt = clock;
+    await h1.sup.shutdown(); // persists rows (daemon restart)
+
+    // New daemon: same registry path. The persisted relief state carries over.
+    clock += 1000;
+    const h2 = makeReliefSup({ clock: () => clock, answered: () => true });
+    await h2.sup.ensureSession("workspace:rr", "/tmp/p"); // cold-start restores relief
+    const restored = h2.sup.get("workspace:rr")!;
+    expect(restored.relief).toEqual({ phase: "distill", seq: 42, startedAt });
+    expect(restored.reliefLastAt).toBe(startedAt);
+    h2.sup.markPong("workspace:rr");
+    await h2.sup.sweep();
+    expect(h2.injects).toHaveLength(0); // the carried phase blocks a NEW inject
+    const after = h2.sup.get("workspace:rr")!;
+    expect(after.relief).toBeUndefined();
+    expect(after.freshSessionId).toBeDefined(); // the answered distill still resets
+
+    // The carried min-gap also survives: green conditions do not re-trigger.
+    clock += 2000;
+    h2.sup.markPong("workspace:rr");
+    await h2.sup.sweep();
+    expect(h2.injects).toHaveLength(0);
+    await h2.sup.shutdown();
+  });
 });
 
 // #84: recycleReasonCategory collapses the (timing/count-embedding, "(sweep)"-
@@ -2330,6 +2689,9 @@ test("#84: recycleReasonCategory buckets each known recycle reason to a stable c
   expect(recycleReasonCategory("tmux session died (sweep)")).toBe("tmux-died");
   expect(recycleReasonCategory("user /reset")).toBe("manual");
   expect(recycleReasonCategory("operator /recycle")).toBe("manual");
+  // A context-relief reset rides resetLane (manual machinery) but is AUTOMATED —
+  // its own bucket keeps the operator-action evidence honest.
+  expect(recycleReasonCategory("context-relief reset")).toBe("context-relief");
   expect(recycleReasonCategory("some novel wedge nobody bucketed")).toBe("other");
 });
 

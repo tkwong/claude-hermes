@@ -421,3 +421,49 @@ describe("loadSettings / reloadSettings", () => {
     expect(refreshed.telegram.token).toBe("second-token");
   });
 });
+
+describe("contextRelief config (spec 2026-08-05)", () => {
+  test("defaults: enabled, 3h idle, 65%, 24h min-gap when absent", async () => {
+    await writeSettings(`{}`);
+    const s = await config.reloadSettings();
+    expect(s.contextRelief).toEqual({
+      enabled: true,
+      idleMs: 3 * 60 * 60_000,
+      contextPct: 65,
+      minGapMs: 24 * 60 * 60_000,
+    });
+  });
+
+  test("off-switch: enabled:false honored, other fields keep defaults", async () => {
+    await writeSettings(`{"contextRelief": {"enabled": false}}`);
+    const s = await config.reloadSettings();
+    expect(s.contextRelief?.enabled).toBe(false);
+    expect(s.contextRelief?.idleMs).toBe(3 * 60 * 60_000);
+    expect(s.contextRelief?.contextPct).toBe(65);
+    expect(s.contextRelief?.minGapMs).toBe(24 * 60 * 60_000);
+  });
+
+  test("explicit values honored", async () => {
+    await writeSettings(`{"contextRelief": {"idleMs": 600000, "contextPct": 80, "minGapMs": 3600000}}`);
+    const s = await config.reloadSettings();
+    expect(s.contextRelief).toEqual({
+      enabled: true,
+      idleMs: 600_000,
+      contextPct: 80,
+      minGapMs: 3_600_000,
+    });
+  });
+
+  test("garbage values fall back to defaults (fail-safe)", async () => {
+    await writeSettings(
+      `{"contextRelief": {"enabled": "yes", "idleMs": "soon", "contextPct": 150, "minGapMs": -5}}`
+    );
+    const s = await config.reloadSettings();
+    expect(s.contextRelief).toEqual({
+      enabled: true,
+      idleMs: 3 * 60 * 60_000,
+      contextPct: 65,
+      minGapMs: 24 * 60 * 60_000,
+    });
+  });
+});

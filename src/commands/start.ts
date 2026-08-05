@@ -785,6 +785,7 @@ export async function start(args: string[] = []) {
       loadWorkflowWatches,
       unansweredSince,
       latestChatFor,
+      getRow,
     } = await import("../broker/inbox");
     const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
     const { watchTranscriptActivity, parsePaneStatus } = await import("../broker/transcript-activity");
@@ -1068,6 +1069,40 @@ export async function start(args: string[] = []) {
       // Reply-egress nudge: the owed row's chat_id, named in the nudge text so a
       // compacted lane still knows where to send the recovered answer.
       owedChatId: (sk) => unansweredSince(inboxDb, sk)?.chatId ?? null,
+      // Idle context-relief cycle (spec 2026-08-05): distill → reset → viking.
+      // Thresholds from settings (fail-safe defaults in config.ts); the OpenViking
+      // 15-min sync picks up the distilled memory on its own — nothing extra here.
+      contextRelief: currentSettings.contextRelief,
+      // Inject the distill through the normal durable sendInbound path (UNIQUE
+      // de-dup on the `relief:` id, ordered replay — the schedules precedent).
+      // brokerIpc is late-bound (the supervisor is constructed before the ipc);
+      // until it's up, injection returns null and the sweep retries. NO meta.raw
+      // on purpose: the prompt-relay must never type a distill frame into a
+      // wedged pane as if it were a human answer (#69).
+      injectRelief: async (sk, laneCwd, content, dedupId) => {
+        if (!brokerIpc) return null;
+        const chatId = latestChatFor(inboxDb, sk);
+        if (!chatId) return null; // no chat route (lane never had an inbound)
+        const src = latestChatSource(inboxDb, sk, chatId);
+        try {
+          return await brokerIpc.sendInbound(sk, content, {
+            chat_id: chatId,
+            message_id: dedupId,
+            user: "context-relief",
+            user_id: "",
+            ts: new Date().toISOString(),
+            cwd: laneCwd,
+            // Source-aware egress comes free via the normal injection path (the
+            // lane's reply routes by latestChatSource, meta as durable fallback).
+            source: src,
+          });
+        } catch (e) {
+          console.error(`[${ts()}] [broker] context-relief inject failed for ${sk}: ${String(e)}`);
+          return null;
+        }
+      },
+      // Whether the injected distill row closed (the lane replied final on it).
+      reliefRowAnswered: (seq) => getRow(inboxDb, seq)?.state === "answered",
       // Status egress: the supervisor's wedge/SLA notices are RARE ONE-SHOTS, so
       // they are sent as plain messages, source-routed by the chat's platform:
       //  - #85: the old statusPoster path swallowed them — its first call per chat

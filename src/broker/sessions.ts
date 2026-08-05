@@ -33,7 +33,7 @@ import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { hermesDir } from "../paths";
-import { parsePaneStatus } from "./transcript-activity";
+import { parseContextPct, parsePaneStatus } from "./transcript-activity";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -126,6 +126,19 @@ export interface SessionEntry {
   working?: { busySince: number; noted: boolean; lastText?: string; quietSince?: number };
   /** When the last NOTED burst cleared (quiet/recycle) — drives workingMinGapMs. */
   workingLastEndAt?: number;
+  /**
+   * Idle context-relief cycle state (spec 2026-08-05). Present while a distill
+   * inbound is in flight: `seq` is the injected inbox row (undefined only during
+   * the async injection window — then only the timeout can end the phase);
+   * `startedAt` drives the distill timeout. Persisted with the registry and
+   * carried across a daemon restart by reconcileOnBoot (consume-once at the next
+   * cold-start), so a restart mid-distill resumes the state machine instead of
+   * re-injecting: the distill row itself replays like any owed row.
+   */
+  relief?: { phase: "distill"; seq?: number; startedAt: number };
+  /** When this lane's last relief cycle started (stamped on a SUCCESSFUL distill
+   *  injection) — drives the contextRelief min-gap. Carried across restarts. */
+  reliefLastAt?: number;
 }
 
 /**
@@ -311,6 +324,39 @@ export interface SessionSupervisorOptions {
   onPrompt?: (sessionKey: string, promptText: string, options: SelectorOption[], armedAt: number) => void;
   onAlert?: (sessionKey: string, msg: string) => void;
   /**
+   * Idle context-relief cycle (spec 2026-08-05): a live, healthy lane that owes
+   * nothing, has been idle ≥ idleMs, whose pane footer shows ≥ contextPct
+   * "% context used", and whose last relief cycle is ≥ minGapMs ago gets a
+   * distill inbound injected (flush the important stuff to memory); once that
+   * row is ANSWERED the lane is reset (fresh session id — a recycle's --resume
+   * would keep the bloated context). A distill unanswered past distillTimeoutMs
+   * aborts the cycle (alert, no reset). The whole feature is inert unless
+   * injectRelief + reliefRowAnswered + oldestUnansweredAt are all wired.
+   */
+  contextRelief?: {
+    enabled?: boolean;
+    idleMs?: number;
+    contextPct?: number;
+    minGapMs?: number;
+    distillTimeoutMs?: number;
+  };
+  /**
+   * Inject the distill inbound through the broker's normal durable-inbox path
+   * (ipc.sendInbound — dedup'd on `dedupId`, lazy lane handling, ordered
+   * replay). Returns the inbox row, or null when injection isn't possible
+   * (ipc not up yet / the lane has no chat route) — the cycle then retries on a
+   * later sweep. Injected from start.ts; the supervisor stays DB-free.
+   */
+  injectRelief?: (
+    sessionKey: string,
+    cwd: string,
+    content: string,
+    dedupId: string,
+  ) => Promise<{ seq: number; inserted: boolean } | null>;
+  /** Whether inbox row `seq` (the injected distill) is answered. Injected from
+   *  start.ts (getRow state check); the supervisor stays DB-free. */
+  reliefRowAnswered?: (seq: number) => boolean;
+  /**
    * Fleet-IPC watchdog threshold: if NO lane has ponged for this long (whole-fleet
    * silence — the sleep/wake or dead-IPC-server signature that per-lane recycle
    * can't fix because respawns just re-fail into the same dead IPC), fire
@@ -382,14 +428,16 @@ export interface SessionSupervisor {
    */
   recycleSession(sessionKey: string, reason: string, manual?: boolean): Promise<void>;
   /**
-   * Operator `/reset`: abandon the lane's current transcript and start a clean
-   * conversation. Mints a fresh random session uuid into the entry's
-   * freshSessionId (so the respawn starts a brand-new claude session instead of
-   * --resume'ing the old transcript — history is intentionally dropped), then
-   * manually recycles the lane (clears breaker + backoff, respawns immediately).
+   * Operator `/reset` (and the context-relief cycle): abandon the lane's current
+   * transcript and start a clean conversation. Mints a fresh random session uuid
+   * into the entry's freshSessionId (so the respawn starts a brand-new claude
+   * session instead of --resume'ing the old transcript — history is
+   * intentionally dropped), then manually recycles the lane (clears breaker +
+   * backoff, respawns immediately). `reason` defaults to the operator form;
+   * automated callers pass their own so the #84 tally buckets honestly.
    * No-op for an unknown lane.
    */
-  resetLane(sessionKey: string): Promise<void>;
+  resetLane(sessionKey: string, reason?: string): Promise<void>;
   mintToken(sessionKey: string): string;
   verifyToken(sessionKey: string, token: string): boolean;
   markPong(sessionKey: string): void;
@@ -774,6 +822,10 @@ export function parseSelectorOptions(
  */
 export function recycleReasonCategory(reason: string): string {
   const r = reason.toLowerCase();
+  // Context-relief resets ride the manual-recycle machinery (resetLane) but are
+  // AUTOMATED — tested before the operator bucket so the #84 evidence separates
+  // them from real operator /reset actions.
+  if (r.includes("context-relief")) return "context-relief";
   // Operator-initiated (/reset, /recycle) — kept separate from the automatic
   // watchdog evidence. The tally-increment site also forces this via the `manual`
   // flag; matching the strings here keeps the pure function self-complete.
@@ -806,6 +858,26 @@ export function recycleReasonCategory(reason: string): string {
  * logs when the tally is non-empty. Throttled via the injectable now().
  */
 const RECYCLE_TALLY_LOG_INTERVAL_MS = 60 * 60_000; // hourly
+
+// Context-relief defaults (spec 2026-08-05). Overridable via opts.contextRelief;
+// config.ts parses the operator-facing settings with the same defaults.
+const DEFAULT_RELIEF_IDLE_MS = 3 * 60 * 60_000; // idle this long before relief may trigger
+const DEFAULT_RELIEF_CONTEXT_PCT = 65; // pane-footer "% context used" threshold
+const DEFAULT_RELIEF_MIN_GAP_MS = 24 * 60 * 60_000; // min gap between cycles on one lane
+const DEFAULT_RELIEF_DISTILL_TIMEOUT_MS = 15 * 60_000; // unanswered distill → abort, never reset
+
+/**
+ * The distill inbound injected by the context-relief cycle (spec 2026-08-05).
+ * Pure — exported for tests. The trailer exists because of the ghost-answer
+ * class (2026-07-09): an "answer" in bare text never closes the inbox row, and
+ * the cycle would abort on timeout despite the lane having done the work.
+ */
+export function distillFrame(pct: number): string {
+  return [
+    `[Context relief] 呢個 session context 用咗 ${pct}%。將呢個 session 所有值得留低嘅嘢(決策、進行中嘅嘢、待辦、教訓)flush 晒落 memory(照 auto-memory 規矩寫檔 + 更新 MEMORY.md index),寫完 reply final 一句總結你留低咗乜。`,
+    "[呢個係 broker 自動 context-relief。個總結必須經 reply tool 出一個 final reply(plain text 唔會送到);之後 broker 會開一個新 session,memory 會帶過去。]",
+  ].join("\n");
+}
 
 export function createSessionSupervisor(opts: SessionSupervisorOptions): SessionSupervisor {
   const shimPath = opts.shimPath ?? defaultShimPath();
@@ -859,6 +931,15 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const workingMinGapMs = opts.workingMinGapMs ?? 120_000;
   const onPrompt = opts.onPrompt;
   const onAlert = opts.onAlert;
+  // Context-relief (spec 2026-08-05). Enabled by default, but inert unless the
+  // three injection seams are all wired (fail-safe: no wiring → no behavior).
+  const reliefEnabled = opts.contextRelief?.enabled !== false;
+  const reliefIdleMs = opts.contextRelief?.idleMs ?? DEFAULT_RELIEF_IDLE_MS;
+  const reliefContextPct = opts.contextRelief?.contextPct ?? DEFAULT_RELIEF_CONTEXT_PCT;
+  const reliefMinGapMs = opts.contextRelief?.minGapMs ?? DEFAULT_RELIEF_MIN_GAP_MS;
+  const reliefDistillTimeoutMs = opts.contextRelief?.distillTimeoutMs ?? DEFAULT_RELIEF_DISTILL_TIMEOUT_MS;
+  const injectRelief = opts.injectRelief;
+  const reliefRowAnswered = opts.reliefRowAnswered;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
   const registry = new Map<string, SessionEntry>();
@@ -872,6 +953,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // every boot. We keep just the poison-abandon decision (not the whole entry) so
   // the first cold-start after a restart spawns on the already-known fresh id.
   const poisonedTranscripts = new Map<string, string>();
+  // sessionKey → context-relief state carried over from a PRIOR broker's persisted
+  // registry by reconcileOnBoot (the in-memory registry is deliberately not
+  // repopulated from disk — see reconcileOnBoot). A restart mid-distill must
+  // RESUME the state machine, not re-inject: the distill row is durable in the
+  // inbox and replays on its own; the carried {relief, reliefLastAt} lets the
+  // sweep pick up where it left off (answered → reset / timeout → abort) and
+  // keeps the min-gap honest across restarts. CONSUMED at the lane's first
+  // cold-start (newEntry deletes the map row) so a relief cycle that completes
+  // in THIS daemon can never be haunted by the stale carried copy after a later
+  // idle-reap + cold-start.
+  const carriedRelief = new Map<string, { relief?: SessionEntry["relief"]; reliefLastAt?: number }>();
   // Serialize ensure/recycle per sessionKey so concurrent inbound for the same
   // lane can't double-spawn or interleave a kill with a respawn. Distinct keys
   // run fully in parallel (per-session isolation).
@@ -940,7 +1032,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    */
   function reconcileOnBoot(): void {
     let parsed: {
-      sessions?: Array<{ tmuxName?: string; sessionKey?: string; freshSessionId?: string }>;
+      sessions?: Array<{
+        tmuxName?: string;
+        sessionKey?: string;
+        freshSessionId?: string;
+        relief?: unknown;
+        reliefLastAt?: unknown;
+      }>;
       tombstones?: Record<string, string>;
     } | null = null;
     try {
@@ -970,6 +1068,24 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // on that fresh id instead of re-resuming the same poisoned transcript.
       if (typeof s?.sessionKey === "string" && typeof s?.freshSessionId === "string" && s.freshSessionId) {
         poisonedTranscripts.set(s.sessionKey, s.freshSessionId);
+      }
+      // Carry over context-relief state (spec 2026-08-05) so a restart mid-distill
+      // resumes the cycle and the min-gap survives. Validated field-by-field —
+      // a hand-edited/corrupt row degrades to "no carried state", never a crash.
+      if (typeof s?.sessionKey === "string") {
+        const rl = s.relief as { phase?: unknown; seq?: unknown; startedAt?: unknown } | undefined;
+        const relief =
+          rl && typeof rl === "object" && rl.phase === "distill" && typeof rl.startedAt === "number"
+            ? {
+                phase: "distill" as const,
+                startedAt: rl.startedAt,
+                ...(typeof rl.seq === "number" ? { seq: rl.seq } : {}),
+              }
+            : undefined;
+        const reliefLastAt = typeof s.reliefLastAt === "number" ? s.reliefLastAt : undefined;
+        if (relief || reliefLastAt !== undefined) {
+          carriedRelief.set(s.sessionKey, { relief, reliefLastAt });
+        }
       }
       const tmuxName = typeof s?.tmuxName === "string" ? s.tmuxName : undefined;
       if (!tmuxName) continue;
@@ -1308,6 +1424,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   function newEntry(sessionKey: string, cwd: string): SessionEntry {
+    // Consume (once) any context-relief state a prior broker persisted for this
+    // key — restoring it lets the sweep resume a restart-interrupted distill and
+    // keeps the min-gap honest; deleting the map row keeps a LATER cold-start
+    // (post idle-reap, same daemon) from resurrecting a long-finished cycle.
+    const carried = carriedRelief.get(sessionKey);
+    if (carried) carriedRelief.delete(sessionKey);
     return {
       sessionKey,
       cwd,
@@ -1325,6 +1447,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // over by reconcileOnBoot), cold-start on that fresh id rather than resuming
       // the known-poisoned transcript and replaying the breaker storm every boot.
       freshSessionId: poisonedTranscripts.get(sessionKey),
+      relief: carried?.relief,
+      reliefLastAt: carried?.reliefLastAt,
     };
   }
 
@@ -1546,8 +1670,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // #84: count this committed recycle (entry exists → tmux is about to be
       // killed). A manual (/reset, /recycle) recycle is bucketed as "manual" via
       // the flag so it never inflates the automatic-watchdog evidence; every other
-      // recycle buckets by MECHANISM. Observational only — no decision changes here.
-      const tallyBucket = manual ? "manual" : recycleReasonCategory(reason);
+      // recycle buckets by MECHANISM. A context-relief reset rides the manual
+      // machinery but is AUTOMATED — it keeps its own bucket. Observational only.
+      const tallyBucket =
+        manual && recycleReasonCategory(reason) !== "context-relief"
+          ? "manual"
+          : recycleReasonCategory(reason);
       recycleCounts.set(tallyBucket, (recycleCounts.get(tallyBucket) ?? 0) + 1);
       // Per-session isolation: kill ONLY this lane's tmux session. Rotate the
       // token FIRST (before any await) so a racing reconnect from the old/wedged
@@ -1622,7 +1750,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    * new claude session. Also stamp it into poisonedTranscripts so the decision
    * survives a daemon restart (same carry-over path as the breaker half-open).
    */
-  async function resetLane(sessionKey: string): Promise<void> {
+  async function resetLane(sessionKey: string, reason = "user /reset"): Promise<void> {
     const entry = registry.get(sessionKey);
     if (!entry) {
       log(`reset ignored, unknown lane: ${sessionKey}`);
@@ -1631,8 +1759,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const fresh = randomSessionUuid();
     entry.freshSessionId = fresh;
     poisonedTranscripts.set(sessionKey, fresh);
-    log(`reset lane ${sessionKey}: fresh session ${fresh}, recycling`);
-    await recycleSession(sessionKey, "user /reset", true);
+    log(`reset lane ${sessionKey}: fresh session ${fresh}, recycling (${reason})`);
+    await recycleSession(sessionKey, reason, true);
   }
 
   function mintTokenValue(): string {
@@ -1746,6 +1874,113 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   /**
+   * Idle context-relief cycle (spec 2026-08-05), one lane per call — driven from
+   * the sweep loop. Two halves:
+   *
+   *  IN-FLIGHT (entry.relief set — runs for ANY lane state, so a lane that dips
+   *  into backoff mid-distill doesn't stall the monitor):
+   *    - distill row answered → resetLane (fresh session id; a recycle's
+   *      --resume would keep the bloated context) + a ✅ channel notice.
+   *    - unanswered past reliefDistillTimeoutMs → ABORT: clear the state and
+   *      alert the operator. NEVER reset without a completed distill.
+   *
+   *  TRIGGER (no relief in flight — live/healthy/quiet lanes only): idle ≥
+   *  reliefIdleMs, nothing owed, no relay/working burst, pane idle with the
+   *  footer showing ≥ reliefContextPct "% context used", and ≥ reliefMinGapMs
+   *  since this lane's last cycle → inject the distill inbound (durable inbox,
+   *  dedup id `relief:<key>:<ts>`) + a ♻️ channel notice. The distill row makes
+   *  the lane OWED, so the trigger's own nothing-owed guard prevents re-entry;
+   *  the SLA/nudge machinery applies to the row like any other message.
+   */
+  function sweepContextRelief(entry: SessionEntry, pending: Promise<void>[]): void {
+    if (!reliefEnabled) return;
+    // Fail-safe: without all three seams the cycle can neither verify nor act.
+    if (!injectRelief || !reliefRowAnswered || !oldestUnansweredAt) return;
+
+    const r = entry.relief;
+    if (r) {
+      if (r.seq !== undefined && reliefRowAnswered(r.seq)) {
+        entry.relief = undefined;
+        log(`context-relief: distill answered for ${entry.sessionKey}; resetting to a fresh session`);
+        pending.push(
+          resetLane(entry.sessionKey, "context-relief reset")
+            .then(() => {
+              try {
+                onStatus?.(entry.sessionKey, "✅ fresh session ready(舊對話已 distill 落 memory)");
+              } catch {
+                /* never crash the sweep */
+              }
+            })
+            .catch(() => undefined),
+        );
+        void persist().catch(() => undefined);
+      } else if (now() > suspendGraceUntil && now() - r.startedAt > reliefDistillTimeoutMs) {
+        // The post-wake grace also holds the timeout: a sleep gap freezes the
+        // lane's chance to answer, not the wall clock.
+        entry.relief = undefined;
+        log(
+          `context-relief: distill unanswered ${Math.round((now() - r.startedAt) / 1000)}s for ${entry.sessionKey}; aborting cycle (no reset)`,
+        );
+        try {
+          onAlert?.(entry.sessionKey, "context-relief distill 冇回應 — lane 可能已經塞死,考慮手動 /reset");
+        } catch {
+          /* never crash the sweep */
+        }
+        void persist().catch(() => undefined);
+      }
+      return;
+    }
+
+    // Trigger evaluation. Cheap guards first; the pane capture is last.
+    if (entry.state !== "live") return;
+    if (now() <= suspendGraceUntil) return;
+    if (entry.connected === false) return;
+    if (now() - entry.lastPongAt > staleLanePongMs) return;
+    if (entry.relayPending || entry.working) return;
+    if (now() - (entry.reliefLastAt ?? 0) < reliefMinGapMs) return;
+    // Same idle definition as the idle-reap: transcript writes count as activity,
+    // so a lane doing silent autonomous work is never distilled mid-task.
+    const idleSince = Math.max(entry.lastActivityAt, laneTranscriptMtime(entry) ?? 0);
+    if (now() - idleSince < reliefIdleMs) return;
+    if (oldestUnansweredAt(entry.sessionKey) !== null) return;
+    if (!tmuxHasSession(entry.tmuxName)) return; // a dead tmux is the liveness sweep's job
+    const pane = capturePaneFn(entry.tmuxName);
+    if (parsePaneStatus(pane) !== null) return; // live status line = actively working
+    const pct = parseContextPct(pane);
+    if (pct === null || pct < reliefContextPct) return;
+
+    // TRIGGER. Set the phase synchronously (blocks a racing next sweep) but
+    // stamp the min-gap only on a SUCCESSFUL injection, so a transient inject
+    // failure (ipc still booting / no chat route yet) retries next sweep
+    // instead of burning the 24h gap.
+    const startedAt = now();
+    entry.relief = { phase: "distill", startedAt };
+    const dedupId = `relief:${entry.sessionKey}:${startedAt}`;
+    const idleMin = Math.round((now() - idleSince) / 60_000);
+    log(`context-relief: lane ${entry.sessionKey} at ${pct}% context, idle ${idleMin}m; injecting distill (${dedupId})`);
+    pending.push(
+      (async () => {
+        const res = await injectRelief(entry.sessionKey, entry.cwd, distillFrame(pct), dedupId);
+        const cur = registry.get(entry.sessionKey);
+        if (!cur) return;
+        if (!res) {
+          if (cur.relief?.startedAt === startedAt) cur.relief = undefined;
+          log(`context-relief: distill injection failed for ${entry.sessionKey}; will retry next sweep`);
+          return;
+        }
+        if (cur.relief?.startedAt === startedAt) cur.relief.seq = res.seq;
+        cur.reliefLastAt = startedAt;
+        try {
+          onStatus?.(cur.sessionKey, `♻️ context ${pct}% + idle — 收埋重點,開新 session`);
+        } catch {
+          /* never crash the sweep */
+        }
+        await persist();
+      })().catch(() => undefined),
+    );
+  }
+
+  /**
    * Low-frequency liveness sweep. The IPC heartbeat can only ping CONNECTED
    * shims, so a lane whose claude/tmux dies while IDLE (no traffic) is invisible
    * to it — it would only self-heal on the next inbound. This sweep closes that
@@ -1812,6 +2047,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     maybeLogRecycleTally();
     const pending: Promise<void>[] = [];
     for (const entry of registry.values()) {
+      // Context-relief cycle (spec 2026-08-05): monitor an in-flight distill for
+      // EVERY lane state (a backoff dip must not stall the answered/timeout
+      // machine), and evaluate the trigger for live+healthy+quiet lanes. Runs
+      // before the idle-reap so a triggered cycle isn't raced by a reap.
+      sweepContextRelief(entry, pending);
       // Idle-reap first: a lane with no user activity for idleReapMs is killed
       // outright (no respawn) and dropped from the registry; the next inbound
       // cold-starts it via ensureSession. Takes priority over the liveness checks
