@@ -215,3 +215,58 @@ test("parseContextPct: an out-of-range render (>100) is rejected → null", () =
 test("parseContextPct: empty pane → null", () => {
   expect(parseContextPct("")).toBeNull();
 });
+
+// ── paneUpstreamBlock (lane-level failover, task B 2026-08-09) ────────────────
+// An upstream-blocked lane renders NO spinner, so parsePaneStatus says idle and
+// the reply-SLA recycles it — which cannot fix a 429 or an expired token, so the
+// lane burns its recycle budget and goes mute. These fixtures are the renderings
+// we have actually seen (cliproxy 429 + the 2026-07-17 OAuth expiry).
+
+import { paneUpstreamBlock } from "./transcript-activity";
+
+test("paneUpstreamBlock: the cliproxy 429 that broke the fleet → rate-limit", () => {
+  const pane = [
+    "  ⏺ 開始睇 supplier sync",
+    "  ⎿  API Error: Request rejected (429) · All credentials for model claude-fable-5 are cooling down via provider claude",
+    "❯ ",
+  ].join("\n");
+  const hit = paneUpstreamBlock(pane);
+  expect(hit?.kind).toBe("rate-limit");
+  expect(hit?.line).toContain("429");
+});
+
+test("paneUpstreamBlock: Anthropic's own limit banner → rate-limit (no Error: prefix)", () => {
+  expect(paneUpstreamBlock("  Claude usage limit reached. Resets at 3pm.\n❯ ")?.kind).toBe("rate-limit");
+  expect(paneUpstreamBlock("  You've hit your limit · out of extra usage\n❯ ")?.kind).toBe("rate-limit");
+  expect(paneUpstreamBlock("  5-hour limit reached ∙ resets 3pm\n❯ ")?.kind).toBe("rate-limit");
+});
+
+test("paneUpstreamBlock: the 2026-07-17 OAuth expiry rendering → auth", () => {
+  expect(paneUpstreamBlock("  Not logged in · run /login\n❯ ")?.kind).toBe("auth");
+  expect(paneUpstreamBlock("  ⎿  Error: authentication_error\n❯ ")?.kind).toBe("auth");
+});
+
+test("paneUpstreamBlock: a generic 429/rate_limit mention on a NON-error line is ignored", () => {
+  // This lane is editing the rate-limit code, not hitting a rate limit.
+  const pane = [
+    "  ⏺ Update(src/runner.ts)",
+    "  ⎿  const RATE_LIMIT_PATTERN = /rate_limit_error|too many requests/i;",
+    "  ⏺ 加咗 429 detection,跑晒 5 個 test",
+    "❯ ",
+  ].join("\n");
+  expect(paneUpstreamBlock(pane)).toBeNull();
+});
+
+test("paneUpstreamBlock: a block scrolled ABOVE the pane tail is ignored", () => {
+  const pane = [
+    "  ⎿  API Error: Request rejected (429) · cooling down",
+    ...Array.from({ length: 14 }, (_, i) => `  ⏺ later work line ${i}`),
+    "❯ ",
+  ].join("\n");
+  expect(paneUpstreamBlock(pane)).toBeNull();
+});
+
+test("paneUpstreamBlock: ordinary idle pane / empty pane → null", () => {
+  expect(paneUpstreamBlock("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)")).toBeNull();
+  expect(paneUpstreamBlock("")).toBeNull();
+});

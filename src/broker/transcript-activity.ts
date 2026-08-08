@@ -94,6 +94,82 @@ export function parseContextPct(paneText: string): number | null {
   return pct;
 }
 
+/** How many trailing non-empty pane lines the upstream-block scan may match
+ *  against. Same reasoning as CONTEXT_PCT_TAIL_LINES (#82): a lane that is
+ *  merely *talking* about 429s — this repo's own tests do — must not read as a
+ *  lane that IS 429ing. 12 lines ≈ the live error render + its surrounding box. */
+const UPSTREAM_BLOCK_TAIL_LINES = 12;
+
+export type UpstreamBlockKind = "rate-limit" | "auth";
+export interface UpstreamBlock {
+  kind: UpstreamBlockKind;
+  /** The matched pane line, trimmed — quoted back in the operator alert. */
+  line: string;
+}
+
+/** Tier 1 — distinctive full-sentence renderings. Claude Code prints these as
+ *  plain prose (no "Error:" prefix), so they must match anywhere in the tail. */
+const BLOCK_SENTENCES: Array<[RegExp, UpstreamBlockKind]> = [
+  [/you['’]ve hit your (?:usage )?limit/i, "rate-limit"],
+  [/(?:usage|\d+-hour) limit reached/i, "rate-limit"],
+  [/out of extra usage/i, "rate-limit"],
+  [/all credentials for model .+ are cooling down/i, "rate-limit"],
+  [/not logged in/i, "auth"],
+  [/(?:run|use|type|please)\s+\/login/i, "auth"],
+  [/(?:oauth )?token (?:has )?expired/i, "auth"],
+];
+
+/** Tier 2 — generic fragments. Only counted on an ERROR-shaped line, because
+ *  bare "429" / "rate_limit_error" appear constantly in ordinary source and
+ *  chat text (including the file you are reading). */
+const BLOCK_FRAGMENTS: Array<[RegExp, UpstreamBlockKind]> = [
+  [/request rejected \(429\)/i, "rate-limit"],
+  [/rate[_ -]?limit(?:_error|ed)?\b/i, "rate-limit"],
+  [/overloaded_error/i, "rate-limit"],
+  [/too many requests/i, "rate-limit"],
+  [/quota (?:exceeded|exhausted)/i, "rate-limit"],
+  [/authentication_error/i, "auth"],
+  [/invalid api key/i, "auth"],
+  [/401 unauthori[sz]ed/i, "auth"],
+];
+
+/** A rendered error line, e.g. "API Error: Request rejected (429) …" or
+ *  "⎿ Error: overloaded_error", allowing for tmux box/bullet glyphs. */
+const ERROR_SHAPED = /^[\s⎿│┃>·✗✘×●⏺*+-]*(?:api\s+)?error\b/i;
+
+/**
+ * Detect that a lane is blocked UPSTREAM (rate limit / quota / logged out)
+ * rather than merely idle. Pure function over captured tmux pane text.
+ *
+ * Why this exists: an upstream-blocked lane renders no spinner, so
+ * parsePaneStatus returns null and the reply-SLA reads it as "wedged" and
+ * recycles it — but a recycle cannot fix a 429 or an expired token, so the lane
+ * burns its whole recycle budget, gives up, and goes mute for hours (observed
+ * 2026-07-17: OAuth expiry → ~10h mute). Holding instead is self-clearing: once
+ * the block stops rendering, the normal SLA path resumes on the same owed row.
+ *
+ * Returns the last (closest-to-live) match in the pane tail, or null.
+ */
+export function paneUpstreamBlock(paneText: string): UpstreamBlock | null {
+  const tail = paneText
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .slice(-UPSTREAM_BLOCK_TAIL_LINES);
+
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const line = tail[i];
+    for (const [re, kind] of BLOCK_SENTENCES) {
+      if (re.test(line)) return { kind, line: truncateSurrogateSafe(line.trim(), 200) };
+    }
+    if (ERROR_SHAPED.test(line)) {
+      for (const [re, kind] of BLOCK_FRAGMENTS) {
+        if (re.test(line)) return { kind, line: truncateSurrogateSafe(line.trim(), 200) };
+      }
+    }
+  }
+  return null;
+}
+
 export interface ActivityWatcher { stop: () => void; }
 
 export function watchTranscriptActivity(opts: {

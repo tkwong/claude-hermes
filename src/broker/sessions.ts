@@ -33,7 +33,7 @@ import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { hermesDir } from "../paths";
-import { parseContextPct, parsePaneStatus } from "./transcript-activity";
+import { paneUpstreamBlock, parseContextPct, parsePaneStatus } from "./transcript-activity";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -118,6 +118,9 @@ export interface SessionEntry {
   /** The owedAt already announced by the busy-defer's ⏳ one-shot status, so a
    *  long busy stretch posts ONE notice per owed row, not one per 30s sweep. */
   deferNotedOwedAt?: number;
+  /** The owedAt already announced by the upstream-block hold, so a limit that
+   *  lasts hours raises ONE alert + ONE channel notice, not one per sweep. */
+  blockNotedOwedAt?: number;
   /**
    * Post-final working-indicator burst (spec 2026-07-19): the lane owes nothing
    * but its pane/transcript show sustained autonomous work. Runtime-only —
@@ -2185,6 +2188,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
             } else {
               const pane = capturePaneFn(entry.tmuxName);
               const busyStatus = parsePaneStatus(pane);
+              // Only consulted when the pane is otherwise idle — a live spinner
+              // always wins (the lane is working, whatever else is on screen).
+              const upstreamBlock = busyStatus === null ? paneUpstreamBlock(pane) : null;
               if (hasInteractiveSelector(pane)) {
                 const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
                 const parsed = parseSelectorOptions(pane);
@@ -2215,6 +2221,29 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   entry.deferNotedOwedAt = owedAt;
                   try {
                     onStatus?.(entry.sessionKey, "⏳ 佢仲做緊嘢（見到 active work），唔重啟住 / still working — holding");
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                }
+              } else if (upstreamBlock !== null) {
+                // Lane-level failover (2026-08-09): the lane is blocked UPSTREAM
+                // — rate limit / quota / logged out. It renders no spinner, so
+                // without this branch it reads as wedged and gets recycled; but a
+                // recycle re-hits the same wall, so the lane burns its whole
+                // slaMaxRecycles budget, gives up, and stays mute for hours
+                // (observed 2026-07-17: OAuth expiry → ~10h mute + 🔄 spam).
+                // Hold instead — no recycle, no nudge, no counter burn. It is
+                // self-clearing: once the block stops rendering this branch is no
+                // longer taken and the normal path answers the same owed row.
+                log(`sweep: lane ${entry.sessionKey} SLA breach but upstream is blocked (${upstreamBlock.kind}: ${upstreamBlock.line}); holding — a recycle cannot fix this`);
+                if (entry.blockNotedOwedAt !== owedAt) {
+                  entry.blockNotedOwedAt = owedAt;
+                  const human = upstreamBlock.kind === "auth"
+                    ? "🔑 部機要 /login（lane 上游登入過期），我重啟都冇用 / host needs /login"
+                    : "🚦 撞正上游 limit / 429，唔重啟住，等佢回氣 / upstream rate-limited — holding";
+                  try { onStatus?.(entry.sessionKey, human); } catch { /* never crash the sweep */ }
+                  try {
+                    onAlert?.(entry.sessionKey, `lane blocked upstream (${upstreamBlock.kind}) — SLA holding, no recycle: ${upstreamBlock.line}`);
                   } catch {
                     /* never crash the sweep */
                   }

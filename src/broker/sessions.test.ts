@@ -1252,6 +1252,85 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-SLA upstream-block hold: a rate-limited lane is NEVER recycled and alerts once (2026-08-09 lane-level failover)", async () => {
+    // A lane blocked upstream renders no spinner, so before this branch it read
+    // as wedged: the SLA recycled it, the respawn re-hit the same 429/expired
+    // token, and the whole slaMaxRecycles budget burned out into a multi-hour
+    // mute (2026-07-17 OAuth expiry). A recycle cannot fix upstream — so hold.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const statuses: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      // The exact cliproxy 429 from the 2026-08-07 outage: idle pane, no selector.
+      capturePaneText: () =>
+        "  ⏺ working\n  ⎿  API Error: Request rejected (429) · All credentials for model claude-fable-5 are cooling down via provider claude\n❯ ",
+    });
+    await sup.ensureSession("workspace:limited", "/tmp/p");
+    sup.markPong("workspace:limited");
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    for (let i = 0; i < 8; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:limited");
+    }
+    const slaKills = calls.filter((c) => c.args[0] === "kill-session").length - killsBefore;
+    expect(slaKills).toBe(0); // held every sweep — the budget is untouched
+    expect(alerts.filter((a) => /blocked upstream/i.test(a.msg)).length).toBe(1); // one per owed row, not one per sweep
+    expect(statuses.filter((t) => t.includes("🚦")).length).toBe(1);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA upstream-block hold: once the block clears, the SAME owed row recycles as normal", async () => {
+    // The hold must be self-clearing — otherwise a transient limit mutes the lane
+    // permanently, which is the failure it exists to prevent.
+    let clock = 9_000_000;
+    let blocked = true;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      // Transcript last moved BEFORE the owed row arrived → the lane never even
+      // started answering, so the reply-egress nudge doesn't apply and the
+      // "normal path" here is a straight recycle.
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 5_000_000,
+      capturePaneText: () => (blocked ? "  ⎿  API Error: Request rejected (429) · cooling down\n❯ " : ""),
+    });
+    await sup.ensureSession("workspace:thaw", "/tmp/p");
+    sup.markPong("workspace:thaw");
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    clock += 80_000;
+    await sup.sweep(); // still blocked → held
+    sup.markPong("workspace:thaw");
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(0);
+
+    blocked = false; // limit lifts
+    clock += 80_000;
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(1);
+    await sup.shutdown();
+  });
+
   test("composerText: extracts the input-box content between the last rule pair (stuck submit detector)", () => {
     const stuck = [
       "  some scrollback",
