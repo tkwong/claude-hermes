@@ -11,6 +11,7 @@ import {
   writeOffset,
   groupTriggerReason,
   buildLegacyGatewayConfigs,
+  withLiveGroupDirectories,
   extractTelegramCommandArg,
   buildTelegramPeekReply,
   buildTelegramDaemonReply,
@@ -407,6 +408,181 @@ describe("buildLegacyGatewayConfigs", () => {
   test("absent/empty legacyBots derives nothing", () => {
     expect(buildLegacyGatewayConfigs({ allowedUserIds: [1] })).toEqual([]);
     expect(buildLegacyGatewayConfigs({ allowedUserIds: [1], legacyBots: [] })).toEqual([]);
+  });
+
+  test("the live-map provider is passed through to every legacy gateway", () => {
+    // A mapped group must win over defaultCwd identically on EVERY gateway —
+    // if only the main one read live, two bots would disagree about which lane
+    // owns a chat the moment a group was mapped.
+    const provider = () => ({ "-900": "/p/added-later" });
+    const legacyBots = [
+      { token: "tok-a", cwd: "/p/a" },
+      { token: "tok-b", cwd: "/p/b" },
+    ];
+    const configs = buildLegacyGatewayConfigs({ ...main, legacyBots }, provider);
+    expect(configs.map((c) => c.liveGroupDirectories)).toEqual([provider, provider]);
+    expect(withLiveGroupDirectories(configs[0]!).groupDirectories).toEqual({ "-900": "/p/added-later" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live groupDirectories: a gateway holds its config for its whole lifetime, so
+// ingress used to see a boot-frozen map while egress (buildEgressCfg) already
+// read live. These lock the swap in — and lock down what must NOT be swapped.
+// ---------------------------------------------------------------------------
+
+describe("withLiveGroupDirectories", () => {
+  const captured = { "-100": "/p/captured" };
+  const base = {
+    token: "tok",
+    allowedUserIds: [42],
+    groupDirectories: captured,
+    defaultCwd: "/p/legacy",
+    offsetKey: "main",
+  };
+
+  test("no provider wired → the captured config is returned as-is (tests/embedders unaffected)", () => {
+    expect(withLiveGroupDirectories(base)).toBe(base);
+  });
+
+  test("provider wired → its map replaces the captured one", () => {
+    const live = { "-100": "/p/captured", "-900": "/p/added-later" };
+    const out = withLiveGroupDirectories({ ...base, liveGroupDirectories: () => live });
+    expect(out.groupDirectories).toEqual(live);
+  });
+
+  test("ONLY groupDirectories goes live — token/defaultCwd/allowedUserIds/offsetKey are per-gateway identity", () => {
+    const out = withLiveGroupDirectories({ ...base, liveGroupDirectories: () => ({ "-900": "/p/x" }) });
+    expect(out.token).toBe("tok");
+    expect(out.defaultCwd).toBe("/p/legacy");
+    expect(out.allowedUserIds).toEqual([42]);
+    expect(out.offsetKey).toBe("main");
+  });
+
+  test("provider throws → falls back to the captured map (getSettings() throws when uncached)", () => {
+    const out = withLiveGroupDirectories({
+      ...base,
+      liveGroupDirectories: () => {
+        throw new Error("Settings not loaded. Call loadSettings() first.");
+      },
+    });
+    expect(out.groupDirectories).toBe(captured);
+  });
+
+  test("provider returns nothing → falls back to the captured map", () => {
+    const out = withLiveGroupDirectories({
+      ...base,
+      liveGroupDirectories: () => undefined as unknown as Record<string, string>,
+    });
+    expect(out.groupDirectories).toBe(captured);
+  });
+
+  test("the captured config is never mutated (the gateway keeps its own identity)", () => {
+    withLiveGroupDirectories({ ...base, liveGroupDirectories: () => ({ "-900": "/p/x" }) });
+    expect(base.groupDirectories).toEqual({ "-100": "/p/captured" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// End-to-end: a group mapped AFTER the gateway started must route without a
+// daemon restart (a restart kills every live lane — sessions.ts shutdown()).
+// ---------------------------------------------------------------------------
+
+describe("gateway ingress resolves groupDirectories live", () => {
+  const originalFetch = globalThis.fetch;
+  let tempDir: string;
+  let mappedDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-live-"));
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    // Must EXIST on disk: resolveGroupCwd falls back to the daemon cwd for a
+    // missing dir (#87), which would mask the very thing we're asserting.
+    mappedDir = join(tempDir, "newly-mapped-project");
+    await mkdir(mappedDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const groupUpdate = [
+    {
+      update_id: 2000,
+      message: {
+        message_id: 77,
+        from: { id: 42, username: "benjamin", first_name: "Benjamin" },
+        chat: { id: -900, type: "supergroup", title: "Newly Mapped" },
+        text: "hello from a group mapped after boot",
+      },
+    },
+  ];
+
+  function mockFetch(updates: unknown[]) {
+    let getUpdatesCalls = 0;
+    return async (input: string | URL | Request, _init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const headers = { "Content-Type": "application/json" };
+      const json = (result: unknown) => new Response(JSON.stringify({ ok: true, result }), { headers });
+      if (url.includes("/getMe")) {
+        return json({ id: 999, username: "testbot", can_read_all_group_messages: false });
+      }
+      if (url.includes("/getUpdates")) {
+        getUpdatesCalls++;
+        if (getUpdatesCalls === 1) return json(updates);
+        process.emit("SIGINT");
+        return json([]);
+      }
+      return json({ message_id: 1 });
+    };
+  }
+
+  async function runGateway(config: TelegramGatewayConfig) {
+    const seen: string[] = [];
+    globalThis.fetch = mockFetch(groupUpdate) as typeof fetch;
+    await startTelegramGateway(
+      config,
+      async (sessionKey: string) => {
+        seen.push(sessionKey);
+        return { seq: 1, inserted: true };
+      },
+      undefined,
+      undefined,
+      tempDir
+    );
+    return seen;
+  }
+
+  test("a group absent from the CAPTURED map but present in the LIVE map routes to its mapped lane", async () => {
+    // Boot: nothing mapped. Then the operator edits settings.json and the 30s
+    // hot-reload refreshes the cache — modelled by the provider's return value.
+    let liveMap: Record<string, string> = {};
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {}, // frozen at boot
+      respondToAllGroupMessages: true,
+      liveGroupDirectories: () => liveMap,
+    };
+    liveMap = { "-900": mappedDir };
+
+    const seen = await runGateway(config);
+
+    expect(seen).toEqual([workspaceKey(mappedDir)]);
+    // #87(a): ingress must land on the SAME cwd egress resolves, or every reply
+    // fails the ownership gate forever.
+    expect(seen[0]).toBe(workspaceKey(resolveGroupCwd("-900", liveMap)));
+  });
+
+  test("without the provider the same message is skipped (#87(b)) — proves the live read is what changed", async () => {
+    const seen = await runGateway({
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      respondToAllGroupMessages: true,
+    });
+    expect(seen).toEqual([]);
   });
 });
 

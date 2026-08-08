@@ -119,6 +119,47 @@ export interface TelegramGatewayConfig {
    * fixed filename, so N gateways never clobber each other's resume position.
    */
   offsetKey?: string;
+  /**
+   * Live provider for `groupDirectories` — start.ts wires
+   * `() => getSettings().telegram.groupDirectories`. When present, the poll
+   * loop resolves the map through it on every inbound message instead of the
+   * value captured when the gateway started, so a group ADDED to settings.json
+   * takes effect on the next 30s hot-reload with no daemon restart.
+   * Absent (tests, embedders) = the captured map, exactly as before.
+   */
+  liveGroupDirectories?: () => Record<string, string>;
+}
+
+/**
+ * Per-message config snapshot with the LIVE `groupDirectories` swapped in.
+ *
+ * Why: a gateway holds its config for its whole lifetime, so ingress saw a
+ * boot-frozen map while EGRESS already read live (telegram-egress.ts
+ * `buildEgressCfg`). Reading live on both sides is what keeps intake and reply
+ * resolving a chat to the SAME cwd (#87(a) sessionKey parity) — a frozen
+ * ingress map would diverge from egress the moment settings.json changed.
+ *
+ * Free: the daemon's hot-reload loop re-reads settings.json every 30s
+ * regardless; this only adds an in-memory lookup per inbound message.
+ *
+ * ONLY `groupDirectories` goes live. `token` / `defaultCwd` / `offsetKey` /
+ * `allowedUserIds` are per-gateway identity (a legacy bot's own project + its
+ * own allowlist) and must stay as captured. Falls back to the captured map if
+ * no provider is wired or it throws (e.g. settings not loaded in a unit test).
+ */
+export function withLiveGroupDirectories<
+  T extends {
+    groupDirectories: Record<string, string>;
+    liveGroupDirectories?: () => Record<string, string>;
+  },
+>(config: T): T {
+  if (!config.liveGroupDirectories) return config;
+  try {
+    const live = config.liveGroupDirectories();
+    return live ? { ...config, groupDirectories: live } : config;
+  } catch {
+    return config;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -133,13 +174,21 @@ export interface TelegramGatewayConfig {
  * a bot's own non-empty allowedUserIds wins, otherwise the main allowlist
  * gates WHO. offsetKey = label, falling back to the positional `legacy<index>`
  * (stable across restarts as long as config order holds — give bots labels).
+ *
+ * `liveGroupDirectories` is passed straight through so a legacy gateway picks
+ * up a newly-mapped group on the same 30s hot-reload as the main one — a
+ * mapped group must win over defaultCwd identically on every gateway, else two
+ * bots would disagree about which lane owns a chat.
  */
-export function buildLegacyGatewayConfigs(tg: {
-  allowedUserIds: number[];
-  groupDirectories?: Record<string, string>;
-  respondToAllGroupMessages?: boolean;
-  legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[] }>;
-}): TelegramGatewayConfig[] {
+export function buildLegacyGatewayConfigs(
+  tg: {
+    allowedUserIds: number[];
+    groupDirectories?: Record<string, string>;
+    respondToAllGroupMessages?: boolean;
+    legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[] }>;
+  },
+  liveGroupDirectories?: () => Record<string, string>,
+): TelegramGatewayConfig[] {
   return (tg.legacyBots ?? []).map((bot, index) => ({
     token: bot.token,
     allowedUserIds: bot.allowedUserIds?.length ? bot.allowedUserIds : tg.allowedUserIds,
@@ -147,6 +196,7 @@ export function buildLegacyGatewayConfigs(tg: {
     respondToAllGroupMessages: tg.respondToAllGroupMessages,
     defaultCwd: bot.cwd,
     offsetKey: bot.label ?? `legacy${index}`,
+    liveGroupDirectories,
   }));
 }
 
@@ -777,6 +827,12 @@ export async function startTelegramGateway(
         ].filter((m): m is TelegramMessage => Boolean(m));
 
         for (const msg of incomingMessages) {
+          // Re-resolve groupDirectories from live settings for THIS message: the
+          // gateway config is captured once at boot, so without this a group
+          // added to settings.json stays invisible to ingress until a restart
+          // (while egress already reads live — see withLiveGroupDirectories).
+          const msgConfig = withLiveGroupDirectories(config);
+
           // Group trigger check (requires bot identity; done here, not in the
           // pure mapping function, so tests can exercise telegramMessageToInbound
           // without needing botUsername/botId populated).
@@ -805,7 +861,7 @@ export async function startTelegramGateway(
             // Key on the SAME lane the chat maps to (resolveGroupCwd — matches
             // both intake and egress) so /reset resets the RIGHT lane.
             const cmd = extractTelegramCommand(getMessageText(msg)) ?? "";
-            const sessionKey = workspaceKey(resolveInboundCwd(String(msg.chat.id), config));
+            const sessionKey = workspaceKey(resolveInboundCwd(String(msg.chat.id), msgConfig));
             // chatType + arg only exist here: extractTelegramCommand drops the
             // argument, and chat type never reaches the supervisor otherwise.
             const ctx = { chatType, arg: extractTelegramCommandArg(getMessageText(msg)) };
@@ -816,7 +872,7 @@ export async function startTelegramGateway(
             continue;
           }
 
-          const mapped = telegramMessageToInbound(msg, config);
+          const mapped = telegramMessageToInbound(msg, msgConfig);
           if (!mapped) continue;
 
           const { sessionKey, content, meta } = mapped;

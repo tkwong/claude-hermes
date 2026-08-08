@@ -7,6 +7,7 @@ import { claudeDir, gatewayLockFile, projectClaudeSettingsFile, restartGuardFile
 import { createRestartGuard } from "../broker/restart-guard";
 import { claimGatewayLock, releaseGatewayLock } from "../broker/gateway-lock";
 import {
+  getSettings,
   type HeartbeatConfig,
   initConfig,
   loadSettings,
@@ -1432,6 +1433,15 @@ export async function start(args: string[] = []) {
       const tgAllowed = tg.allowedUserIds;
       const tgUseBroker = tg.useBrokerSessions === true;
       const tgGroupDirs = tg.groupDirectories ?? {};
+      // A gateway holds its config for its whole lifetime, so `tgGroupDirs`
+      // above is frozen at boot — mapping a NEW group used to need a daemon
+      // restart (which kills every live lane) even though EGRESS already read
+      // it live. This provider closes that: the hot-reload loop below refreshes
+      // the settings cache every 30s, and the gateway re-reads through this on
+      // each inbound message, so ingress and egress agree on a chat's cwd
+      // (#87(a) sessionKey parity) without a restart. Costs one in-memory
+      // lookup — the settings re-read already happens regardless.
+      const tgLiveGroupDirs = () => getSettings().telegram.groupDirectories ?? {};
       // #90: real daemon-command execution on Telegram — /reset resets the
       // lane (was only a "not supported" notice), /status reports lane state,
       // /compact stays a notice (broker lanes don't use the metered compact
@@ -1471,6 +1481,7 @@ export async function start(args: string[] = []) {
               token: tgToken,
               allowedUserIds: tgAllowed,
               groupDirectories: tgGroupDirs,
+              liveGroupDirectories: tgLiveGroupDirs,
               respondToAllGroupMessages: tg.respondToAllGroupMessages,
             },
             (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
@@ -1493,7 +1504,7 @@ export async function start(args: string[] = []) {
           // token 401s inside that gateway's own poll loop and never blocks the
           // main or sibling gateways. Deleting telegram.legacyBots from
           // settings removes this whole path on the next restart.
-          buildLegacyGatewayConfigs(tg).forEach((legacyCfg) => {
+          buildLegacyGatewayConfigs(tg, tgLiveGroupDirs).forEach((legacyCfg) => {
             const label = legacyCfg.offsetKey ?? "legacy";
             // Same #79 per-token lock as the main gateway — a second
             // same-machine daemon must not double-poll a legacy token.
@@ -1816,15 +1827,30 @@ export async function start(args: string[] = []) {
       }
 
       // Telegram allowlist changed → log the change so operators can confirm
-      // it took effect immediately (#26 parity). Telegram egress uses
-      // `getSettings().telegram.allowedUserIds` at call time, so there is no
-      // per-boot cache to flush — the new allowlist is effective on the next
-      // egress/inbound check without further action.
+      // it took effect (#26 parity). EGRESS reads
+      // `getSettings().telegram.allowedUserIds` at call time, so replies are
+      // gated by the new list immediately. INGRESS still uses the allowlist
+      // captured when the gateway started, so a revoked user is still intaken
+      // (their reply is then refused by egress) until a daemon restart —
+      // logged as such rather than claimed live.
       if (
         newSettings.telegram.allowedUserIds.join(",") !==
         currentSettings.telegram.allowedUserIds.join(",")
       ) {
-        console.log(`[${ts()}] Telegram allowlist changed → new list effective immediately`);
+        console.log(
+          `[${ts()}] Telegram allowlist changed → egress effective immediately; ingress uses the boot-captured list until restart`,
+        );
+      }
+
+      // Telegram group→cwd map changed → log it. No cache to flush and no
+      // restart needed: both ingress (liveGroupDirectories provider) and egress
+      // (buildEgressCfg) resolve the map from the settings cache this loop just
+      // refreshed, so a newly-mapped group routes on the next message.
+      if (
+        JSON.stringify(newSettings.telegram.groupDirectories ?? {}) !==
+        JSON.stringify(currentSettings.telegram.groupDirectories ?? {})
+      ) {
+        console.log(`[${ts()}] Telegram groupDirectories changed → effective immediately (no restart)`);
       }
 
       if (secChanged) {
