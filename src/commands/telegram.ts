@@ -873,7 +873,16 @@ export async function startTelegramGateway(
           }
 
           const mapped = telegramMessageToInbound(msg, msgConfig);
-          if (!mapped) continue;
+          if (!mapped) {
+            // Ops visibility: a fail-closed drop of a real sender is otherwise
+            // silent, which makes onboarding a new allowlisted user blind.
+            if (fromId !== undefined && !isTelegramAllowed(fromId, config)) {
+              console.error(
+                `[Telegram] dropped message from unallowlisted user ${fromId} in chat ${msg.chat.id}`,
+              );
+            }
+            continue;
+          }
 
           const { sessionKey, content, meta } = mapped;
           const chatIdStr = meta.chat_id;
