@@ -11,8 +11,12 @@ import {
   writeOffset,
   groupTriggerReason,
   buildLegacyGatewayConfigs,
+  extractTelegramCommandArg,
+  buildTelegramPeekReply,
+  buildTelegramDaemonReply,
+  TELEGRAM_PEEK_TAIL_CHARS,
 } from "./telegram";
-import type { TelegramGatewayConfig } from "./telegram";
+import type { TelegramGatewayConfig, TelegramPeekLane, TelegramDaemonDeps } from "./telegram";
 import { resolveGroupCwd } from "./telegram-egress";
 import { workspaceKey } from "../router/session-key";
 
@@ -963,5 +967,326 @@ describe("getUpdates offset durability", () => {
     expect(forwarded).toBe(0);
     expect(calls).toEqual([{ sessionKey: workspaceKey(resolveGroupCwd("42", {})), command: "/reset" }]);
     expect(sent.some((s) => (s.text ?? "").includes("ROUTED-RESET-OK"))).toBe(true);
+  });
+
+  test("/peek is intercepted (not forwarded) and routed to onDaemonCommand", async () => {
+    const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
+    const updates = [
+      {
+        update_id: 5400,
+        message: {
+          message_id: 94,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "/peek",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+    let forwarded = 0;
+    const sendInbound = async () => {
+      forwarded++;
+      return { seq: 1, inserted: true };
+    };
+    const calls: string[] = [];
+    const onDaemonCommand = async (_sessionKey: string, command: string) => {
+      calls.push(command);
+      return "PANE-HERE";
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir, onDaemonCommand);
+    expect(forwarded).toBe(0);
+    expect(calls).toEqual(["/peek"]);
+    expect(sent.some((s) => (s.text ?? "").includes("PANE-HERE"))).toBe(true);
+  });
+
+  test("/peek passes chat type + raw argument to onDaemonCommand (privacy gate + lane selector)", async () => {
+    // The gateway is the only layer that knows chat.type and sees the raw text —
+    // extractTelegramCommand throws the argument away, so both must be handed
+    // down explicitly or the DM-only gate and `/peek <lane>` are impossible.
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      respondToAllGroupMessages: true,
+    };
+    const updates = [
+      {
+        update_id: 5500,
+        message: {
+          message_id: 95,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: -100, type: "supergroup" },
+          text: "/watch@testbot  worldquant ",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+    const ctxs: Array<{ command: string; chatType?: string; arg?: string | null }> = [];
+    const onDaemonCommand = async (
+      _sessionKey: string,
+      command: string,
+      ctx?: { chatType: string; arg: string | null },
+    ) => {
+      ctxs.push({ command, chatType: ctx?.chatType, arg: ctx?.arg });
+      return "OK";
+    };
+    await startTelegramGateway(
+      config,
+      async () => ({ seq: 1, inserted: true }),
+      undefined,
+      undefined,
+      tempDir,
+      onDaemonCommand,
+    );
+    expect(ctxs).toEqual([{ command: "/watch", chatType: "supergroup", arg: "worldquant" }]);
+  });
+});
+
+describe("/peek + /watch on Telegram (Discord parity, DM-only)", () => {
+  test("isTelegramDaemonCommand intercepts /peek and /watch (scoped + cased)", () => {
+    expect(isTelegramDaemonCommand("/peek")).toBe(true);
+    expect(isTelegramDaemonCommand("/watch")).toBe(true);
+    expect(isTelegramDaemonCommand("/Peek@testbot")).toBe(true);
+    expect(isTelegramDaemonCommand("/peek worldquant")).toBe(true);
+    // Not a prefix match — a longer word starting with the command must not intercept.
+    expect(isTelegramDaemonCommand("/peeking")).toBe(false);
+    expect(isTelegramDaemonCommand("peek")).toBe(false);
+    // Existing daemon commands keep working.
+    expect(isTelegramDaemonCommand("/reset")).toBe(true);
+    expect(isTelegramDaemonCommand("/status")).toBe(true);
+  });
+
+  test("extractTelegramCommandArg reads the lane selector without breaking command matching", () => {
+    expect(extractTelegramCommandArg("/peek worldquant")).toBe("worldquant");
+    expect(extractTelegramCommandArg("/peek@testbot worldquant")).toBe("worldquant");
+    expect(extractTelegramCommandArg("/peek   spaced   out  ")).toBe("spaced   out");
+    expect(extractTelegramCommandArg("/peek")).toBe(null);
+    expect(extractTelegramCommandArg("/peek    ")).toBe(null);
+    expect(extractTelegramCommandArg("")).toBe(null);
+  });
+
+  const lanes: TelegramPeekLane[] = [
+    { sessionKey: "workspace:aaaa1111", cwd: "/Users/b/Projects/worldquant" },
+    { sessionKey: "workspace:bbbb2222", cwd: "/Users/b/Projects/claude-hermes" },
+    { sessionKey: "workspace:cccc3333", cwd: "/Users/b/Projects/worldquant-alpha" },
+  ];
+  const panes: Record<string, string> = {
+    "workspace:aaaa1111": "WORLDQUANT-PANE",
+    "workspace:bbbb2222": "HERMES-PANE",
+    "workspace:cccc3333": "ALPHA-PANE",
+  };
+  const capturePane = (key: string) => panes[key] ?? null;
+  const listLanes = () => lanes;
+
+  test("a group chat never receives the pane — it is told to DM instead", () => {
+    for (const chatType of ["group", "supergroup", "channel"]) {
+      const reply = buildTelegramPeekReply({
+        sessionKey: "workspace:bbbb2222",
+        chatType,
+        arg: null,
+        capturePane,
+        listLanes,
+      });
+      expect(reply).not.toContain("HERMES-PANE");
+      expect(reply).not.toContain("```");
+      expect(reply.toLowerCase()).toContain("dm");
+    }
+  });
+
+  test("a group chat never receives a cross-lane pane either (parameterized form)", () => {
+    const reply = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "supergroup",
+      arg: "worldquant",
+      capturePane,
+      listLanes,
+    });
+    expect(reply).not.toContain("WORLDQUANT-PANE");
+    expect(reply).not.toContain("```");
+  });
+
+  test("a private chat gets its own lane's pane in a code fence", () => {
+    const reply = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "private",
+      arg: null,
+      capturePane,
+      listLanes,
+    });
+    expect(reply).toContain("HERMES-PANE");
+    expect(reply).toContain("```");
+  });
+
+  test("a long pane is tail-truncated to fit Telegram's 4096-char message limit", () => {
+    const long = "x".repeat(9000) + "TAIL-MARKER";
+    const reply = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "private",
+      arg: null,
+      capturePane: () => long,
+      listLanes,
+    });
+    // Keeps the END of the pane (what just happened), not the beginning.
+    expect(reply).toContain("TAIL-MARKER");
+    expect(reply).not.toContain("x".repeat(TELEGRAM_PEEK_TAIL_CHARS + 1));
+    expect(reply.length).toBeLessThan(4096);
+  });
+
+  test("no live lane / empty pane gets a friendly reply, not an empty fence", () => {
+    const missing = buildTelegramPeekReply({
+      sessionKey: "workspace:nolane",
+      chatType: "private",
+      arg: null,
+      capturePane: () => null,
+      listLanes,
+    });
+    expect(missing).not.toContain("```");
+    expect(missing.length).toBeGreaterThan(0);
+
+    const blank = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "private",
+      arg: null,
+      capturePane: () => "   \n  ",
+      listLanes,
+    });
+    expect(blank).not.toContain("```");
+  });
+
+  test("an argument panes the MATCHED lane, not the chat's own lane", () => {
+    const reply = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "private",
+      arg: "hermes",
+      capturePane,
+      listLanes,
+    });
+    expect(reply).toContain("HERMES-PANE");
+
+    const other = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "private",
+      arg: "worldquant-alpha",
+      capturePane,
+      listLanes,
+    });
+    expect(other).toContain("ALPHA-PANE");
+    expect(other).not.toContain("HERMES-PANE");
+  });
+
+  test("an argument matching nothing lists the available lanes instead of a pane", () => {
+    const reply = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "private",
+      arg: "nosuchproject",
+      capturePane,
+      listLanes,
+    });
+    expect(reply).not.toContain("```");
+    expect(reply).toContain("worldquant");
+    expect(reply).toContain("claude-hermes");
+  });
+
+  test("an ambiguous argument lists the matches instead of guessing", () => {
+    // "worldquant" is a substring of BOTH worldquant and worldquant-alpha.
+    const reply = buildTelegramPeekReply({
+      sessionKey: "workspace:bbbb2222",
+      chatType: "private",
+      arg: "worldquant",
+      capturePane,
+      listLanes,
+    });
+    expect(reply).not.toContain("WORLDQUANT-PANE");
+    expect(reply).not.toContain("ALPHA-PANE");
+    expect(reply).toContain("worldquant-alpha");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The daemon-command dispatcher. Lives here (not in start.ts, which is 86K and
+// effectively untestable) so the routing — including the pre-existing /reset,
+// /status and /compact behaviour — is covered. start.ts is a thin adapter that
+// supplies the supervisor bindings.
+// ---------------------------------------------------------------------------
+describe("buildTelegramDaemonReply — command dispatch", () => {
+  const lanes: TelegramPeekLane[] = [
+    { sessionKey: "workspace:aaaa1111", cwd: "/Users/b/Projects/worldquant" },
+  ];
+
+  function makeDeps(overrides: Partial<TelegramDaemonDeps> = {}): TelegramDaemonDeps {
+    return {
+      resetLane: async () => {},
+      getLaneState: () => null,
+      capturePane: () => "PANE-TEXT",
+      listLanes: () => lanes,
+      ...overrides,
+    };
+  }
+
+  const dmCtx = { chatType: "private", arg: null };
+
+  test("/reset resets the lane and confirms", async () => {
+    const reset: string[] = [];
+    const reply = await buildTelegramDaemonReply(
+      "workspace:aaaa1111",
+      "/reset",
+      dmCtx,
+      makeDeps({ resetLane: async (k) => { reset.push(k); } }),
+    );
+    expect(reset).toEqual(["workspace:aaaa1111"]);
+    expect(reply).toContain("reset");
+  });
+
+  test("/status reports the lane state, or says there is no lane", async () => {
+    const live = await buildTelegramDaemonReply(
+      "workspace:aaaa1111",
+      "/status",
+      dmCtx,
+      makeDeps({ getLaneState: () => "idle" }),
+    );
+    expect(live).toContain("idle");
+    expect(live).toContain("workspace:aa");
+
+    const none = await buildTelegramDaemonReply("workspace:zzzz", "/status", dmCtx, makeDeps());
+    expect(none).toContain("No active lane");
+  });
+
+  test("/compact still returns the not-wired notice", async () => {
+    const reply = await buildTelegramDaemonReply("workspace:aaaa1111", "/compact", dmCtx, makeDeps());
+    expect(reply).toContain("/compact");
+    expect(reply).not.toContain("PANE-TEXT");
+  });
+
+  test("/peek and /watch both return the pane in a DM", async () => {
+    for (const cmd of ["/peek", "/watch"]) {
+      const reply = await buildTelegramDaemonReply("workspace:aaaa1111", cmd, dmCtx, makeDeps());
+      expect(reply).toContain("PANE-TEXT");
+      expect(reply).toContain("```");
+    }
+  });
+
+  test("/peek in a group refuses instead of leaking the pane, and never captures", async () => {
+    let captured = 0;
+    const reply = await buildTelegramDaemonReply(
+      "workspace:aaaa1111",
+      "/peek",
+      { chatType: "supergroup", arg: null },
+      makeDeps({ capturePane: () => { captured++; return "PANE-TEXT"; } }),
+    );
+    expect(reply).not.toContain("PANE-TEXT");
+    expect(reply.toLowerCase()).toContain("dm");
+    expect(captured).toBe(0);
+  });
+
+  test("/peek <lane> selects by argument", async () => {
+    const reply = await buildTelegramDaemonReply(
+      "workspace:other",
+      "/peek",
+      { chatType: "private", arg: "worldquant" },
+      makeDeps({ capturePane: (k) => (k === "workspace:aaaa1111" ? "WQ-PANE" : null) }),
+    );
+    expect(reply).toContain("WQ-PANE");
   });
 });

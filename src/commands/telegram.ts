@@ -269,24 +269,162 @@ function extractTelegramCommand(text: string): string | null {
 }
 
 /**
+ * Everything after the leading command token, trimmed — the `<lane>` selector of
+ * `/peek <lane>`. Kept SEPARATE from extractTelegramCommand, which deliberately
+ * throws the rest of the line away (first token only, @bot stripped, lowercased)
+ * so that command matching stays exact.
+ */
+export function extractTelegramCommandArg(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const rest = trimmed.slice(trimmed.split(/\s+/, 1)[0].length).trim();
+  return rest.length > 0 ? rest : null;
+}
+
+/**
  * Daemon-control slash-commands. On Discord these are native slash-command
  * INTERACTIONS handled daemon-side (resetLane / compactCurrentSession / lane
- * status). Telegram delivers them as plain text, and the pure gateway has no
- * broker handle — so for now they are intercepted and answered with a truthful
- * "Discord-only" notice rather than forwarded to the model as a <command-name>
- * prompt it can only pretend to satisfy (#90). Wiring the real actions needs the
- * broker supervisor, which lives in start.ts.
+ * status / peek). Telegram delivers them as plain text, so they are intercepted
+ * here and executed against the broker supervisor via the gateway's
+ * onDaemonCommand hook rather than forwarded to the model as a <command-name>
+ * prompt it can only pretend to satisfy (#90).
  */
-const TELEGRAM_DAEMON_COMMANDS = new Set(["/reset", "/compact", "/status"]);
+const TELEGRAM_DAEMON_COMMANDS = new Set(["/reset", "/compact", "/status", "/peek", "/watch"]);
 
 /** The reply sent when a daemon-control command is intercepted (#90). */
 export const TELEGRAM_DAEMON_COMMAND_NOTICE =
   "The /reset, /compact and /status commands aren't supported on Telegram yet — use Discord for those for now.";
 
-/** True if `text`'s leading token is a daemon-control command (/reset /compact /status). */
+/** True if `text`'s leading token is a daemon-control command (/reset /compact /status /peek /watch). */
 export function isTelegramDaemonCommand(text: string): boolean {
   const cmd = extractTelegramCommand(text);
   return cmd !== null && TELEGRAM_DAEMON_COMMANDS.has(cmd);
+}
+
+// ---------------------------------------------------------------------------
+// /peek + /watch — a snapshot of a lane's tmux pane, Telegram edition.
+//
+// Discord hides the pane behind an EPHEMERAL interaction reply (flags 64) —
+// only the invoker sees it, which is what makes #89 (a raw pane can echo env
+// vars / secrets) tolerable. Telegram has no ephemeral: a pane posted in a group
+// is a terminal dump shown to every member, permanently, in the chat log. So the
+// gate here is hard — the pane is emitted ONLY in a private chat, for both the
+// bare and the `<lane>` form (a cross-lane pane is the more sensitive of the two).
+// ---------------------------------------------------------------------------
+
+/** A lane the supervisor knows about, as far as /peek is concerned. */
+export interface TelegramPeekLane {
+  sessionKey: string;
+  cwd: string;
+}
+
+export interface TelegramPeekInput {
+  /** The lane this chat maps to — used by the no-argument form. */
+  sessionKey: string;
+  /** Telegram chat.type; only "private" may receive a pane. */
+  chatType: string;
+  /** The `<lane>` selector, or null for "this chat's lane". */
+  arg: string | null;
+  capturePane: (sessionKey: string) => string | null;
+  listLanes: () => TelegramPeekLane[];
+}
+
+/**
+ * Pane tail kept. Telegram caps a message at 4096 chars; this leaves room for
+ * the code fence, the header line and a multi-byte-safe margin.
+ */
+export const TELEGRAM_PEEK_TAIL_CHARS = 3600;
+
+/** Refusal sent when /peek is used anywhere other than a private chat. */
+export const TELEGRAM_PEEK_GROUP_NOTICE =
+  "🔒 /peek only works in a DM — a terminal pane can echo secrets, and Telegram groups have no ephemeral replies. Message me directly and run it there.";
+
+/** Cap on lanes listed back, so an ambiguous /peek can't blow the 4096 limit. */
+const TELEGRAM_PEEK_LANE_LIST_MAX = 20;
+
+function formatLaneList(lanes: TelegramPeekLane[], header: string): string {
+  const shown = lanes.slice(0, TELEGRAM_PEEK_LANE_LIST_MAX);
+  const lines = shown.map((l) => `• ${l.cwd}  (${l.sessionKey.slice(0, 12)})`);
+  const more = lanes.length > shown.length ? `\n…and ${lanes.length - shown.length} more` : "";
+  return `${header}\n${lines.join("\n")}${more}`;
+}
+
+/**
+ * Build the reply for /peek + /watch. Pure: the supervisor is injected, so the
+ * privacy gate and the selector logic are testable without a broker or a tmux.
+ */
+export function buildTelegramPeekReply(input: TelegramPeekInput): string {
+  // Privacy gate FIRST — before any capture, so a group can't even race a pane.
+  if (input.chatType !== "private") return TELEGRAM_PEEK_GROUP_NOTICE;
+
+  let target = input.sessionKey;
+  if (input.arg) {
+    const q = input.arg.toLowerCase();
+    const lanes = input.listLanes();
+    const matches = lanes.filter(
+      (l) => l.cwd.toLowerCase().includes(q) || l.sessionKey.toLowerCase().startsWith(q),
+    );
+    if (matches.length === 0) {
+      return lanes.length === 0
+        ? `No lane matches "${input.arg}" — no lanes are running right now.`
+        : formatLaneList(lanes, `No lane matches "${input.arg}". Available lanes:`);
+    }
+    if (matches.length > 1) {
+      return formatLaneList(matches, `"${input.arg}" matches ${matches.length} lanes — be more specific:`);
+    }
+    target = matches[0].sessionKey;
+  }
+
+  const pane = input.capturePane(target);
+  if (!pane || pane.trim().length === 0) {
+    return input.arg
+      ? `Lane \`${target.slice(0, 12)}\` has no live pane to show yet.`
+      : "No live lane for this chat yet — send me something first and it'll spin one up.";
+  }
+
+  return "```\n" + pane.slice(-TELEGRAM_PEEK_TAIL_CHARS) + "\n```";
+}
+
+/** Supervisor capabilities the daemon-command dispatcher needs, injected. */
+export interface TelegramDaemonDeps {
+  resetLane: (sessionKey: string) => Promise<void>;
+  /** Lane state string, or null when the chat has no lane yet. */
+  getLaneState: (sessionKey: string) => string | null;
+  capturePane: (sessionKey: string) => string | null;
+  listLanes: () => TelegramPeekLane[];
+}
+
+/**
+ * Route an intercepted daemon-control command to its reply (#90).
+ *
+ * Lives here rather than in start.ts so the routing is testable — start.ts only
+ * binds the supervisor. Unknown commands fall through to the /compact notice,
+ * matching the behaviour this replaced.
+ */
+export async function buildTelegramDaemonReply(
+  sessionKey: string,
+  command: string,
+  ctx: { chatType: string; arg: string | null },
+  deps: TelegramDaemonDeps,
+): Promise<string> {
+  if (command === "/reset") {
+    await deps.resetLane(sessionKey);
+    return "🔄 Broker lane reset — next turn starts a fresh conversation.";
+  }
+  if (command === "/status") {
+    const state = deps.getLaneState(sessionKey);
+    return state ? `Lane \`${sessionKey.slice(0, 12)}\`: ${state}` : "No active lane for this chat yet.";
+  }
+  if (command === "/peek" || command === "/watch") {
+    return buildTelegramPeekReply({
+      sessionKey,
+      chatType: ctx.chatType,
+      arg: ctx.arg,
+      capturePane: deps.capturePane,
+      listLanes: deps.listLanes,
+    });
+  }
+  return "ℹ️ /compact isn't wired for Telegram broker lanes yet — use /reset to start fresh.";
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +678,14 @@ export async function startTelegramGateway(
   // #90: real daemon-command execution. Given the chat's lane sessionKey + the
   // command (e.g. "/reset"), returns the reply text. When omitted (tests / no
   // supervisor) the intercept falls back to the static "not supported" notice.
-  onDaemonCommand?: (sessionKey: string, command: string) => Promise<string>,
+  // `ctx` carries what only this layer knows: the chat type (the /peek privacy
+  // gate needs it — Telegram has no ephemeral reply) and the raw argument
+  // (extractTelegramCommand deliberately throws it away).
+  onDaemonCommand?: (
+    sessionKey: string,
+    command: string,
+    ctx: { chatType: string; arg: string | null },
+  ) => Promise<string>,
 ): Promise<void> {
   const workCwd = cwd ?? process.cwd();
 
@@ -661,8 +806,11 @@ export async function startTelegramGateway(
             // both intake and egress) so /reset resets the RIGHT lane.
             const cmd = extractTelegramCommand(getMessageText(msg)) ?? "";
             const sessionKey = workspaceKey(resolveInboundCwd(String(msg.chat.id), config));
+            // chatType + arg only exist here: extractTelegramCommand drops the
+            // argument, and chat type never reaches the supervisor otherwise.
+            const ctx = { chatType, arg: extractTelegramCommandArg(getMessageText(msg)) };
             const reply = onDaemonCommand
-              ? await onDaemonCommand(sessionKey, cmd).catch(() => TELEGRAM_DAEMON_COMMAND_NOTICE)
+              ? await onDaemonCommand(sessionKey, cmd, ctx).catch(() => TELEGRAM_DAEMON_COMMAND_NOTICE)
               : TELEGRAM_DAEMON_COMMAND_NOTICE;
             await sendMessage(config.token, msg.chat.id, reply, msg.message_thread_id).catch(() => {});
             continue;

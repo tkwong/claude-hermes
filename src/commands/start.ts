@@ -816,7 +816,8 @@ export async function start(args: string[] = []) {
       clearTelegramStatus,
       telegramFeedTransport,
     } = await import("./telegram-egress");
-    const { startTelegramGateway, buildLegacyGatewayConfigs } = await import("./telegram");
+    const { startTelegramGateway, buildLegacyGatewayConfigs, buildTelegramDaemonReply } =
+      await import("./telegram");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
     // high-effort) turn. Started on inbound delivery, refreshed every 8s (Discord
@@ -1437,19 +1438,21 @@ export async function start(args: string[] = []) {
       // path). Keyed on the chat's own lane sessionKey inside the gateway.
       // Shared by the main gateway and every legacy gateway (the gateway
       // resolves the RIGHT lane per chat, including a legacy bot's defaultCwd).
-      const tgDaemonCommand = async (sessionKey: string, command: string): Promise<string> => {
-        if (command === "/reset") {
-          await supervisor.resetLane(sessionKey);
-          return "🔄 Broker lane reset — next turn starts a fresh conversation.";
-        }
-        if (command === "/status") {
-          const entry = supervisor.get(sessionKey);
-          return entry
-            ? `Lane \`${sessionKey.slice(0, 12)}\`: ${entry.state}`
-            : "No active lane for this chat yet.";
-        }
-        return "ℹ️ /compact isn't wired for Telegram broker lanes yet — use /reset to start fresh.";
-      };
+      // /peek + /watch mirror the Discord commands, minus the ephemeral reply
+      // Telegram doesn't have — so buildTelegramDaemonReply refuses outside a DM
+      // rather than dumping a terminal pane into a group (#89). Routing lives in
+      // telegram.ts where it is testable; this only binds the supervisor.
+      const tgDaemonCommand = async (
+        sessionKey: string,
+        command: string,
+        ctx: { chatType: string; arg: string | null },
+      ): Promise<string> =>
+        buildTelegramDaemonReply(sessionKey, command, ctx, {
+          resetLane: (key) => supervisor.resetLane(key),
+          getLaneState: (key) => supervisor.get(key)?.state ?? null,
+          capturePane: (key) => supervisor.capturePane(key),
+          listLanes: () => supervisor.list().map((e) => ({ sessionKey: e.sessionKey, cwd: e.cwd })),
+        });
       if (tgToken && tgUseBroker) {
         // #79: refuse a second getUpdates long-poll on the same bot token from a
         // different-cwd daemon (Telegram 409s / the two daemons steal each
