@@ -98,7 +98,14 @@ export function getBrokerIpc(): BrokerIpc | null {
   return brokerIpc;
 }
 
-const RATE_LIMIT_PATTERN = /you.ve hit your limit|out of extra usage/i;
+// Widened 2026-08-07: the original two phrases only matched Anthropic's DIRECT
+// OAuth wording. Since the laneApi/cliproxy flip the upstream 429 reads
+// "API Error: Request rejected (429) · All credentials for model <m> are cooling
+// down via provider claude", which matched nothing — so the configured fallback
+// model never fired on the exact outage it exists for. Alternatives are kept
+// error-shaped (not a bare \b429\b) so ordinary transcript text can't trip them.
+const RATE_LIMIT_PATTERN =
+  /you.ve hit your limit|out of extra usage|are cooling down|request rejected \(429\)|rate[_ -]?limit(?:_error|ed)?\b|overloaded_error|too many requests|quota (?:exceeded|exhausted)/i;
 
 // Serial queue — prevents concurrent --resume on the same session
 // Global queue for non-thread messages (backward compatible)
@@ -193,7 +200,7 @@ export function _enqueueForTest<T>(
   return enqueue(fn, threadId, source);
 }
 
-function extractRateLimitMessage(stdout: string, stderr: string): string | null {
+export function extractRateLimitMessage(stdout: string, stderr: string): string | null {
   const candidates = [stdout, stderr];
   for (const text of candidates) {
     const trimmed = text.trim();
