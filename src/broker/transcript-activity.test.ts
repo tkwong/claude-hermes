@@ -85,6 +85,35 @@ test("parsePaneStatus: dot spinner variant matches (live pane shape)", () => {
   );
 });
 
+test("parsePaneStatus: MULTI-WORD verb (compaction) is busy, not idle", () => {
+  // Claude Code's compaction status is two words. A single-word-only capture
+  // read this pane as IDLE, so a compacting lane showed no activity at all —
+  // the user saw a bare "typing…" dot for the whole compaction.
+  const pane = [
+    "✳ Compacting conversation… (2m 4s · esc to interrupt)",
+    "❯ ",
+  ].join("\n");
+  expect(parsePaneStatus(pane)).toBe(
+    "✶ Compacting conversation… (2m 4s · esc to interrupt)",
+  );
+});
+
+test("parsePaneStatus: multi-word verb still requires the spinner anchor (#82)", () => {
+  const pane = [
+    "the log line read Compacting conversation… (2m 4s) right before it died",
+    "❯ ",
+  ].join("\n");
+  expect(parsePaneStatus(pane)).toBeNull();
+});
+
+test("parsePaneStatus: multi-word verb stops at the ellipsis, not at prose", () => {
+  // Only lowercase continuation words belong to the verb phrase; the capture
+  // must not run past the ellipsis into the parenthetical.
+  expect(parsePaneStatus("✶ Running background tasks… (17s)")).toBe(
+    "✶ Running background tasks… (17s)",
+  );
+});
+
 test("parsePaneStatus: subagent running >1h (Nh Nm form) stays in the tree (#82)", () => {
   const pane = [
     "✶ Cogitating… (1h 2m · ↓ 4.9k tokens)",

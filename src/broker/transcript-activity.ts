@@ -29,10 +29,16 @@ export function parsePaneStatus(paneText: string): string | null {
   //   ✶ Cogitating… (1m 17s · ↓ 4.9k tokens)
   //   ✻ Pondering... (4s)
   //   · Boogieing… (44s · thinking some more)
+  //   ✳ Compacting conversation… (2m 4s · esc to interrupt)
   // ANCHORED to a spinner glyph at line start (#82): without the anchor, any
   // "Word… (parenthetical)" in claude's own streamed prose below the real
   // status line would win the last-match scan and get posted as bogus status.
-  const statusRe = /^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z][a-zA-Z]+)(?:…|\.\.\.)\s*\(([^)]*)\)/;
+  // The verb may be a PHRASE ("Compacting conversation"): a single-word-only
+  // capture read a compacting lane as idle, so the channel showed no activity
+  // for the whole compaction. Continuation words are lowercase and bounded to
+  // keep the nested quantifier cheap.
+  const statusRe =
+    /^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z][a-zA-Z]+(?:\s+[a-z]+){0,3})(?:…|\.\.\.)\s*\(([^)]*)\)/;
 
   // Take the LAST matching line (closest to input box = live one).
   let statusLine: string | null = null;
