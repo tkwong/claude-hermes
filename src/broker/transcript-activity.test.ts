@@ -245,6 +245,61 @@ test("parseContextPct: empty pane → null", () => {
   expect(parseContextPct("")).toBeNull();
 });
 
+// The SECOND footer wording. Captured from five LIVE lanes on 2026-08-11 — every
+// one of them renders `NN% until auto-compact` on its own trailing line, and NOT
+// `NN% context used`. Missing this form is why the context-relief cycle (spec
+// 2026-08-05) had never once fired: parseContextPct returned null forever, so the
+// trigger's contextPct gate could never be met. It counts DOWN (remaining), so the
+// used percentage is 100 − N.
+
+test("parseContextPct: the 'N% until auto-compact' footer form parses as 100−N", () => {
+  const pane = [
+    "  一段普通嘅回覆文字。",
+    "✻ Cooked for 11m 17s",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "❯ ",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+    "                                                         2% until auto-compact",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBe(98);
+});
+
+test("parseContextPct: '0% until auto-compact' (live fixture) → 100", () => {
+  const pane = [
+    "❯ ",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+    "                                                         0% until auto-compact",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBe(100);
+});
+
+test("parseContextPct: '12% until auto-compact' (live fixture) → 88", () => {
+  const pane = [
+    "❯ ",
+    "                                                        12% until auto-compact",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBe(88);
+});
+
+test("parseContextPct: an out-of-range auto-compact render (>100) is rejected → null", () => {
+  expect(parseContextPct("❯ \n  999% until auto-compact")).toBeNull();
+});
+
+test("parseContextPct: the auto-compact wording in CHAT PROSE above the tail is ignored", () => {
+  const pane = [
+    "  我頭先講過 2% until auto-compact 呢個字眼只係例子。",
+    "  more chat",
+    "  more chat",
+    "  more chat",
+    "  more chat",
+    "  more chat",
+    "❯ ",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+  ].join("\n");
+  expect(parseContextPct(pane)).toBeNull();
+});
+
 // ── paneUpstreamBlock (lane-level failover, task B 2026-08-09) ────────────────
 // An upstream-blocked lane renders NO spinner, so parsePaneStatus says idle and
 // the reply-SLA recycles it — which cannot fix a 429 or an expired token, so the

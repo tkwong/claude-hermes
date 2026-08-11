@@ -79,12 +79,21 @@ export function parsePaneStatus(paneText: string): string | null {
  *  chat prose from ever reading as the footer. */
 const CONTEXT_PCT_TAIL_LINES = 5;
 
+/** The two wordings Claude Code uses for the context footer. `NN% context used`
+ *  counts UP (used); `NN% until auto-compact` counts DOWN (remaining) and must be
+ *  inverted. Both were captured from live lane panes — the auto-compact form on
+ *  2026-08-11 (5/5 lanes rendered it, none rendered "context used"), which is why
+ *  the context-relief cycle had never fired: matching only the first wording made
+ *  parseContextPct return null forever, so its contextPct gate was unreachable. */
+const CONTEXT_PCT_RE = /(\d{1,3})%\s*(context used|until auto-compact)/;
+
 /**
- * Parse the Claude Code footer's "NN% context used" indicator from a captured
- * tmux pane (context-relief spec 2026-08-05). The footer only renders the
- * percentage when context is high — absence is normal and returns null (the
- * caller must skip, never assume 0). An out-of-range render (>100) is rejected
- * as noise. Pure function — no I/O.
+ * Parse the Claude Code footer's context indicator from a captured tmux pane
+ * (context-relief spec 2026-08-05) and return the percentage **used**. The footer
+ * only renders once context is high — absence is normal and returns null (the
+ * caller must skip, never assume 0). An out-of-range render (used >100, or a
+ * remaining figure >100 that would invert to a negative) is rejected as noise.
+ * Pure function — no I/O.
  */
 export function parseContextPct(paneText: string): number | null {
   const tail = paneText
@@ -93,10 +102,13 @@ export function parseContextPct(paneText: string): number | null {
     .slice(-CONTEXT_PCT_TAIL_LINES);
   let pct: number | null = null;
   for (const line of tail) {
-    const m = line.match(/(\d{1,3})%\s*context used/);
-    if (m) pct = Number.parseInt(m[1], 10); // last match wins (closest to the footer)
+    const m = line.match(CONTEXT_PCT_RE);
+    if (!m) continue;
+    const n = Number.parseInt(m[1], 10);
+    // last match wins (closest to the footer)
+    pct = m[2] === "context used" ? n : 100 - n;
   }
-  if (pct === null || pct > 100) return null;
+  if (pct === null || pct > 100 || pct < 0) return null;
   return pct;
 }
 
