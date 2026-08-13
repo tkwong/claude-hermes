@@ -13,6 +13,7 @@ import {
   brokerReply,
   buildSelectorButtons,
   clearChatRedirect,
+  COMMAND_NOTICES,
   disableButtonRows,
   makeStatusPoster,
   maybeRedirectThreadedTurn,
@@ -1023,5 +1024,39 @@ describe("threadTaskFrameLine — threads-as-tasks prompt frame", () => {
     trackKnownThread("TT-4", "TT-PARENT", "keep me");
     trackKnownThread("TT-4", "TT-PARENT");
     expect(threadTaskFrameLine("TT-4")).toBe("[Thread task: keep me]");
+  });
+});
+
+// Language: the operator-facing slash-command replies follow the broker's
+// bilingual house style — a Cantonese head, then " / " and a short English tail
+// — the same shape as the in-channel notices in src/broker/sessions.ts. Before
+// this, /reset, /recycle and /compact answered in bare English while the
+// context-relief notices right beside them spoke Cantonese.
+describe("COMMAND_NOTICES — bilingual house style", () => {
+  const rendered = (): string[] =>
+    Object.values(COMMAND_NOTICES).map((v) => (typeof v === "function" ? v("workspace:abcdef123456") : v));
+
+  test("every notice carries a Cantonese head and an English tail", () => {
+    const notices = rendered();
+    expect(notices).toHaveLength(6);
+    for (const notice of notices) {
+      const sep = notice.indexOf(" / ");
+      expect(sep).toBeGreaterThan(0);
+      expect(notice.slice(0, sep)).toMatch(/[一-鿿]/);
+      expect(notice.slice(sep + 3).trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  test("each notice keeps its leading status emoji", () => {
+    expect(COMMAND_NOTICES.resetBroker.startsWith("🔄")).toBe(true);
+    expect(COMMAND_NOTICES.resetGlobal.startsWith("🔄")).toBe(true);
+    expect(COMMAND_NOTICES.recycleNoLane("workspace:abcdef123456").startsWith("♻️")).toBe(true);
+    expect(COMMAND_NOTICES.recycled.startsWith("♻️")).toBe(true);
+    expect(COMMAND_NOTICES.recycleNonBroker.startsWith("ℹ️")).toBe(true);
+    expect(COMMAND_NOTICES.compacting.startsWith("⏳")).toBe(true);
+  });
+
+  test("recycleNoLane still surfaces the truncated session key", () => {
+    expect(COMMAND_NOTICES.recycleNoLane("workspace:abcdef123456")).toContain("`workspace:ab`");
   });
 });

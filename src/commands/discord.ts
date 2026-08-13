@@ -2034,6 +2034,22 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
 
 // --- Interaction handler (slash commands + button acks) ---
 
+/**
+ * Operator-facing slash-command replies. Lifted out of the (unexported)
+ * interaction handler so tests can pin the wording. House style matches the
+ * broker's in-channel notices in src/broker/sessions.ts: emoji + Cantonese,
+ * then " / " and a short English tail.
+ */
+export const COMMAND_NOTICES = {
+  resetBroker: "🔄 條 lane reset 咗,下一個 turn 開新對話 / broker lane reset (fresh conversation next turn)",
+  resetGlobal: "🔄 成個 session reset 咗,下一條 message 由頭開始 / global session reset",
+  recycleNoLane: (sessionKey: string) =>
+    `♻️ 呢個 channel 冇 active lane (session key \`${sessionKey.slice(0, 12)}\`) / no active lane`,
+  recycled: "♻️ 條 lane recycle 咗,breaker 清咗,開緊新 session / lane recycled (breaker cleared)",
+  recycleNonBroker: "ℹ️ /recycle 淨係喺 broker mode 先有用 (useBrokerSessions=true) / broker mode only",
+  compacting: "⏳ Compacting 緊個 session… / compacting",
+} as const;
+
 async function handleInteractionCreate(token: string, interaction: DiscordInteraction): Promise<void> {
   const config = getSettings().discord;
   const actorId = interaction.member?.user?.id ?? interaction.user?.id;
@@ -2065,12 +2081,12 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           : workspaceKey(resetCwd);
         await brokerSupervisor.resetLane(sessionKey);
         await respondToInteraction(interaction, {
-          content: "🔄 Broker lane reset — next turn starts a fresh conversation.",
+          content: COMMAND_NOTICES.resetBroker,
         });
       } else {
         await resetSession(resetCwd);
         await respondToInteraction(interaction, {
-          content: "Global session reset. Next message starts fresh.",
+          content: COMMAND_NOTICES.resetGlobal,
         });
       }
       return;
@@ -2088,24 +2104,24 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         const entry = brokerSupervisor.get(sessionKey);
         if (!entry) {
           await respondToInteraction(interaction, {
-            content: `♻️ No active lane for this channel (session key \`${sessionKey.slice(0, 12)}\`).`,
+            content: COMMAND_NOTICES.recycleNoLane(sessionKey),
           });
           return;
         }
         await brokerSupervisor.recycleSession(sessionKey, "operator /recycle", true);
         await respondToInteraction(interaction, {
-          content: `♻️ Lane recycled — breaker cleared, fresh session starting.`,
+          content: COMMAND_NOTICES.recycled,
         });
       } else {
         await respondToInteraction(interaction, {
-          content: "ℹ️ /recycle only applies in broker mode (useBrokerSessions=true).",
+          content: COMMAND_NOTICES.recycleNonBroker,
         });
       }
       return;
     }
 
     if (interaction.data.name === "compact") {
-      await respondToInteraction(interaction, { content: "⏳ Compacting session..." });
+      await respondToInteraction(interaction, { content: COMMAND_NOTICES.compacting });
       const channelId = interaction.channel_id;
       const sink = channelId
         ? createDiscordStatusSink({

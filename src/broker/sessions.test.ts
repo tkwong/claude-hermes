@@ -2472,6 +2472,9 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(h.injects[0].content).toContain("[Context relief]");
     expect(h.injects[0].content).toContain("93%");
     expect(h.statuses.some((s) => s.includes("♻️") && s.includes("93%"))).toBe(true);
+    // House style: Cantonese head, then " / " and a short English tail — the
+    // notice must read the same language as the distill prompt it announces.
+    expect(h.statuses.some((s) => s.includes("♻️") && s.includes(" / "))).toBe(true);
     expect(h.sup.get("workspace:cr")!.relief).toEqual({ phase: "distill", seq: 42, startedAt: clock });
     expect(h.sup.get("workspace:cr")!.reliefLastAt).toBe(clock);
 
@@ -2489,6 +2492,7 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(entry.freshSessionId).toBeDefined();
     expect(entry.freshSessionId).not.toBe(sessionUuidFor("workspace:cr"));
     expect(h.statuses.some((s) => s.includes("✅"))).toBe(true);
+    expect(h.statuses.some((s) => s.includes("✅") && s.includes(" / "))).toBe(true);
 
     // Min-gap: conditions all green again, but inside minGapMs → no new inject.
     answered = false;

@@ -1909,7 +1909,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           resetLane(entry.sessionKey, "context-relief reset")
             .then(() => {
               try {
-                onStatus?.(entry.sessionKey, "✅ fresh session ready(舊對話已 distill 落 memory)");
+                onStatus?.(
+                  entry.sessionKey,
+                  "✅ 開咗新 session,舊對話已經 distill 落 memory / fresh session ready",
+                );
               } catch {
                 /* never crash the sweep */
               }
@@ -1974,7 +1977,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         if (cur.relief?.startedAt === startedAt) cur.relief.seq = res.seq;
         cur.reliefLastAt = startedAt;
         try {
-          onStatus?.(cur.sessionKey, `♻️ context ${pct}% + idle — 收埋重點,開新 session`);
+          onStatus?.(
+            cur.sessionKey,
+            `♻️ context ${pct}% + idle — 收埋重點,開新 session / distilling then resetting`,
+          );
         } catch {
           /* never crash the sweep */
         }
