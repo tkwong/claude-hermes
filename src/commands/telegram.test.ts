@@ -15,9 +15,17 @@ import {
   extractTelegramCommandArg,
   buildTelegramPeekReply,
   buildTelegramDaemonReply,
+  telegramFileDescriptors,
+  describeTelegramAttachment,
+  telegramAttachmentExt,
   TELEGRAM_PEEK_TAIL_CHARS,
 } from "./telegram";
-import type { TelegramGatewayConfig, TelegramPeekLane, TelegramDaemonDeps } from "./telegram";
+import type {
+  TelegramGatewayConfig,
+  TelegramPeekLane,
+  TelegramDaemonDeps,
+  TelegramMessage,
+} from "./telegram";
 import { resolveGroupCwd } from "./telegram-egress";
 import { workspaceKey } from "../router/session-key";
 
@@ -1464,5 +1472,233 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
       makeDeps({ capturePane: (k) => (k === "workspace:aaaa1111" ? "WQ-PANE" : null) }),
     );
     expect(reply).toContain("WQ-PANE");
+  });
+});
+
+describe("telegram attachment ingress — telegramFileDescriptors", () => {
+  const base = (extra: Partial<TelegramMessage>): TelegramMessage => ({
+    message_id: 7,
+    chat: { id: 42, type: "private" },
+    from: { id: 42, username: "u", first_name: "u" },
+    ...extra,
+  });
+
+  test("a plain text message yields no descriptors", () => {
+    expect(telegramFileDescriptors(base({ text: "hi" }))).toEqual([]);
+  });
+
+  test("an empty photo array yields no descriptors", () => {
+    expect(telegramFileDescriptors(base({ photo: [] }))).toEqual([]);
+  });
+
+  test("photo picks the LAST (largest) size variant, not the first", () => {
+    const descriptors = telegramFileDescriptors(
+      base({
+        photo: [
+          { file_id: "small", file_size: 1_000, width: 90, height: 90 },
+          { file_id: "medium", file_size: 20_000, width: 320, height: 320 },
+          { file_id: "large", file_size: 90_000, width: 1280, height: 1280 },
+        ],
+      }),
+    );
+    expect(descriptors).toHaveLength(1);
+    expect(descriptors[0]?.fileId).toBe("large");
+    expect(descriptors[0]?.kind).toBe("photo");
+    expect(descriptors[0]?.fileSize).toBe(90_000);
+  });
+
+  test("a document carries file_name / mime_type / file_size through", () => {
+    const [d] = telegramFileDescriptors(
+      base({
+        document: {
+          file_id: "doc1",
+          file_name: "report.pdf",
+          mime_type: "application/pdf",
+          file_size: 4_096,
+        },
+      }),
+    );
+    expect(d).toEqual({
+      fileId: "doc1",
+      kind: "document",
+      fileName: "report.pdf",
+      mimeType: "application/pdf",
+      fileSize: 4_096,
+    });
+  });
+
+  test("every single-object attachment kind is recognised", () => {
+    // Written out rather than looped: a computed key of union type infers an
+    // index signature, which will not assign to Partial<TelegramMessage>.
+    expect(telegramFileDescriptors(base({ voice: { file_id: "a" } }))[0]?.kind).toBe("voice");
+    expect(telegramFileDescriptors(base({ video: { file_id: "a" } }))[0]?.kind).toBe("video");
+    expect(telegramFileDescriptors(base({ audio: { file_id: "a" } }))[0]?.kind).toBe("audio");
+    expect(telegramFileDescriptors(base({ video_note: { file_id: "a" } }))[0]?.kind).toBe(
+      "video_note",
+    );
+    expect(telegramFileDescriptors(base({ animation: { file_id: "a" } }))[0]?.kind).toBe(
+      "animation",
+    );
+    expect(telegramFileDescriptors(base({ sticker: { file_id: "a" } }))[0]?.kind).toBe("sticker");
+  });
+
+  test("multiple attachments come back in a stable order, photo first", () => {
+    const descriptors = telegramFileDescriptors(
+      base({
+        photo: [{ file_id: "p1" }],
+        document: { file_id: "d1" },
+        voice: { file_id: "v1" },
+      }),
+    );
+    expect(descriptors.map((d) => d.kind)).toEqual(["photo", "document", "voice"]);
+  });
+
+  test("an attachment with no file_id is skipped rather than crashing", () => {
+    expect(
+      telegramFileDescriptors(base({ document: { file_id: "" }, photo: [{ file_id: "" }] })),
+    ).toEqual([]);
+  });
+});
+
+describe("telegram attachment ingress — describeTelegramAttachment", () => {
+  test("a photo tells the lane to actually look at the image", () => {
+    expect(describeTelegramAttachment({ fileId: "p", kind: "photo" })).toBe(
+      "The user attached an image. Inspect this image file directly before answering.",
+    );
+  });
+
+  test("a document names the original filename when Telegram sent one", () => {
+    expect(
+      describeTelegramAttachment({ fileId: "d", kind: "document", fileName: "report.pdf" }),
+    ).toBe("The user attached a document (report.pdf).");
+  });
+
+  test("a filename-less attachment omits the parenthetical", () => {
+    expect(describeTelegramAttachment({ fileId: "v", kind: "voice" })).toBe(
+      "The user attached a voice.",
+    );
+  });
+
+  test("video_note reads as words, not an identifier", () => {
+    expect(describeTelegramAttachment({ fileId: "n", kind: "video_note" })).toBe(
+      "The user attached a video note.",
+    );
+  });
+});
+
+describe("telegram attachment ingress — telegramAttachmentExt", () => {
+  test("the original filename's extension wins over Telegram's file_path", () => {
+    expect(
+      telegramAttachmentExt(
+        { fileId: "d", kind: "document", fileName: "report.pdf" },
+        "documents/file_9.bin",
+      ),
+    ).toBe(".pdf");
+  });
+
+  test("with no filename it falls back to the file_path extension", () => {
+    expect(telegramAttachmentExt({ fileId: "d", kind: "document" }, "documents/file_9.zip")).toBe(
+      ".zip",
+    );
+  });
+
+  test("with neither, each kind has a sane default", () => {
+    expect(telegramAttachmentExt({ fileId: "p", kind: "photo" }, "photos/file_9")).toBe(".jpg");
+    expect(telegramAttachmentExt({ fileId: "v", kind: "voice" }, "voice/file_9")).toBe(".ogg");
+    expect(telegramAttachmentExt({ fileId: "s", kind: "sticker" }, "stickers/file_9")).toBe(".webp");
+    expect(telegramAttachmentExt({ fileId: "m", kind: "video" }, "videos/file_9")).toBe(".mp4");
+    // A document is the one kind with no meaningful default — better no extension
+    // than a wrong one.
+    expect(telegramAttachmentExt({ fileId: "d", kind: "document" }, "documents/file_9")).toBe("");
+  });
+});
+
+describe("telegram attachment ingress — telegramMessageToInbound", () => {
+  const allow = { groupDirectories: {}, allowedUserIds: [42] };
+
+  test("a caption-less photo survives instead of being dropped as an empty message", () => {
+    const inbound = telegramMessageToInbound(
+      {
+        message_id: 7,
+        chat: { id: 42, type: "private" },
+        from: { id: 42, username: "u", first_name: "u" },
+        photo: [{ file_id: "p1" }],
+      },
+      allow,
+    );
+    // This is the whole point: before file ingress, no text meant no message.
+    expect(inbound).not.toBeNull();
+    expect(inbound?.content).toContain("Inspect this image file directly");
+  });
+
+  test("a caption-less document survives and is described to the lane", () => {
+    const inbound = telegramMessageToInbound(
+      {
+        message_id: 8,
+        chat: { id: 42, type: "private" },
+        from: { id: 42, username: "u", first_name: "u" },
+        document: { file_id: "d1", file_name: "report.pdf" },
+      },
+      allow,
+    );
+    expect(inbound?.content).toContain("The user attached a document (report.pdf).");
+  });
+
+  test("a captioned photo keeps BOTH the caption and the attachment line", () => {
+    const inbound = telegramMessageToInbound(
+      {
+        message_id: 9,
+        chat: { id: 42, type: "private" },
+        from: { id: 42, username: "u", first_name: "u" },
+        caption: "睇下呢張",
+        photo: [{ file_id: "p1" }],
+      },
+      allow,
+    );
+    expect(inbound?.content).toContain("睇下呢張");
+    expect(inbound?.content).toContain("Inspect this image file directly");
+    expect(inbound?.meta.raw).toBe("睇下呢張");
+  });
+
+  test("a message with neither text nor attachment is still dropped", () => {
+    expect(
+      telegramMessageToInbound(
+        {
+          message_id: 10,
+          chat: { id: 42, type: "private" },
+          from: { id: 42, username: "u", first_name: "u" },
+        },
+        allow,
+      ),
+    ).toBeNull();
+  });
+
+  test("attachments do NOT bypass the allowlist", () => {
+    expect(
+      telegramMessageToInbound(
+        {
+          message_id: 11,
+          chat: { id: 99, type: "private" },
+          from: { id: 99, username: "stranger", first_name: "s" },
+          document: { file_id: "d1" },
+        },
+        allow,
+      ),
+    ).toBeNull();
+  });
+
+  test("an attachment in a mapped group lands in that group's cwd", () => {
+    const dir = tmpdir();
+    const inbound = telegramMessageToInbound(
+      {
+        message_id: 12,
+        chat: { id: -100, type: "supergroup" },
+        from: { id: 42, username: "u", first_name: "u" },
+        voice: { file_id: "v1" },
+      },
+      { groupDirectories: { "-100": dir }, allowedUserIds: [42] },
+    );
+    expect(inbound?.cwd).toBe(dir);
+    expect(inbound?.content).toContain("The user attached a voice.");
   });
 });

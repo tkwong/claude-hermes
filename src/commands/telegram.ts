@@ -1,10 +1,10 @@
 /**
  * Telegram inbound gateway: getUpdates long-poll → broker inbound.
  *
- * v1 TEXT path only. Rich-media download helpers (downloadImageFromMessage,
- * downloadVoiceFromMessage, downloadDocumentFromMessage) are deferred to a
- * follow-up; they are the bulk of the original 1128-line file and are not
- * needed for same-brain text.
+ * Text + file ingress. Attachments (document / photo / voice / video / audio /
+ * video_note / animation / sticker) are downloaded via getFile into
+ * `<hermesDir>/inbox/telegram/` and their local paths are handed to the lane,
+ * mirroring the Discord attachment path.
  *
  * Design contract (Task 5):
  *   - `telegramMessageToInbound` and `isTelegramAllowed` are PURE functions
@@ -17,9 +17,9 @@
  *     #18-equivalent gap recovery); resumed on boot.
  */
 
-import { writeFile, readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { hermesDir } from "../paths";
+import { writeFile, readFile, mkdir } from "node:fs/promises";
+import { join, extname } from "node:path";
+import { hermesDir, telegramInboxDir } from "../paths";
 import { workspaceKey } from "../router/session-key";
 import { resolveGroupCwd } from "./telegram-egress";
 import type { InboxMeta } from "../broker/inbox";
@@ -34,6 +34,24 @@ export interface TelegramUser {
   id: number;
   first_name: string;
   username?: string;
+}
+
+/** A single size variant of a photo. Telegram sends an ascending-size array. */
+export interface TelegramPhotoSize {
+  file_id: string;
+  file_unique_id?: string;
+  file_size?: number;
+  width?: number;
+  height?: number;
+}
+
+/** Shared shape of every non-photo attachment (document/voice/video/audio/...). */
+export interface TelegramFileObject {
+  file_id: string;
+  file_unique_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
 }
 
 export interface TelegramMessage {
@@ -54,6 +72,15 @@ export interface TelegramMessage {
     offset: number;
     length: number;
   }>;
+  // Attachments. `photo` is an ascending-size array; everything else is single.
+  document?: TelegramFileObject;
+  photo?: TelegramPhotoSize[];
+  voice?: TelegramFileObject;
+  video?: TelegramFileObject;
+  audio?: TelegramFileObject;
+  video_note?: TelegramFileObject;
+  animation?: TelegramFileObject;
+  sticker?: TelegramFileObject;
 }
 
 interface TelegramMyChatMemberUpdate {
@@ -586,6 +613,142 @@ function resolveInboundCwd(
   return resolveGroupCwd(chatIdStr, config.groupDirectories);
 }
 
+// ---------------------------------------------------------------------------
+// Attachment ingress (getFile → download → inbox/telegram/)
+// ---------------------------------------------------------------------------
+
+export type TelegramFileKind =
+  | "document"
+  | "photo"
+  | "voice"
+  | "video"
+  | "audio"
+  | "video_note"
+  | "animation"
+  | "sticker";
+
+export interface TelegramFileDescriptor {
+  fileId: string;
+  kind: TelegramFileKind;
+  fileName?: string;
+  mimeType?: string;
+  fileSize?: number;
+}
+
+/** Telegram's per-bot download ceiling (20 MB, NOT Discord's 25). */
+const MAX_INBOUND_FILE_BYTES = 20 * 1024 * 1024;
+
+const KIND_FALLBACK_EXT: Record<TelegramFileKind, string> = {
+  document: "",
+  photo: ".jpg",
+  voice: ".ogg",
+  video: ".mp4",
+  audio: ".mp3",
+  video_note: ".mp4",
+  animation: ".mp4",
+  sticker: ".webp",
+};
+
+/**
+ * Pure: every downloadable attachment on a message, in a stable order.
+ * `photo` arrives as an ascending-size array — we take the largest variant.
+ */
+export function telegramFileDescriptors(message: TelegramMessage): TelegramFileDescriptor[] {
+  const out: TelegramFileDescriptor[] = [];
+
+  const photo = message.photo;
+  if (photo && photo.length > 0) {
+    const largest = photo[photo.length - 1];
+    if (largest?.file_id) {
+      out.push({ fileId: largest.file_id, kind: "photo", fileSize: largest.file_size });
+    }
+  }
+
+  const singles: Array<[TelegramFileKind, TelegramFileObject | undefined]> = [
+    ["document", message.document],
+    ["voice", message.voice],
+    ["video", message.video],
+    ["audio", message.audio],
+    ["video_note", message.video_note],
+    ["animation", message.animation],
+    ["sticker", message.sticker],
+  ];
+  for (const [kind, file] of singles) {
+    if (!file?.file_id) continue;
+    out.push({
+      fileId: file.file_id,
+      kind,
+      fileName: file.file_name,
+      mimeType: file.mime_type,
+      fileSize: file.file_size,
+    });
+  }
+
+  return out;
+}
+
+/** The line the lane sees for an attachment (mirrors the Discord wording). */
+export function describeTelegramAttachment(d: TelegramFileDescriptor): string {
+  if (d.kind === "photo") {
+    return "The user attached an image. Inspect this image file directly before answering.";
+  }
+  const name = d.fileName ? ` (${d.fileName})` : "";
+  return `The user attached a ${d.kind.replace("_", " ")}${name}.`;
+}
+
+/** Extension preference: original filename → Telegram's file_path → per-kind default. */
+export function telegramAttachmentExt(d: TelegramFileDescriptor, filePath: string): string {
+  return extname(d.fileName ?? "") || extname(filePath) || KIND_FALLBACK_EXT[d.kind];
+}
+
+/**
+ * getFile → download → `<hermesDir>/inbox/telegram/<messageId>-<epochms><ext>`.
+ * Returns the local path, or null when the file is too large / unavailable.
+ * NEVER log the download URL: it embeds the bot token.
+ */
+async function downloadTelegramFile(
+  token: string,
+  descriptor: TelegramFileDescriptor,
+  messageId: number,
+): Promise<string | null> {
+  if (descriptor.fileSize !== undefined && descriptor.fileSize > MAX_INBOUND_FILE_BYTES) {
+    console.error(
+      `[Telegram] attachment ${descriptor.kind} too large (${descriptor.fileSize}B > ${MAX_INBOUND_FILE_BYTES}B); skipping download`,
+    );
+    return null;
+  }
+
+  const info = await callApi<{ ok: boolean; result?: { file_path?: string; file_size?: number } }>(
+    token,
+    "getFile",
+    { file_id: descriptor.fileId },
+  );
+  const filePath = info.result?.file_path;
+  if (!filePath) {
+    console.error(`[Telegram] getFile returned no file_path for ${descriptor.kind}`);
+    return null;
+  }
+
+  // Downloads use a DIFFERENT base than the API (…/file/bot<TOKEN>/<file_path>),
+  // so this is a raw fetch rather than callApi.
+  const res = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, {
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) {
+    // Deliberately omits the URL — it contains the bot token.
+    throw new Error(`Telegram file download failed: ${res.status} ${res.statusText}`);
+  }
+
+  const dir = telegramInboxDir();
+  await mkdir(dir, { recursive: true });
+  const ext = telegramAttachmentExt(descriptor, filePath);
+  const localPath = join(dir, `${messageId}-${Date.now()}${ext}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  await Bun.write(localPath, bytes);
+  console.error(`[Telegram] attachment downloaded: ${localPath} (${bytes.length} bytes)`);
+  return localPath;
+}
+
 export function telegramMessageToInbound(
   message: TelegramMessage,
   config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories" | "defaultCwd">,
@@ -622,7 +785,10 @@ export function telegramMessageToInbound(
   if (isGroup && !config.groupDirectories[chatIdStr] && !config.defaultCwd) return null;
 
   const text = getMessageText(message);
-  if (!text.trim()) return null;
+  // A photo/voice/document sent with NO caption has empty text. Dropping it here
+  // is what made Telegram file-blind — an attachment on its own IS a message.
+  const descriptors = telegramFileDescriptors(message);
+  if (!text.trim() && descriptors.length === 0) return null;
 
   // #87(a): resolve the lane cwd through the SAME resolver egress uses
   // (resolveGroupCwd — existsSync, falling back to the daemon cwd when a mapped
@@ -644,8 +810,11 @@ export function telegramMessageToInbound(
     const args = text.trim().slice(command.length).trim();
     promptParts.push(`<command-name>${command}</command-name>`);
     if (args) promptParts.push(`User arguments: ${args}`);
-  } else {
+  } else if (text.trim()) {
     promptParts.push(`Message: ${text}`);
+  }
+  for (const d of descriptors) {
+    promptParts.push(describeTelegramAttachment(d));
   }
   const content = promptParts.join("\n");
 
@@ -887,6 +1056,33 @@ export async function startTelegramGateway(
           const { sessionKey, content, meta } = mapped;
           const chatIdStr = meta.chat_id;
 
+          // Attachments: getFile → download → inbox/telegram/. The mapper already
+          // described them in `content`; here we add the local paths the lane
+          // needs to actually open them. A failed download degrades to the
+          // description alone rather than dropping the whole message — never mark
+          // the update unpersisted, or getUpdates would re-deliver it forever.
+          let finalContent = content;
+          const descriptors = telegramFileDescriptors(msg);
+          if (descriptors.length > 0) {
+            const lines: string[] = [];
+            for (const d of descriptors) {
+              try {
+                const localPath = await downloadTelegramFile(config.token, d, msg.message_id);
+                if (localPath) lines.push(`Attachment (${d.kind}) saved locally: ${localPath}`);
+                else
+                  lines.push(
+                    `Attachment (${d.kind}) could not be downloaded (too large or unavailable).`,
+                  );
+              } catch (dlErr) {
+                console.error(
+                  `[Telegram] attachment download failed: ${dlErr instanceof Error ? dlErr.message : dlErr}`,
+                );
+                lines.push(`Attachment (${d.kind}) download failed.`);
+              }
+            }
+            finalContent = `${content}\n${lines.join("\n")}`;
+          }
+
           // Log inbound (Task 2 seam)
           if (db) {
             try {
@@ -895,7 +1091,7 @@ export async function startTelegramGateway(
                 chatId: chatIdStr,
                 sessionKey,
                 direction: "in",
-                content,
+                content: finalContent,
                 ts: Date.now(),
               });
             } catch (logErr) {
@@ -905,7 +1101,7 @@ export async function startTelegramGateway(
 
           // Push to broker
           try {
-            const rec = await sendInbound(sessionKey, content, meta);
+            const rec = await sendInbound(sessionKey, finalContent, meta);
             // A de-dup (inserted:false, row already in inbox) is durably handled —
             // safe to advance the offset past this update.
             if (rec.inserted && awaitDelivered) {
