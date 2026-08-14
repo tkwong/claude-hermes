@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,6 +18,8 @@ import {
   telegramFileDescriptors,
   describeTelegramAttachment,
   telegramAttachmentExt,
+  pruneOldTelegramAttachments,
+  buildAttachmentLines,
   TELEGRAM_PEEK_TAIL_CHARS,
 } from "./telegram";
 import type {
@@ -25,6 +27,7 @@ import type {
   TelegramPeekLane,
   TelegramDaemonDeps,
   TelegramMessage,
+  TelegramFileDescriptor,
 } from "./telegram";
 import { resolveGroupCwd } from "./telegram-egress";
 import { workspaceKey } from "../router/session-key";
@@ -1700,5 +1703,98 @@ describe("telegram attachment ingress — telegramMessageToInbound", () => {
     );
     expect(inbound?.cwd).toBe(dir);
     expect(inbound?.content).toContain("The user attached a voice.");
+  });
+});
+
+describe("telegram attachment retention — pruneOldTelegramAttachments", () => {
+  let root: string;
+  let inbox: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "hermes-tg-prune-"));
+    inbox = join(root, ".claude", "hermes", "inbox", "telegram");
+    await mkdir(inbox, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  /** Write a file and backdate its mtime by `ageMs`. */
+  async function seed(name: string, ageMs: number): Promise<string> {
+    const p = join(inbox, name);
+    await writeFile(p, "x");
+    const when = new Date(Date.now() - ageMs);
+    await utimes(p, when, when);
+    return p;
+  }
+
+  test("deletes files older than maxAgeMs and keeps fresh ones", async () => {
+    await seed("old-1.jpg", 20 * 24 * 60 * 60_000);
+    await seed("old-2.pdf", 15 * 24 * 60 * 60_000);
+    await seed("fresh.png", 60_000);
+
+    const removed = await pruneOldTelegramAttachments(14 * 24 * 60 * 60_000, root);
+
+    expect(removed).toBe(2);
+    expect(await readdir(inbox)).toEqual(["fresh.png"]);
+  });
+
+  test("returns 0 and does not throw when the inbox dir does not exist yet", async () => {
+    const empty = await mkdtemp(join(tmpdir(), "hermes-tg-noinbox-"));
+    expect(await pruneOldTelegramAttachments(1000, empty)).toBe(0);
+    await rm(empty, { recursive: true, force: true });
+  });
+
+  test("leaves subdirectories alone — only files are pruned", async () => {
+    const sub = join(inbox, "keep-me");
+    await mkdir(sub, { recursive: true });
+    const when = new Date(Date.now() - 30 * 24 * 60 * 60_000);
+    await utimes(sub, when, when);
+
+    expect(await pruneOldTelegramAttachments(1000, root)).toBe(0);
+    expect(await readdir(inbox)).toEqual(["keep-me"]);
+  });
+});
+
+describe("telegram attachment lines — buildAttachmentLines", () => {
+  const voice: TelegramFileDescriptor = { fileId: "v1", kind: "voice" };
+  const doc: TelegramFileDescriptor = { fileId: "d1", kind: "document" };
+
+  test("a failed download degrades to one explanatory line", async () => {
+    const lines = await buildAttachmentLines(doc, null, async () => "never called");
+    expect(lines).toEqual([
+      "Attachment (document) could not be downloaded (too large or unavailable).",
+    ]);
+  });
+
+  test("a non-voice attachment is never sent to the transcriber", async () => {
+    let called = false;
+    const lines = await buildAttachmentLines(doc, "/tmp/report.pdf", async () => {
+      called = true;
+      return "nope";
+    });
+    expect(called).toBe(false);
+    expect(lines).toEqual(["Attachment (document) saved locally: /tmp/report.pdf"]);
+  });
+
+  test("a voice clip adds a transcript line under the saved path", async () => {
+    const lines = await buildAttachmentLines(voice, "/tmp/v.oga", async () => "  記得買牛奶  ");
+    expect(lines).toEqual([
+      "Attachment (voice) saved locally: /tmp/v.oga",
+      "Voice transcript: 記得買牛奶",
+    ]);
+  });
+
+  test("an empty transcript adds no line rather than an empty one", async () => {
+    const lines = await buildAttachmentLines(voice, "/tmp/v.oga", async () => "   ");
+    expect(lines).toEqual(["Attachment (voice) saved locally: /tmp/v.oga"]);
+  });
+
+  test("a transcription failure degrades to the saved path — the file is never lost", async () => {
+    const lines = await buildAttachmentLines(voice, "/tmp/v.oga", async () => {
+      throw new Error("whisper binary missing");
+    });
+    expect(lines).toEqual(["Attachment (voice) saved locally: /tmp/v.oga"]);
   });
 });

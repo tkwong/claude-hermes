@@ -817,8 +817,12 @@ export async function start(args: string[] = []) {
       clearTelegramStatus,
       telegramFeedTransport,
     } = await import("./telegram-egress");
-    const { startTelegramGateway, buildLegacyGatewayConfigs, buildTelegramDaemonReply } =
-      await import("./telegram");
+    const {
+      startTelegramGateway,
+      buildLegacyGatewayConfigs,
+      buildTelegramDaemonReply,
+      pruneOldTelegramAttachments,
+    } = await import("./telegram");
 
     // "typing…" indicator per chat while a lane works a (possibly multi-minute,
     // high-effort) turn. Started on inbound delivery, refreshed every 8s (Discord
@@ -897,6 +901,16 @@ export async function start(args: string[] = []) {
           if (n > 0) console.log(`[${ts()}] [broker] retention: pruned ${n} old attachment(s)`);
         })
         .catch((e) => console.error(`[${ts()}] [broker] attachment prune failed: ${String(e)}`));
+      // Telegram ingress writes to its own inbox dir, so it needs its own sweep —
+      // otherwise every photo/document ever sent stays on disk forever.
+      void pruneOldTelegramAttachments(RETENTION_MS)
+        .then((n) => {
+          if (n > 0)
+            console.log(`[${ts()}] [broker] retention: pruned ${n} old Telegram attachment(s)`);
+        })
+        .catch((e) =>
+          console.error(`[${ts()}] [broker] Telegram attachment prune failed: ${String(e)}`),
+        );
     };
     const retentionTimer = setInterval(runRetentionSweep, 6 * 60 * 60_000);
     retentionTimer.unref?.();

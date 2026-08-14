@@ -17,9 +17,10 @@
  *     #18-equivalent gap recovery); resumed on boot.
  */
 
-import { writeFile, readFile, mkdir } from "node:fs/promises";
+import { writeFile, readFile, mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { join, extname } from "node:path";
 import { hermesDir, telegramInboxDir } from "../paths";
+import { transcribeAudioToText } from "../whisper";
 import { workspaceKey } from "../router/session-key";
 import { resolveGroupCwd } from "./telegram-egress";
 import type { InboxMeta } from "../broker/inbox";
@@ -749,6 +750,69 @@ async function downloadTelegramFile(
   return localPath;
 }
 
+/**
+ * Delete downloaded Telegram attachments older than `maxAgeMs`.
+ * Twin of discord.ts's pruneOldAttachments — named differently because
+ * start.ts destructures both into the same scope.
+ */
+export async function pruneOldTelegramAttachments(
+  maxAgeMs: number,
+  cwd?: string,
+): Promise<number> {
+  const dir = telegramInboxDir(cwd);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return 0; // dir not created yet
+  }
+  const now = Date.now();
+  let removed = 0;
+  for (const name of entries) {
+    const p = join(dir, name);
+    try {
+      const st = await stat(p);
+      if (st.isFile() && now - st.mtimeMs > maxAgeMs) {
+        await unlink(p);
+        removed++;
+      }
+    } catch {
+      // racing unlink / permission / vanished — skip
+    }
+  }
+  return removed;
+}
+
+/**
+ * Build the inbound line(s) describing one attachment after its download attempt.
+ * Voice clips are additionally transcribed: Telegram `voice` is always OGG/Opus,
+ * which whisper's local-binary path accepts. `audio` (.mp3/.m4a) and `video_note`
+ * (.mp4) would throw there ("unsupported audio format ... without ffmpeg"), so
+ * they stay archive-only. A transcription failure degrades to the saved-path line.
+ * `transcribe` is injectable so the branch is testable without touching whisper.
+ */
+export async function buildAttachmentLines(
+  descriptor: TelegramFileDescriptor,
+  localPath: string | null,
+  transcribe: (path: string) => Promise<string> = transcribeAudioToText,
+): Promise<string[]> {
+  if (!localPath) {
+    return [`Attachment (${descriptor.kind}) could not be downloaded (too large or unavailable).`];
+  }
+  const lines = [`Attachment (${descriptor.kind}) saved locally: ${localPath}`];
+  if (descriptor.kind === "voice") {
+    try {
+      const transcript = (await transcribe(localPath)).trim();
+      if (transcript) lines.push(`Voice transcript: ${transcript}`);
+    } catch (sttErr) {
+      console.error(
+        `[Telegram] voice transcription failed: ${sttErr instanceof Error ? sttErr.message : sttErr}`,
+      );
+    }
+  }
+  return lines;
+}
+
 export function telegramMessageToInbound(
   message: TelegramMessage,
   config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories" | "defaultCwd">,
@@ -1068,11 +1132,7 @@ export async function startTelegramGateway(
             for (const d of descriptors) {
               try {
                 const localPath = await downloadTelegramFile(config.token, d, msg.message_id);
-                if (localPath) lines.push(`Attachment (${d.kind}) saved locally: ${localPath}`);
-                else
-                  lines.push(
-                    `Attachment (${d.kind}) could not be downloaded (too large or unavailable).`,
-                  );
+                lines.push(...(await buildAttachmentLines(d, localPath)));
               } catch (dlErr) {
                 console.error(
                   `[Telegram] attachment download failed: ${dlErr instanceof Error ? dlErr.message : dlErr}`,
