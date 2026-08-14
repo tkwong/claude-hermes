@@ -61,7 +61,7 @@ const DEFAULT_SETTINGS: Settings = {
   logging: { includeBodies: false },
   memory: { dreamCron: false, dreamIntervalHours: 24, dreamAgeDays: 7 },
   learning: { captureCandidateSkills: true },
-  contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000 },
+  contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000, thrashAlert: true },
 };
 
 export interface HeartbeatExcludeWindow {
@@ -252,6 +252,13 @@ export interface ContextReliefConfig {
   contextPct: number;
   /** Minimum gap between two relief cycles on the SAME lane. Default 24h. */
   minGapMs: number;
+  /**
+   * Alert the operator when Claude Code's own "Autocompact is thrashing" banner
+   * shows up in a lane's pane. Alert-ONLY — the relief cycle is not triggered,
+   * because a thrashing lane is busy compacting and cannot answer a distill.
+   * Default true.
+   */
+  thrashAlert: boolean;
 }
 
 export interface LearningConfig {
@@ -593,6 +600,7 @@ function parseContextReliefConfig(raw: any): ContextReliefConfig {
     idleMs: 3 * 60 * 60_000,
     contextPct: 65,
     minGapMs: 24 * 60 * 60_000,
+    thrashAlert: true,
   };
   if (!raw || typeof raw !== "object") return { ...defaults };
   const idleMs = Number(raw.idleMs);
@@ -608,6 +616,7 @@ function parseContextReliefConfig(raw: any): ContextReliefConfig {
         ? contextPct
         : defaults.contextPct,
     minGapMs: Number.isFinite(minGapMs) && minGapMs > 0 ? minGapMs : defaults.minGapMs,
+    thrashAlert: raw.thrashAlert !== false,
   };
 }
 

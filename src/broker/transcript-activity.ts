@@ -188,6 +188,62 @@ export function paneUpstreamBlock(paneText: string): UpstreamBlock | null {
   return null;
 }
 
+/** How many trailing non-empty pane lines the thrash scan may match against.
+ *  Bounded for the same reason as UPSTREAM_BLOCK_TAIL_LINES: this repo's own
+ *  tests — and the channel conversation about this very feature — contain the
+ *  banner text, so an unbounded scan would self-match on a lane that is merely
+ *  *reading* about thrashing.
+ *
+ *  Widened 12 → 30 on 2026-08-14 against the real captured pane in
+ *  `docs/superpowers/specs/2026-08-14-sla-recycle-loop-rootcause-evidence.md`.
+ *  Only the FIRST banner line carries the match phrase (the wrapped remainder is
+ *  continuation text), and in that capture it landed 10 non-empty lines from the
+ *  bottom — under the old bound it fit by two lines. A composer holding a couple
+ *  of queued lines would have pushed it out and blinded the detector.
+ *
+ *  The two failure modes are wildly asymmetric, which is what settles the size:
+ *  a MISS costs five futile recycles, five 🔄 notices in the user's thread and a
+ *  multi-hour mute (the 2026-08-14 incident); a FALSE POSITIVE costs one held
+ *  owed row plus one alert, and clears itself as soon as the banner scrolls. */
+const THRASH_TAIL_LINES = 30;
+
+/** The banner is ONE flat ~250-char string constant in the CLI (no box glyphs of
+ *  its own), so the TUI wraps it at render time and only this short prefix is
+ *  guaranteed to survive intact on a single line. Single-tier — unlike
+ *  BLOCK_FRAGMENTS this phrase is distinctive enough to need no corroboration. */
+const THRASH_RE = /autocompact is thrashing/i;
+
+export interface AutocompactThrash {
+  /** The matched pane line, trimmed — quoted back in the operator alert. */
+  line: string;
+}
+
+/**
+ * Detect that a lane has tripped Claude Code's own autocompact circuit-breaker:
+ * the context refilled to the limit within 3 turns of a compact, 3 times running.
+ * Pure function over captured tmux pane text.
+ *
+ * Why this exists: a thrashing lane defeats every cheap guard in the relief
+ * cycle. It writes transcript continuously, so `idleSince` never ages past the
+ * idle gate; and it renders "✳ Compacting conversation…", so parsePaneStatus
+ * reads it as busy. Relief therefore never fires on exactly the lane that needs
+ * it most. Seeing the banner is what lets the sweep bypass those two gates.
+ *
+ * Returns the last (closest-to-live) match in the pane tail, or null.
+ */
+export function paneAutocompactThrash(paneText: string): AutocompactThrash | null {
+  const tail = paneText
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .slice(-THRASH_TAIL_LINES);
+
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const line = tail[i];
+    if (THRASH_RE.test(line)) return { line: truncateSurrogateSafe(line.trim(), 200) };
+  }
+  return null;
+}
+
 export interface ActivityWatcher { stop: () => void; }
 
 export function watchTranscriptActivity(opts: {

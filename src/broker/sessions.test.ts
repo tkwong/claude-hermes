@@ -1331,6 +1331,138 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // --- reply-SLA × autocompact thrashing (2026-08-14) -----------------------
+  // A thrashing lane defeats every existing branch at once: the compacts keep
+  // the transcript moving (so the mtime looks like "it answered"), and they
+  // leave a "✳ Compacting conversation…" status up (so the busy-defer swallows
+  // it). Live result was the WRONG story in-channel — either a silent ⏳ "still
+  // working" forever, or a 💬 "你寫咗答案但未送出" nudge for an answer that was
+  // never written. Hold, and say what it actually is.
+  const SLA_THRASH_BANNER = [
+    "  ⎿  Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous",
+    "     compact, 3 times in a row. A file being read or a tool output is likely too large for the",
+    "     context window. Try reading in smaller chunks, or use /clear to start fresh.",
+  ];
+  const SLA_THRASH_BUSY = ["✳ Compacting conversation… (2m 4s · esc to interrupt)", ...SLA_THRASH_BANNER, "❯ "].join("\n");
+  const SLA_THRASH_QUIET = [...SLA_THRASH_BANNER, "❯ "].join("\n"); // between compacts: no status line
+
+  test("reply-SLA thrash hold: a thrashing lane holds — no recycle, no nudge, one alert per owed row", async () => {
+    let clock = 9_000_000;
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const statuses: string[] = [];
+    const sent: Array<{ keys: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      nudgeCooldownMs: 1,
+      nudgeMaxCount: 2,
+      // The autocompact-bumped mtime: it moved AFTER the owed row arrived (so the
+      // egress nudge would fire) but is stale enough to trip the SLA.
+      transcriptMtimeMs: () => 9_030_000,
+      oldestUnansweredAt: () => 9_000_000,
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => SLA_THRASH_BUSY,
+      sendKeys: (_n, keys) => {
+        sent.push({ keys });
+      },
+    });
+    await sup.ensureSession("workspace:thrash", "/tmp/p");
+    sup.markPong("workspace:thrash");
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    for (let i = 0; i < 8; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:thrash");
+    }
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(0); // budget untouched
+    expect(sent.filter((s) => s.keys.includes("reply tool"))).toHaveLength(0); // never nudged
+    const thrashAlerts = alerts.filter((a) => /autocompact is thrashing/i.test(a.msg));
+    expect(thrashAlerts).toHaveLength(1); // one per owed row, not one per sweep
+    expect(thrashAlerts[0].msg).toContain("Autocompact is thrashing");
+    expect(statuses.filter((t) => t.includes("🌀"))).toHaveLength(1);
+    expect(statuses.filter((t) => t.includes("⏳"))).toHaveLength(0); // NOT the misleading busy-defer
+    await sup.shutdown();
+  });
+
+  test("reply-SLA thrash hold: beats the reply-egress nudge (autocompact bumps the mtime — nobody wrote an answer)", async () => {
+    // The 2026-08-14 misfire, exactly: pane between compacts (no status line) +
+    // a transcript mtime freshened by the compact itself → answeredAfterOwed is
+    // true and the lane got told to "resend an answer" it never wrote.
+    let clock = 9_000_000;
+    const sent: Array<{ keys: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 1, // cooldown is not what holds it here
+      nudgeMaxCount: 2,
+      transcriptMtimeMs: () => 9_030_000,
+      oldestUnansweredAt: () => 9_000_000,
+      owedChatId: () => "chan-42",
+      capturePaneText: () => SLA_THRASH_QUIET,
+      sendKeys: (_n, keys) => {
+        sent.push({ keys });
+      },
+    });
+    await sup.ensureSession("workspace:thrash2", "/tmp/p");
+    sup.markPong("workspace:thrash2");
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    for (let i = 0; i < 4; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:thrash2");
+    }
+    expect(sent.filter((s) => s.keys.includes("reply tool"))).toHaveLength(0);
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(0);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA thrash hold: self-clearing — once the banner leaves, the SAME owed row recycles as normal", async () => {
+    // Same contract as the upstream-block hold: a hold that cannot lift is a mute.
+    let clock = 9_000_000;
+    let thrashing = true;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      // Never advanced past the owed row → once the banner clears, the normal
+      // path here is a straight recycle (no nudge in the way).
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 5_000_000,
+      capturePaneText: () => (thrashing ? SLA_THRASH_QUIET : ""),
+    });
+    await sup.ensureSession("workspace:thrash3", "/tmp/p");
+    sup.markPong("workspace:thrash3");
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    clock += 80_000;
+    await sup.sweep(); // still thrashing → held
+    sup.markPong("workspace:thrash3");
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(0);
+
+    thrashing = false; // the compact loop breaks
+    clock += 80_000;
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(1);
+    await sup.shutdown();
+  });
+
   test("composerText: extracts the input-box content between the last rule pair (stuck submit detector)", () => {
     const stuck = [
       "  some scrollback",
@@ -2754,6 +2886,123 @@ describe("session supervisor (stubbed spawn)", () => {
     await h2.sup.sweep();
     expect(h2.injects).toHaveLength(0);
     await h2.sup.shutdown();
+  });
+
+  // ── autocompact-thrash alert (context-relief item 2b, 2026-08-13) ──────────
+  // Claude Code trips its OWN autocompact circuit-breaker when the context
+  // refills to the limit within 3 turns of a compact, 3 times running. Such a
+  // lane defeats every cheap guard in the trigger ladder: it writes transcript
+  // continuously (so `idleSince` never ages past the idle gate) and it renders
+  // "✳ Compacting conversation…" (so parsePaneStatus reads it as busy). Relief
+  // therefore never fired on exactly the lane that needed it most. Hence the
+  // pane capture moved ABOVE the idle gate, and a thrash hit bypasses both that
+  // gate and the busy gate. 2b is ALERT-ONLY — auto-relief is deliberately 2c.
+  //
+  // The banner is one flat ~250-char constant in the CLI with no box glyphs of
+  // its own, so the TUI wraps it; this fixture models the wrapped rendering.
+  const RELIEF_THRASH_PANE = [
+    "✳ Compacting conversation… (2m 4s · esc to interrupt)",
+    "  ⎿  Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous",
+    "     compact, 3 times in a row. A file being read or a tool output is likely too large for the",
+    "     context window. Try reading in smaller chunks, or use /clear to start fresh.",
+    "❯ ",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent   93% context used",
+  ].join("\n");
+  const isThrash = (a: string) => /autocompact thrashing/i.test(a);
+
+  test("context-relief: a thrashing lane alerts even though it is busy and never idle", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock, // still writing = never ages past the idle gate
+    });
+    await h.sup.ensureSession("workspace:th", "/tmp/p");
+    h.sup.markPong("workspace:th");
+    clock += 2000;
+    h.sup.markPong("workspace:th");
+    await h.sup.sweep();
+    expect(h.alerts.filter(isThrash)).toHaveLength(1);
+    expect(h.alerts.filter(isThrash)[0]).toContain("Autocompact is thrashing");
+    expect(h.injects).toHaveLength(0); // alert-only: no distill, no reset
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: the thrash alert latches once per episode and re-arms when the banner clears", async () => {
+    let clock = 1_000_000;
+    let pane = RELIEF_THRASH_PANE;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => pane,
+      transcriptMtimeMs: () => clock,
+    });
+    await h.sup.ensureSession("workspace:th2", "/tmp/p");
+    h.sup.markPong("workspace:th2");
+    clock += 2000;
+    h.sup.markPong("workspace:th2");
+    await h.sup.sweep();
+    await h.sup.sweep();
+    clock += 2000;
+    h.sup.markPong("workspace:th2");
+    await h.sup.sweep();
+    expect(h.alerts.filter(isThrash)).toHaveLength(1); // latched — one per episode
+
+    // Banner gone → the latch re-arms. The still-fresh transcript keeps the
+    // ordinary relief trigger blocked, so nothing else fires meanwhile.
+    pane = RELIEF_IDLE_PANE_93;
+    clock += 2000;
+    h.sup.markPong("workspace:th2");
+    await h.sup.sweep();
+    expect(h.alerts.filter(isThrash)).toHaveLength(1);
+    expect(h.injects).toHaveLength(0);
+
+    pane = RELIEF_THRASH_PANE;
+    clock += 2000;
+    h.sup.markPong("workspace:th2");
+    await h.sup.sweep();
+    expect(h.alerts.filter(isThrash)).toHaveLength(2);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: an owed reply outranks the thrash alert — the SLA owns that lane", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock,
+      owed: () => clock - 100,
+    });
+    await h.sup.ensureSession("workspace:th3", "/tmp/p");
+    h.sup.markPong("workspace:th3");
+    clock += 2000;
+    h.sup.markPong("workspace:th3");
+    await h.sup.sweep();
+    expect(h.alerts.filter(isThrash)).toHaveLength(0);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: thrashAlert:false switches the detector off", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock,
+      contextRelief: {
+        enabled: true,
+        idleMs: 1000,
+        contextPct: 65,
+        minGapMs: 100_000,
+        distillTimeoutMs: 5_000,
+        thrashAlert: false,
+      },
+    });
+    await h.sup.ensureSession("workspace:th4", "/tmp/p");
+    h.sup.markPong("workspace:th4");
+    clock += 2000;
+    h.sup.markPong("workspace:th4");
+    await h.sup.sweep();
+    expect(h.alerts.filter(isThrash)).toHaveLength(0);
+    await h.sup.shutdown();
   });
 });
 

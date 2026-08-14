@@ -33,7 +33,12 @@ import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { hermesDir } from "../paths";
-import { paneUpstreamBlock, parseContextPct, parsePaneStatus } from "./transcript-activity";
+import {
+  paneAutocompactThrash,
+  paneUpstreamBlock,
+  parseContextPct,
+  parsePaneStatus,
+} from "./transcript-activity";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -121,6 +126,11 @@ export interface SessionEntry {
   /** The owedAt already announced by the upstream-block hold, so a limit that
    *  lasts hours raises ONE alert + ONE channel notice, not one per sweep. */
   blockNotedOwedAt?: number;
+  /** The owedAt already announced by the autocompact-thrash hold — a thrash
+   *  episode runs for many sweeps, so it gets ONE alert + ONE notice per owed
+   *  row. Distinct from the relief-side `thrashAlerted`, which latches per
+   *  episode on a lane that owes NOTHING. */
+  thrashNotedOwedAt?: number;
   /**
    * Post-final working-indicator burst (spec 2026-07-19): the lane owes nothing
    * but its pane/transcript show sustained autonomous work. Runtime-only —
@@ -142,6 +152,14 @@ export interface SessionEntry {
   /** When this lane's last relief cycle started (stamped on a SUCCESSFUL distill
    *  injection) — drives the contextRelief min-gap. Carried across restarts. */
   reliefLastAt?: number;
+  /**
+   * Latch for the "Autocompact is thrashing" alert: set when we alert, cleared
+   * the moment the banner leaves the pane, so one episode = one alert and a
+   * fresh episode re-arms. In-memory only — a daemon restart deliberately
+   * re-arms it, since a lane still thrashing after a restart is worth saying
+   * again.
+   */
+  thrashAlerted?: boolean;
 }
 
 /**
@@ -342,6 +360,8 @@ export interface SessionSupervisorOptions {
     contextPct?: number;
     minGapMs?: number;
     distillTimeoutMs?: number;
+    /** Alert on Claude Code's "Autocompact is thrashing" banner. Default true. */
+    thrashAlert?: boolean;
   };
   /**
    * Inject the distill inbound through the broker's normal durable-inbox path
@@ -941,6 +961,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const reliefContextPct = opts.contextRelief?.contextPct ?? DEFAULT_RELIEF_CONTEXT_PCT;
   const reliefMinGapMs = opts.contextRelief?.minGapMs ?? DEFAULT_RELIEF_MIN_GAP_MS;
   const reliefDistillTimeoutMs = opts.contextRelief?.distillTimeoutMs ?? DEFAULT_RELIEF_DISTILL_TIMEOUT_MS;
+  const reliefThrashAlert = opts.contextRelief?.thrashAlert !== false;
   const injectRelief = opts.injectRelief;
   const reliefRowAnswered = opts.reliefRowAnswered;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
@@ -1894,6 +1915,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    *  dedup id `relief:<key>:<ts>`) + a ♻️ channel notice. The distill row makes
    *  the lane OWED, so the trigger's own nothing-owed guard prevents re-entry;
    *  the SLA/nudge machinery applies to the row like any other message.
+   *
+   *  THRASH ALERT (2026-08-14): the pane capture also feeds an alert-only
+   *  detector for Claude Code's "Autocompact is thrashing" banner — the one
+   *  state that looks neither idle nor answerable, so neither this trigger nor
+   *  the reply-SLA would ever surface it on its own.
    */
   function sweepContextRelief(entry: SessionEntry, pending: Promise<void>[]): void {
     if (!reliefEnabled) return;
@@ -1937,20 +1963,53 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       return;
     }
 
-    // Trigger evaluation. Cheap guards first; the pane capture is last.
+    // Trigger evaluation. Cheap guards first, then the pane capture — which now
+    // sits ABOVE the idle/busy gates because the thrash detector below has to
+    // see a lane that defeats both of them (see its comment).
     if (entry.state !== "live") return;
     if (now() <= suspendGraceUntil) return;
     if (entry.connected === false) return;
     if (now() - entry.lastPongAt > staleLanePongMs) return;
+    if (!tmuxHasSession(entry.tmuxName)) return; // a dead tmux is the liveness sweep's job
+    const pane = capturePaneFn(entry.tmuxName);
+    const owedAt = oldestUnansweredAt(entry.sessionKey);
+
+    // Autocompact thrashing — Claude Code's own banner saying the context refills
+    // to the limit within a few turns of every compact. It is the one state that
+    // defeats BOTH cheap guards below: the compacts write the transcript
+    // continuously (never idle) and leave a "✳ Compacting conversation…" status
+    // line up (always busy), so a thrashing lane would otherwise be invisible
+    // here forever. ALERT-ONLY: it is mid-compact and could not answer a distill
+    // anyway. Latched per episode so the sweep doesn't spam, cleared the moment
+    // the banner leaves the pane. An owed reply outranks it — that lane belongs
+    // to the reply-SLA, which has its own thrash handling.
+    if (reliefThrashAlert && owedAt === null) {
+      const thrash = paneAutocompactThrash(pane);
+      if (thrash) {
+        if (!entry.thrashAlerted) {
+          entry.thrashAlerted = true;
+          log(`context-relief: autocompact thrashing on ${entry.sessionKey}: ${thrash.line}`);
+          try {
+            onAlert?.(
+              entry.sessionKey,
+              `autocompact thrashing — compact 完幾個 turn 又即刻爆滿,lane 卡死喺度;考慮 /clear 或者手動 reset: ${thrash.line}`,
+            );
+          } catch {
+            /* never crash the sweep */
+          }
+        }
+        return;
+      }
+      entry.thrashAlerted = false;
+    }
+
     if (entry.relayPending || entry.working) return;
     if (now() - (entry.reliefLastAt ?? 0) < reliefMinGapMs) return;
     // Same idle definition as the idle-reap: transcript writes count as activity,
     // so a lane doing silent autonomous work is never distilled mid-task.
     const idleSince = Math.max(entry.lastActivityAt, laneTranscriptMtime(entry) ?? 0);
     if (now() - idleSince < reliefIdleMs) return;
-    if (oldestUnansweredAt(entry.sessionKey) !== null) return;
-    if (!tmuxHasSession(entry.tmuxName)) return; // a dead tmux is the liveness sweep's job
-    const pane = capturePaneFn(entry.tmuxName);
+    if (owedAt !== null) return;
     if (parsePaneStatus(pane) !== null) return; // live status line = actively working
     const pct = parseContextPct(pane);
     if (pct === null || pct < reliefContextPct) return;
@@ -2197,6 +2256,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // Only consulted when the pane is otherwise idle — a live spinner
               // always wins (the lane is working, whatever else is on screen).
               const upstreamBlock = busyStatus === null ? paneUpstreamBlock(pane) : null;
+              // NOT gated on an idle pane, unlike the block above: a thrashing
+              // lane renders "✳ Compacting conversation…" nearly all the time, so
+              // an idle-gated check here would be dead code (2026-08-14).
+              const thrash = paneAutocompactThrash(pane);
               if (hasInteractiveSelector(pane)) {
                 const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
                 const parsed = parseSelectorOptions(pane);
@@ -2213,6 +2276,36 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`); } catch { /* never crash the sweep */ }
                 }
                 log(`sweep: lane ${entry.sessionKey} SLA breach at a prompt (owed ${owedS}s); surfacing + awaiting a human answer`);
+              } else if (thrash !== null) {
+                // Autocompact thrashing (2026-08-14): the context refills to the
+                // limit within a few turns of every compact, so the lane spends
+                // its life compacting and never gets to the owed reply. It is
+                // ABOVE the two branches below on purpose, because it defeats
+                // both and each one then tells the channel a false story:
+                //   · busy-defer — a compact IS a live status line, so the lane
+                //     sits on "⏳ 仲做緊嘢" forever while doing no work.
+                //   · reply-egress nudge — every compact rewrites the transcript,
+                //     so its mtime lands after the owed row and the lane gets
+                //     told to resend an answer nobody ever wrote (live misfire).
+                // A recycle is not the fix either: --resume reloads the same
+                // oversized context and thrashes again. Only a human /clear or a
+                // reset breaks the loop, so hold and SAY that. Self-clearing:
+                // once the banner stops rendering, the same owed row takes the
+                // normal path.
+                log(`sweep: lane ${entry.sessionKey} SLA breach but autocompact is thrashing (owed ${owedS}s); holding — a recycle re-loads the same context`);
+                if (entry.thrashNotedOwedAt !== owedAt) {
+                  entry.thrashNotedOwedAt = owedAt;
+                  try {
+                    onStatus?.(entry.sessionKey, "🌀 context 一 compact 完又爆滿，lane 卡死喺度；要 /clear 或者 reset / autocompact thrashing — holding");
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                  try {
+                    onAlert?.(entry.sessionKey, `lane owes a reply but autocompact is thrashing — SLA holding, no recycle: ${thrash.line}`);
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                }
               } else if (busyStatus !== null) {
                 // #76: the pane shows the native "working" status line (spinner /
                 // subagent tree) — the lane is legitimately busy (e.g. blocked on a

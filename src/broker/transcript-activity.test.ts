@@ -354,3 +354,105 @@ test("paneUpstreamBlock: ordinary idle pane / empty pane → null", () => {
   expect(paneUpstreamBlock("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)")).toBeNull();
   expect(paneUpstreamBlock("")).toBeNull();
 });
+
+// ── paneAutocompactThrash (context-relief item 2, 2026-08-13) ─────────────────
+// Claude Code trips its own autocompact circuit-breaker when the context refills
+// to the limit within 3 turns of a compact, 3 times running. The lane then just
+// keeps compacting: it writes transcript the whole time (so idleSince never
+// ages) and renders "✳ Compacting conversation…" (so parsePaneStatus says busy),
+// which means every cheap guard in the relief cycle holds and relief never
+// fires. Detecting the banner is what lets the sweep bypass those two gates.
+//
+// The banner is ONE flat ~250-char string constant in the CLI binary with no box
+// glyphs of its own — the TUI wraps it at render time — so these fixtures model
+// the WRAPPED rendering and the detector must anchor on the short prefix.
+
+import { paneAutocompactThrash } from "./transcript-activity";
+
+test("paneAutocompactThrash: the wrapped banner in the pane tail → hit", () => {
+  const pane = [
+    "  ⏺ Read(docs/big-report.md)",
+    "  ⎿  Read 4210 lines",
+    "  ⎿  Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous",
+    "     compact, 3 times in a row. A file being read or a tool output is likely too large for the",
+    "     context window. Try reading in smaller chunks, or use /clear to start fresh.",
+    "❯ ",
+  ].join("\n");
+  const hit = paneAutocompactThrash(pane);
+  expect(hit?.line).toContain("Autocompact is thrashing");
+});
+
+test("paneAutocompactThrash: the banner with no glyph prefix at all → hit", () => {
+  expect(paneAutocompactThrash("Autocompact is thrashing: the context refilled\n❯ ")?.line).toContain(
+    "Autocompact is thrashing",
+  );
+});
+
+test("paneAutocompactThrash: a lane merely SAYING 'thrashing' is ignored", () => {
+  // This lane is discussing compaction, not thrashing.
+  const pane = [
+    "  ⏺ 個 lane compact 到黐線,好似 thrashing 咁",
+    "  ⏺ autocompact 行咗 3 次",
+    "❯ ",
+  ].join("\n");
+  expect(paneAutocompactThrash(pane)).toBeNull();
+});
+
+test("paneAutocompactThrash: a banner scrolled ABOVE the pane tail is ignored", () => {
+  const pane = [
+    "  ⎿  Autocompact is thrashing: the context refilled to the limit within 3 turns",
+    ...Array.from({ length: 34 }, (_, i) => `  ⏺ later work line ${i}`),
+    "❯ ",
+  ].join("\n");
+  expect(paneAutocompactThrash(pane)).toBeNull();
+});
+
+// Regression guard for the tail-window margin (2026-08-14). This is the pane
+// captured verbatim off the stuck lane in the root-cause evidence doc, footer
+// and all. Only its FIRST line carries the match phrase, and it sits 10
+// non-empty lines from the bottom — under the old 12-line bound the detector
+// cleared it by two lines, so any extra composer or footer row would have
+// silently blinded the SLA thrash hold and handed the lane back to the recycler.
+test("paneAutocompactThrash: the REAL captured pane, footer and all → hit", () => {
+  const pane = [
+    "⏺ Autocompact is thrashing: the context refilled to the limit within 3 turns of",
+    "  the previous compact, 3 times in a row. A file being read or a tool output is",
+    "  likely too large for the context window. Try reading in smaller chunks, or use",
+    "  /clear to start fresh.",
+    "",
+    "✻ Sautéed for 11m 42s",
+    "────────────────────────────────────────",
+    "❯",
+    "────────────────────────────────────────",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+    "                                       0% until auto-compact",
+  ].join("\n");
+  expect(paneAutocompactThrash(pane)?.line).toContain("Autocompact is thrashing");
+});
+
+// Same pane, but the operator has queued a few lines into the composer — the
+// exact drift that the old bound could not absorb.
+test("paneAutocompactThrash: still a hit with a multi-line composer below the banner", () => {
+  const pane = [
+    "⏺ Autocompact is thrashing: the context refilled to the limit within 3 turns of",
+    "  the previous compact, 3 times in a row. A file being read or a tool output is",
+    "  likely too large for the context window. Try reading in smaller chunks, or use",
+    "  /clear to start fresh.",
+    "",
+    "✻ Sautéed for 11m 42s",
+    "────────────────────────────────────────",
+    "❯ 幫我睇下個 lane 做成點",
+    "  仲有頭先 telegram 個 prune",
+    "  同埋記住唔好 git add -A",
+    "  搞掂即刻同我講",
+    "────────────────────────────────────────",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+    "                                       0% until auto-compact",
+  ].join("\n");
+  expect(paneAutocompactThrash(pane)?.line).toContain("Autocompact is thrashing");
+});
+
+test("paneAutocompactThrash: ordinary idle pane / empty pane → null", () => {
+  expect(paneAutocompactThrash("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)")).toBeNull();
+  expect(paneAutocompactThrash("")).toBeNull();
+});

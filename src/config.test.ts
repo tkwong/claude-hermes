@@ -423,7 +423,7 @@ describe("loadSettings / reloadSettings", () => {
 });
 
 describe("contextRelief config (spec 2026-08-05)", () => {
-  test("defaults: enabled, 3h idle, 65%, 24h min-gap when absent", async () => {
+  test("defaults: enabled, 3h idle, 65%, 24h min-gap, thrash alert on when absent", async () => {
     await writeSettings(`{}`);
     const s = await config.reloadSettings();
     expect(s.contextRelief).toEqual({
@@ -431,6 +431,7 @@ describe("contextRelief config (spec 2026-08-05)", () => {
       idleMs: 3 * 60 * 60_000,
       contextPct: 65,
       minGapMs: 24 * 60 * 60_000,
+      thrashAlert: true,
     });
   });
 
@@ -441,6 +442,14 @@ describe("contextRelief config (spec 2026-08-05)", () => {
     expect(s.contextRelief?.idleMs).toBe(3 * 60 * 60_000);
     expect(s.contextRelief?.contextPct).toBe(65);
     expect(s.contextRelief?.minGapMs).toBe(24 * 60 * 60_000);
+    expect(s.contextRelief?.thrashAlert).toBe(true);
+  });
+
+  test("thrashAlert:false honored on its own (relief itself stays on)", async () => {
+    await writeSettings(`{"contextRelief": {"thrashAlert": false}}`);
+    const s = await config.reloadSettings();
+    expect(s.contextRelief?.thrashAlert).toBe(false);
+    expect(s.contextRelief?.enabled).toBe(true);
   });
 
   test("explicit values honored", async () => {
@@ -451,12 +460,13 @@ describe("contextRelief config (spec 2026-08-05)", () => {
       idleMs: 600_000,
       contextPct: 80,
       minGapMs: 3_600_000,
+      thrashAlert: true,
     });
   });
 
   test("garbage values fall back to defaults (fail-safe)", async () => {
     await writeSettings(
-      `{"contextRelief": {"enabled": "yes", "idleMs": "soon", "contextPct": 150, "minGapMs": -5}}`
+      `{"contextRelief": {"enabled": "yes", "idleMs": "soon", "contextPct": 150, "minGapMs": -5, "thrashAlert": "nope"}}`
     );
     const s = await config.reloadSettings();
     expect(s.contextRelief).toEqual({
@@ -464,6 +474,7 @@ describe("contextRelief config (spec 2026-08-05)", () => {
       idleMs: 3 * 60 * 60_000,
       contextPct: 65,
       minGapMs: 24 * 60 * 60_000,
+      thrashAlert: true,
     });
   });
 });
