@@ -61,7 +61,7 @@ const DEFAULT_SETTINGS: Settings = {
   logging: { includeBodies: false },
   memory: { dreamCron: false, dreamIntervalHours: 24, dreamAgeDays: 7 },
   learning: { captureCandidateSkills: true },
-  contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000, thrashAlert: true },
+  contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000, thrashAlert: true, thrashResetMs: 10 * 60_000 },
 };
 
 export interface HeartbeatExcludeWindow {
@@ -254,11 +254,20 @@ export interface ContextReliefConfig {
   minGapMs: number;
   /**
    * Alert the operator when Claude Code's own "Autocompact is thrashing" banner
-   * shows up in a lane's pane. Alert-ONLY — the relief cycle is not triggered,
+   * shows up in a lane's pane. The relief cycle itself is never triggered by it,
    * because a thrashing lane is busy compacting and cannot answer a distill.
    * Default true.
    */
   thrashAlert: boolean;
+  /**
+   * Auto-reset a lane whose autocompact has been thrashing CONTINUOUSLY for this
+   * long — a fresh session with no --resume, which is the only thing that breaks
+   * the loop (a recycle re-loads the same oversized context). Any owed reply is
+   * replayed against the fresh context, so the lane answers instead of needing a
+   * hand rescue. The reset re-arms the clock, so this doubles as the rate limit:
+   * at most one auto-reset per window. 0 disables it (alert only). Default 10min.
+   */
+  thrashResetMs: number;
 }
 
 export interface LearningConfig {
@@ -601,11 +610,13 @@ function parseContextReliefConfig(raw: any): ContextReliefConfig {
     contextPct: 65,
     minGapMs: 24 * 60 * 60_000,
     thrashAlert: true,
+    thrashResetMs: 10 * 60_000,
   };
   if (!raw || typeof raw !== "object") return { ...defaults };
   const idleMs = Number(raw.idleMs);
   const contextPct = Number(raw.contextPct);
   const minGapMs = Number(raw.minGapMs);
+  const thrashResetMs = Number(raw.thrashResetMs);
   return {
     enabled: raw.enabled !== false,
     idleMs: Number.isFinite(idleMs) && idleMs > 0 ? idleMs : defaults.idleMs,
@@ -617,6 +628,10 @@ function parseContextReliefConfig(raw: any): ContextReliefConfig {
         : defaults.contextPct,
     minGapMs: Number.isFinite(minGapMs) && minGapMs > 0 ? minGapMs : defaults.minGapMs,
     thrashAlert: raw.thrashAlert !== false,
+    // 0 is a real setting here ("alert only, never auto-reset"), unlike the
+    // gap/idle knobs above where 0 is always a mistake — so accept >= 0.
+    thrashResetMs:
+      Number.isFinite(thrashResetMs) && thrashResetMs >= 0 ? thrashResetMs : defaults.thrashResetMs,
   };
 }
 

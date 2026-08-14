@@ -172,6 +172,16 @@ export interface SessionEntry {
    * again.
    */
   thrashAlerted?: boolean;
+  /**
+   * Start of the CURRENT thrash episode — set the first sweep the banner is
+   * seen, cleared the moment it leaves the pane, so it measures one unbroken
+   * episode rather than a lifetime total. Drives the auto-reset grace
+   * (contextRelief.thrashResetMs) and doubles as its rate limit: a reset
+   * respawns the lane with a banner-free pane, so a second auto-reset needs
+   * another full grace period of continuous thrashing. In-memory only — a
+   * daemon restart re-arms the clock, matching `thrashAlerted`.
+   */
+  thrashSince?: number;
 }
 
 /**
@@ -374,6 +384,9 @@ export interface SessionSupervisorOptions {
     distillTimeoutMs?: number;
     /** Alert on Claude Code's "Autocompact is thrashing" banner. Default true. */
     thrashAlert?: boolean;
+    /** Auto-reset a lane whose autocompact has been thrashing continuously for
+     *  this long. 0 disables (alert only). Default 10 min. */
+    thrashResetMs?: number;
   };
   /**
    * Inject the distill inbound through the broker's normal durable-inbox path
@@ -905,6 +918,7 @@ const DEFAULT_RELIEF_IDLE_MS = 3 * 60 * 60_000; // idle this long before relief 
 const DEFAULT_RELIEF_CONTEXT_PCT = 65; // pane-footer "% context used" threshold
 const DEFAULT_RELIEF_MIN_GAP_MS = 24 * 60 * 60_000; // min gap between cycles on one lane
 const DEFAULT_RELIEF_DISTILL_TIMEOUT_MS = 15 * 60_000; // unanswered distill → abort, never reset
+const DEFAULT_THRASH_RESET_MS = 10 * 60_000; // continuous thrashing this long → auto-reset (0 = alert only)
 
 /**
  * The distill inbound injected by the context-relief cycle (spec 2026-08-05).
@@ -980,6 +994,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const reliefMinGapMs = opts.contextRelief?.minGapMs ?? DEFAULT_RELIEF_MIN_GAP_MS;
   const reliefDistillTimeoutMs = opts.contextRelief?.distillTimeoutMs ?? DEFAULT_RELIEF_DISTILL_TIMEOUT_MS;
   const reliefThrashAlert = opts.contextRelief?.thrashAlert !== false;
+  const thrashResetMs = opts.contextRelief?.thrashResetMs ?? DEFAULT_THRASH_RESET_MS;
   const injectRelief = opts.injectRelief;
   const reliefRowAnswered = opts.reliefRowAnswered;
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
@@ -2005,29 +2020,74 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // defeats BOTH cheap guards below: the compacts write the transcript
     // continuously (never idle) and leave a "✳ Compacting conversation…" status
     // line up (always busy), so a thrashing lane would otherwise be invisible
-    // here forever. ALERT-ONLY: it is mid-compact and could not answer a distill
-    // anyway. Latched per episode so the sweep doesn't spam, cleared the moment
-    // the banner leaves the pane. An owed reply outranks it — that lane belongs
-    // to the reply-SLA, which has its own thrash handling.
-    if (reliefThrashAlert && owedAt === null) {
-      const thrash = paneAutocompactThrash(pane);
-      if (thrash) {
-        if (!entry.thrashAlerted) {
-          entry.thrashAlerted = true;
-          log(`context-relief: autocompact thrashing on ${entry.sessionKey}: ${thrash.line}`);
-          try {
-            onAlert?.(
-              entry.sessionKey,
-              `autocompact thrashing — compact 完幾個 turn 又即刻爆滿,lane 卡死喺度;考慮 /clear 或者手動 reset: ${thrash.line}`,
-            );
-          } catch {
-            /* never crash the sweep */
-          }
+    // here forever.
+    //
+    // This block owns the WHOLE thrash lifecycle — clock, alert, auto-reset —
+    // because it is the one place that captures a pane for every live lane on
+    // every sweep. The reply-SLA's thrash branch only declines to recycle (a
+    // recycle re-loads the same bloated context); the rescue happens here.
+    //
+    // A distill is pointless mid-compact — the lane could not answer one — so a
+    // thrashing lane always returns. The clock runs for OWED lanes too: those
+    // are the ones that actually need rescuing, and skipping them would also
+    // leave a stale `thrashSince` behind that auto-resets a later episode
+    // instantly.
+    const thrash = paneAutocompactThrash(pane);
+    if (thrash) {
+      const since = entry.thrashSince ?? now();
+      entry.thrashSince = since;
+
+      // Alert once per episode. An owed lane is the reply-SLA's to narrate — it
+      // posts its own hold notice — so stay quiet there and just rescue.
+      if (reliefThrashAlert && owedAt === null && !entry.thrashAlerted) {
+        entry.thrashAlerted = true;
+        log(`context-relief: autocompact thrashing on ${entry.sessionKey}: ${thrash.line}`);
+        const plan =
+          thrashResetMs > 0
+            ? `再 thrash ${Math.round(thrashResetMs / 60_000)} 分鐘就自動開新 session`
+            : "考慮 /clear 或者手動 reset";
+        try {
+          onAlert?.(
+            entry.sessionKey,
+            `autocompact thrashing — compact 完幾個 turn 又即刻爆滿,lane 卡死喺度;${plan}: ${thrash.line}`,
+          );
+        } catch {
+          /* never crash the sweep */
         }
-        return;
       }
-      entry.thrashAlerted = false;
+
+      // Auto-reset once the episode has run unbroken for the full grace. The
+      // reset respawns the lane on a fresh session, so the pane comes back
+      // banner-free and this clock re-arms from zero — that IS the rate limit:
+      // at most one auto-reset per thrashResetMs of CONTINUOUS thrashing, no
+      // separate cooldown field needed. Delivered-but-unanswered rows replay on
+      // respawn, so an owed lane gets its question re-asked against the fresh
+      // context instead of needing a hand rescue.
+      if (thrashResetMs > 0 && now() - since >= thrashResetMs) {
+        entry.thrashSince = undefined;
+        entry.thrashAlerted = false;
+        log(
+          `context-relief: autocompact thrashing ${Math.round((now() - since) / 1000)}s on ${entry.sessionKey}; auto-resetting to a fresh session`,
+        );
+        pending.push(
+          resetLane(entry.sessionKey, "autocompact thrash auto-reset")
+            .then(() => {
+              try {
+                onStatus?.(
+                  entry.sessionKey,
+                  "🌀 autocompact 一直 thrash,已經自動開咗新 session / auto-reset after sustained autocompact thrashing",
+                );
+              } catch {
+                /* never crash the sweep */
+              }
+            })
+            .catch(() => undefined),
+        );
+      }
+      return;
     }
+    entry.thrashSince = undefined;
+    entry.thrashAlerted = false;
 
     if (entry.relayPending || entry.working) return;
     if (now() - (entry.reliefLastAt ?? 0) < reliefMinGapMs) return;
@@ -2314,20 +2374,23 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 //     so its mtime lands after the owed row and the lane gets
                 //     told to resend an answer nobody ever wrote (live misfire).
                 // A recycle is not the fix either: --resume reloads the same
-                // oversized context and thrashes again. Only a human /clear or a
-                // reset breaks the loop, so hold and SAY that. Self-clearing:
-                // once the banner stops rendering, the same owed row takes the
-                // normal path.
+                // oversized context and thrashes again. Only a reset (fresh
+                // session, no --resume) breaks the loop — and sweepContextRelief
+                // above owns that: it clocks the episode and auto-resets once it
+                // has run unbroken for contextRelief.thrashResetMs, replaying
+                // this very owed row against the fresh context. So the SLA's job
+                // here is just to hold and say so. Self-clearing: once the banner
+                // stops rendering, the same owed row takes the normal path.
                 log(`sweep: lane ${entry.sessionKey} SLA breach but autocompact is thrashing (owed ${owedS}s); holding — a recycle re-loads the same context`);
                 if (entry.thrashNotedOwedAt !== owedAt) {
                   entry.thrashNotedOwedAt = owedAt;
                   try {
-                    onStatus?.(entry.sessionKey, "🌀 context 一 compact 完又爆滿，lane 卡死喺度；要 /clear 或者 reset / autocompact thrashing — holding");
+                    onStatus?.(entry.sessionKey, "🌀 context 一 compact 完又爆滿，lane 卡死喺度；等緊自動開新 session / autocompact thrashing — holding for auto-reset");
                   } catch {
                     /* never crash the sweep */
                   }
                   try {
-                    onAlert?.(entry.sessionKey, `lane owes a reply but autocompact is thrashing — SLA holding, no recycle: ${thrash.line}`);
+                    onAlert?.(entry.sessionKey, `lane owes a reply but autocompact is thrashing — SLA holding, no recycle; context-relief will auto-reset: ${thrash.line}`);
                   } catch {
                     /* never crash the sweep */
                   }

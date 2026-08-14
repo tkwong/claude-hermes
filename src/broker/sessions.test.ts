@@ -3076,6 +3076,191 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(h.alerts.filter(isThrash)).toHaveLength(0);
     await h.sup.shutdown();
   });
+
+  // ── autocompact-thrash AUTO-RESET (item 2c, 2026-08-14) ────────────────────
+  // 2b alerted and stopped there. Production then showed why that isn't enough:
+  // the `main` lane thrashed while OWING a reply for ~47 minutes — the reply-SLA
+  // correctly refused to recycle (a recycle --resumes the same oversized context
+  // and thrashes again) and nothing else acted, so it took a hand /clear. 2c
+  // closes the loop: the same block clocks the episode and resets the lane onto
+  // a fresh session once it has thrashed UNBROKEN for thrashResetMs. The reset
+  // respawns on a banner-free pane, so the clock re-arms — that is also the rate
+  // limit, no separate cooldown field.
+  const THRASH_RESET_MS = 10 * 60_000; // DEFAULT_THRASH_RESET_MS
+
+  test("context-relief: a thrashing lane is not reset before the grace elapses", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock,
+    });
+    await h.sup.ensureSession("workspace:tr1", "/tmp/p");
+    h.sup.markPong("workspace:tr1");
+    clock += 2000;
+    h.sup.markPong("workspace:tr1");
+    await h.sup.sweep(); // episode starts here
+
+    clock += THRASH_RESET_MS - 1; // one tick short of the grace
+    h.sup.markPong("workspace:tr1");
+    await h.sup.sweep();
+    expect(h.sup.get("workspace:tr1")!.freshSessionId).toBeUndefined();
+    expect(h.alerts.filter(isThrash)).toHaveLength(1); // alerted, not rescued
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: sustained thrashing auto-resets the lane onto a fresh session", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock,
+    });
+    await h.sup.ensureSession("workspace:tr2", "/tmp/p");
+    h.sup.markPong("workspace:tr2");
+    clock += 2000;
+    h.sup.markPong("workspace:tr2");
+    await h.sup.sweep();
+    // The alert names the plan so the operator knows a rescue is coming.
+    expect(h.alerts.filter(isThrash)[0]).toContain("10 分鐘");
+
+    clock += THRASH_RESET_MS;
+    h.sup.markPong("workspace:tr2");
+    await h.sup.sweep();
+    const entry = h.sup.get("workspace:tr2")!;
+    expect(entry.freshSessionId).toBeDefined();
+    expect(entry.freshSessionId).not.toBe(sessionUuidFor("workspace:tr2"));
+    expect(h.statuses.some((s) => s.includes("🌀"))).toBe(true);
+    expect(h.statuses.some((s) => s.includes("🌀") && s.includes(" / "))).toBe(true);
+    expect(h.injects).toHaveLength(0); // never a distill — a thrashing lane can't answer one
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: the auto-reset re-arms its own clock — at most one per grace", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock,
+    });
+    await h.sup.ensureSession("workspace:tr3", "/tmp/p");
+    h.sup.markPong("workspace:tr3");
+    clock += 2000;
+    h.sup.markPong("workspace:tr3");
+    await h.sup.sweep();
+    clock += THRASH_RESET_MS;
+    h.sup.markPong("workspace:tr3");
+    await h.sup.sweep();
+    const first = h.sup.get("workspace:tr3")!.freshSessionId;
+    expect(first).toBeDefined();
+
+    // Pane still shows the banner (the respawned lane hasn't repainted yet in
+    // this harness), but the clock restarted → no second reset next sweep.
+    clock += 2000;
+    h.sup.markPong("workspace:tr3");
+    await h.sup.sweep();
+    expect(h.sup.get("workspace:tr3")!.freshSessionId).toBe(first);
+    expect(h.statuses.filter((s) => s.includes("🌀"))).toHaveLength(1);
+
+    // Another FULL grace of unbroken thrashing → a second reset is allowed.
+    clock += THRASH_RESET_MS;
+    h.sup.markPong("workspace:tr3");
+    await h.sup.sweep();
+    expect(h.sup.get("workspace:tr3")!.freshSessionId).not.toBe(first);
+    expect(h.statuses.filter((s) => s.includes("🌀"))).toHaveLength(2);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: a break in the banner re-arms the auto-reset clock", async () => {
+    let clock = 1_000_000;
+    let pane = RELIEF_THRASH_PANE;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => pane,
+      transcriptMtimeMs: () => clock,
+    });
+    await h.sup.ensureSession("workspace:tr4", "/tmp/p");
+    h.sup.markPong("workspace:tr4");
+    clock += 2000;
+    h.sup.markPong("workspace:tr4");
+    await h.sup.sweep();
+    clock += THRASH_RESET_MS - 60_000; // 9 minutes into the episode
+    h.sup.markPong("workspace:tr4");
+    await h.sup.sweep();
+    expect(h.sup.get("workspace:tr4")!.freshSessionId).toBeUndefined();
+
+    // Banner clears for one sweep — the episode is over, whatever it accrued.
+    pane = RELIEF_IDLE_PANE_93;
+    clock += 2000;
+    h.sup.markPong("workspace:tr4");
+    await h.sup.sweep();
+
+    // A new episode starts from zero: another 9 minutes still must not reset. If
+    // the clock had carried the first episode's 9 minutes it would fire here.
+    pane = RELIEF_THRASH_PANE;
+    clock += 2000;
+    h.sup.markPong("workspace:tr4");
+    await h.sup.sweep();
+    clock += THRASH_RESET_MS - 60_000;
+    h.sup.markPong("workspace:tr4");
+    await h.sup.sweep();
+    expect(h.sup.get("workspace:tr4")!.freshSessionId).toBeUndefined();
+    expect(h.injects).toHaveLength(0);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: thrashResetMs:0 keeps the alert but never auto-resets", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock,
+      contextRelief: {
+        enabled: true,
+        idleMs: 1000,
+        contextPct: 65,
+        minGapMs: 100_000,
+        distillTimeoutMs: 5_000,
+        thrashResetMs: 0,
+      },
+    });
+    await h.sup.ensureSession("workspace:tr5", "/tmp/p");
+    h.sup.markPong("workspace:tr5");
+    clock += 2000;
+    h.sup.markPong("workspace:tr5");
+    await h.sup.sweep();
+    expect(h.alerts.filter(isThrash)).toHaveLength(1);
+    expect(h.alerts.filter(isThrash)[0]).toContain("/clear"); // asks for a hand instead
+
+    clock += THRASH_RESET_MS * 2; // twice the default grace, still nothing
+    h.sup.markPong("workspace:tr5");
+    await h.sup.sweep();
+    expect(h.sup.get("workspace:tr5")!.freshSessionId).toBeUndefined();
+    expect(h.statuses.some((s) => s.includes("🌀"))).toBe(false);
+    await h.sup.shutdown();
+  });
+
+  test("context-relief: an OWED thrashing lane still auto-resets (the SLA can only hold)", async () => {
+    let clock = 1_000_000;
+    const h = makeReliefSup({
+      clock: () => clock,
+      pane: () => RELIEF_THRASH_PANE,
+      transcriptMtimeMs: () => clock,
+      owed: () => clock - 100, // owing, but far too fresh to breach the SLA
+    });
+    await h.sup.ensureSession("workspace:tr6", "/tmp/p");
+    h.sup.markPong("workspace:tr6");
+    clock += 2000;
+    h.sup.markPong("workspace:tr6");
+    await h.sup.sweep();
+    clock += THRASH_RESET_MS;
+    h.sup.markPong("workspace:tr6");
+    await h.sup.sweep();
+    const entry = h.sup.get("workspace:tr6")!;
+    expect(entry.freshSessionId).toBeDefined(); // the case that took a hand /clear
+    expect(h.alerts.filter(isThrash)).toHaveLength(0); // narration stays the SLA's
+    await h.sup.shutdown();
+  });
 });
 
 // #84: recycleReasonCategory collapses the (timing/count-embedding, "(sweep)"-
