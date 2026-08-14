@@ -244,6 +244,73 @@ export function paneAutocompactThrash(paneText: string): AutocompactThrash | nul
   return null;
 }
 
+/** A transcript row only counts as "the lane answered" if the assistant emitted
+ *  PROSE. tool_use-only and thinking-only rows are the lane *working*, which the
+ *  busy-defer arm already owns; counting them here would re-create the very
+ *  false-positive this function exists to kill. */
+type TranscriptRow = {
+  type?: unknown;
+  timestamp?: unknown;
+  isSidechain?: unknown;
+  isCompactSummary?: unknown;
+  message?: { content?: unknown } | null;
+};
+
+/**
+ * Timestamp (epoch-ms) of the newest main-chain assistant turn that actually
+ * emitted text, from a slice of a lane's `.jsonl` transcript — or null if the
+ * slice holds none. Pure function; the caller tail-reads the file.
+ *
+ * Why this exists: the reply-SLA's "did claude already answer?" test was the
+ * transcript's FILE MTIME (`slaTx > owedAt`), which any write forges. Measured
+ * on one real 2.6 MB lane transcript (2026-08-14): 22 main-chain assistant rows
+ * carried text, against 138 tool_use, 91 thinking, 178 attachment, 162
+ * mode/last-prompt/permission-mode bookkeeping rows — and 11 `isCompactSummary`
+ * rows, one per autocompact. So a thrashing lane bumps that mtime repeatedly
+ * while writing nothing a user could read, and the SLA concludes it answered:
+ * it then nudges the lane to "resend the answer you already wrote" (there is
+ * none), and once the nudge budget is spent, recycles it.
+ *
+ * Sidechain (subagent) rows are excluded deliberately — a subagent writing prose
+ * into its own branch is not the lane replying to the user.
+ *
+ * Tolerant by construction: the caller starts reading mid-file, so the first
+ * line is normally a fragment, and any unparseable row is skipped rather than
+ * thrown. Rows are append-ordered, so the scan runs backwards and stops at the
+ * first qualifying row.
+ */
+export function lastAssistantTextMs(jsonl: string): number | null {
+  const lines = jsonl.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let row: TranscriptRow;
+    try {
+      row = JSON.parse(line) as TranscriptRow;
+    } catch {
+      continue; // truncated head fragment, or a partially-flushed tail row
+    }
+    if (row?.type !== "assistant") continue;
+    if (row.isSidechain === true) continue;
+    if (row.isCompactSummary) continue;
+    const content = row.message?.content;
+    if (!Array.isArray(content)) continue;
+    const hasText = content.some(
+      (c) =>
+        typeof c === "object" && c !== null &&
+        (c as { type?: unknown }).type === "text" &&
+        typeof (c as { text?: unknown }).text === "string" &&
+        ((c as { text: string }).text).trim() !== "",
+    );
+    if (!hasText) continue;
+    if (typeof row.timestamp !== "string") continue;
+    const ms = Date.parse(row.timestamp);
+    if (!Number.isFinite(ms)) continue;
+    return ms;
+  }
+  return null;
+}
+
 export interface ActivityWatcher { stop: () => void; }
 
 export function watchTranscriptActivity(opts: {

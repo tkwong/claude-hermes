@@ -28,12 +28,24 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { hermesDir } from "../paths";
 import {
+  lastAssistantTextMs,
   paneAutocompactThrash,
   paneUpstreamBlock,
   parseContextPct,
@@ -440,6 +452,11 @@ export interface SessionSupervisorOptions {
    *  transcript as "actively working" so a silent long job is never reaped or
    *  recycled. */
   transcriptMtimeMs?: (cwd: string, uuid: string) => number | null;
+  /** Injectable "when did claude last write PROSE?" probe (epoch-ms or null).
+   *  Default = tail-read of the lane's .jsonl. The reply-SLA uses this, not the
+   *  mtime above, to decide whether an owed row was already answered — an
+   *  autocompact write bumps the mtime but produces no assistant text. */
+  transcriptAssistantTextMs?: (cwd: string, uuid: string) => number | null;
 }
 
 export interface SessionSupervisor {
@@ -933,6 +950,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const now = opts.now ?? (() => Date.now());
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
   const transcriptMtimeFn = opts.transcriptMtimeMs ?? transcriptMtimeMs;
+  const transcriptAssistantTextFn = opts.transcriptAssistantTextMs ?? transcriptAssistantTextMs;
   const replySlaMs = opts.replySlaMs ?? 300_000;
   const slaMaxRecycles = opts.slaMaxRecycles ?? DEFAULT_SLA_MAX_RECYCLES;
   const relayBoundMs = opts.relayBoundMs ?? 600_000;
@@ -1860,6 +1878,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return transcriptMtimeFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
   }
 
+  /** Returns when the lane last wrote assistant PROSE (epoch-ms) or null. */
+  function laneAssistantTextMs(entry: SessionEntry): number | null {
+    return transcriptAssistantTextFn(
+      entry.cwd,
+      entry.freshSessionId ?? sessionUuidFor(entry.sessionKey),
+    );
+  }
+
   /**
    * End a working burst (spec 2026-07-19): clear the channel ⏳ if one was posted
    * (onWorking null), drop the state, and stamp the min-gap unless the clear is a
@@ -2357,7 +2383,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // across recycles, like slaRecycles), nudgeCooldownMs apart; only when
                 // the budget is exhausted does the recycle + N-cap path below own it.
                 if (entry.nudge && entry.nudge.owedAt !== owedAt) entry.nudge = undefined;
-                const answeredAfterOwed = slaTx !== null && slaTx > owedAt;
+                // NOT the transcript mtime (2026-08-14). The nudge's premise is
+                // "claude wrote the answer as bare text and forgot the reply tool",
+                // so the honest test is: did it emit assistant PROSE after the row
+                // arrived? The mtime says only "the file was written", and an
+                // autocompact (or any bookkeeping row) writes plenty while producing
+                // nothing a user could read — a thrashing lane therefore reads as
+                // "answered", gets nudged to resend an answer that was never written,
+                // and is recycled once the nudge budget runs out. Read lazily: only
+                // this arm needs it, and it costs a tail-read of the .jsonl.
+                const txAssist = laneAssistantTextMs(entry);
+                const answeredAfterOwed = txAssist !== null && txAssist > owedAt;
                 let nudgeHolds = false;
                 if (answeredAfterOwed && now() - entry.bootAt < nudgeBootGraceMs) {
                   // Boot-grace (2026-07-18): a just-(re)spawned lane inherits old
@@ -2742,6 +2778,45 @@ export function transcriptMtimeMs(cwd: string, uuid: string, home = process.env.
     return statSync(transcriptPathFor(cwd, uuid, home)).mtimeMs;
   } catch {
     return null; // no transcript yet (brand-new session) or unreadable
+  }
+}
+
+/** How much of the transcript tail the assistant-text probe reads. Transcripts
+ *  reach megabytes, and this runs per breached lane per sweep, so it is bounded
+ *  rather than a whole-file read. Generous on purpose: falling off the front of
+ *  the window reads as "no text answer", which sends the row down the recycle
+ *  path — the direction that costs the user a lane. 512 KiB covers hundreds of
+ *  rows on a real transcript. */
+const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+
+/**
+ * Epoch-ms of the lane's newest main-chain assistant turn that emitted text, or
+ * null. The reply-SLA's honest "did claude answer?" probe — see
+ * lastAssistantTextMs for why the file mtime cannot serve that role.
+ */
+export function transcriptAssistantTextMs(
+  cwd: string,
+  uuid: string,
+  home = process.env.HOME ?? homedir(),
+): number | null {
+  let fd: number | null = null;
+  try {
+    const p = transcriptPathFor(cwd, uuid, home);
+    const size = statSync(p).size;
+    const len = Math.min(size, TRANSCRIPT_TAIL_BYTES);
+    if (len <= 0) return null;
+    fd = openSync(p, "r");
+    const buf = Buffer.allocUnsafe(len);
+    // Starting mid-file can split a UTF-8 sequence; that only mangles the head
+    // fragment, which is not a whole JSON row and is skipped either way.
+    const read = readSync(fd, buf, 0, len, size - len);
+    return lastAssistantTextMs(buf.toString("utf8", 0, read));
+  } catch {
+    return null; // no transcript yet (brand-new session) or unreadable
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* fd already gone — nothing to salvage */ }
+    }
   }
 }
 

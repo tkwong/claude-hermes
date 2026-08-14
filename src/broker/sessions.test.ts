@@ -1545,6 +1545,7 @@ describe("session supervisor (stubbed spawn)", () => {
       nudgeBootGraceMs: 180_000,
       nudgeCooldownMs: 1,
       transcriptMtimeMs: () => 8_030_000, // advanced after owedAt, then idle → nudge-eligible
+      transcriptAssistantTextMs: () => 8_030_000, // ...and what it wrote was PROSE
       oldestUnansweredAt: () => owed,
       capturePaneText: () => "",
       sendKeys: (_n, keys) => {
@@ -1628,6 +1629,7 @@ describe("session supervisor (stubbed spawn)", () => {
       nudgeCooldownMs: 120_000,
       nudgeMaxCount: 2,
       transcriptMtimeMs: () => 9_030_000, // advanced after owedAt → nudge path
+      transcriptAssistantTextMs: () => 9_030_000, // ...with actual assistant text
       oldestUnansweredAt: () => owed,
       capturePaneText: () => "", // idle pane
       sendKeys: () => {},
@@ -1671,6 +1673,7 @@ describe("session supervisor (stubbed spawn)", () => {
       nudgeCooldownMs: 120_000,
       nudgeMaxCount: 2,
       transcriptMtimeMs: () => txMtime,
+      transcriptAssistantTextMs: () => txMtime, // and it was PROSE, not a bookkeeping row
       oldestUnansweredAt: () => owed,
       owedChatId: () => "chan-42",
       capturePaneText: () => "", // idle pane: no selector, no busy status
@@ -1753,6 +1756,74 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.sweep();
     expect(sent).toHaveLength(0); // never nudged
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
+
+  test("reply-egress nudge: the transcript advanced but claude wrote no PROSE (autocompact) → no nudge", async () => {
+    // 2026-08-14. "answered?" used to be the transcript's FILE MTIME, which any
+    // write forges. An autocompact appends `isCompactSummary` rows and bookkeeping
+    // rows by the dozen while producing nothing a user could read — measured on one
+    // real 2.6 MB lane transcript: 11 compact-summary + 162 bookkeeping rows against
+    // 22 main-chain assistant-text rows. The lane was then told to "resend the answer
+    // you already wrote" (there was none) and recycled once the budget ran out.
+    let clock = 9_000_000;
+    const sent: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 9_030_000, // file written 30s after the row arrived...
+      transcriptAssistantTextMs: () => null, // ...but not one line of assistant text
+      oldestUnansweredAt: () => 9_000_000,
+      capturePaneText: () => "", // idle pane: neither busy nor thrashing
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:nx", "/tmp/p");
+    sup.markPong("workspace:nx");
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    clock += 80_000;
+    sup.markPong("workspace:nx");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:nx");
+    await sup.sweep();
+    expect(sent).toHaveLength(0); // never nudged to resend an answer nobody wrote
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
+
+  test("reply-egress nudge: the only assistant prose predates the owed row → no nudge", async () => {
+    // The lane answered the PREVIOUS message and then went quiet on this one. Prose
+    // exists in the transcript, but none of it postdates the row that is owed.
+    let clock = 9_000_000;
+    const sent: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 9_030_000,
+      transcriptAssistantTextMs: () => 8_900_000, // prose, but from before owedAt
+      oldestUnansweredAt: () => 9_000_000,
+      capturePaneText: () => "",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:np", "/tmp/p");
+    sup.markPong("workspace:np");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:np");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:np");
+    await sup.sweep();
+    expect(sent).toHaveLength(0);
     await sup.shutdown();
   });
 
@@ -2104,6 +2175,7 @@ describe("session supervisor (stubbed spawn)", () => {
       nudgeCooldownMs: 120_000,
       nudgeMaxCount: 1, // tiny budget so exhaustion is immediate
       transcriptMtimeMs: () => txMtime,
+      transcriptAssistantTextMs: () => txMtime, // claude wrote prose each time
       oldestUnansweredAt: () => owed,
       capturePaneText: () => "",
       sendKeys: (_n, keys) => {

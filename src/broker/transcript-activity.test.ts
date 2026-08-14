@@ -456,3 +456,126 @@ test("paneAutocompactThrash: ordinary idle pane / empty pane → null", () => {
   expect(paneAutocompactThrash("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)")).toBeNull();
   expect(paneAutocompactThrash("")).toBeNull();
 });
+
+// ---------------------------------------------------------------------------
+// lastAssistantTextMs — the reply-SLA's honest "did claude answer?" probe.
+//
+// Fixtures below copy the shapes off a real 2.6 MB lane transcript (2026-08-14),
+// where the census was: 178 attachment, 138 assistant+tool_use, 137 user+
+// tool_result, 91 assistant+thinking, 162 mode/last-prompt/permission-mode
+// bookkeeping and 11 isCompactSummary rows — against only 22 main-chain
+// assistant rows that actually carried text. Every one of those non-text rows
+// bumps the file mtime, which is exactly why the mtime cannot answer this
+// question.
+
+import { lastAssistantTextMs } from "./transcript-activity";
+
+const T1 = "2026-08-14T02:00:00.000Z";
+const T2 = "2026-08-14T03:00:00.000Z";
+
+const rowAssistantText = (ts: string, text = "搞掂,已經 deploy 咗") =>
+  JSON.stringify({
+    parentUuid: "0d329a6c",
+    isSidechain: false,
+    type: "assistant",
+    timestamp: ts,
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+
+const rowToolUse = (ts: string) =>
+  JSON.stringify({
+    isSidechain: false,
+    type: "assistant",
+    timestamp: ts,
+    message: { role: "assistant", content: [{ type: "tool_use", name: "Read", input: {} }] },
+  });
+
+const rowThinking = (ts: string) =>
+  JSON.stringify({
+    isSidechain: false,
+    type: "assistant",
+    timestamp: ts,
+    message: { role: "assistant", content: [{ type: "thinking", thinking: "諗緊" }] },
+  });
+
+// Verbatim shape of a real autocompact row: type "user", content a bare string.
+const rowCompactSummary = (ts: string) =>
+  JSON.stringify({
+    isSidechain: false,
+    type: "user",
+    isCompactSummary: true,
+    isVisibleInTranscriptOnly: true,
+    timestamp: ts,
+    message: { role: "user", content: "This session is being continued from…" },
+  });
+
+test("lastAssistantTextMs: a main-chain assistant text row → its timestamp", () => {
+  expect(lastAssistantTextMs(rowAssistantText(T1))).toBe(Date.parse(T1));
+});
+
+test("lastAssistantTextMs: returns the NEWEST text row, not the first one seen", () => {
+  const jsonl = [rowAssistantText(T1), rowToolUse(T2), rowAssistantText(T2)].join("\n");
+  expect(lastAssistantTextMs(jsonl)).toBe(Date.parse(T2));
+});
+
+// The whole point of the change: an autocompact writes rows (and so bumps the
+// mtime) while producing nothing the user could read.
+test("lastAssistantTextMs: a compact-summary row does NOT count as an answer", () => {
+  expect(lastAssistantTextMs(rowCompactSummary(T2))).toBeNull();
+});
+
+test("lastAssistantTextMs: prose at T1 then a compact at T2 → still T1", () => {
+  const jsonl = [rowAssistantText(T1), rowCompactSummary(T2)].join("\n");
+  expect(lastAssistantTextMs(jsonl)).toBe(Date.parse(T1));
+});
+
+// tool_use / thinking rows are the lane WORKING — that is the busy-defer arm's
+// job, and counting them here would rebuild the false positive being removed.
+test("lastAssistantTextMs: tool_use-only and thinking-only rows → null", () => {
+  expect(lastAssistantTextMs([rowToolUse(T1), rowThinking(T2)].join("\n"))).toBeNull();
+});
+
+test("lastAssistantTextMs: an empty / whitespace text block does not count", () => {
+  expect(lastAssistantTextMs(rowAssistantText(T1, "   "))).toBeNull();
+});
+
+// A subagent writing prose into its own branch is not the lane replying.
+test("lastAssistantTextMs: sidechain prose is ignored", () => {
+  const side = JSON.stringify({
+    isSidechain: true,
+    type: "assistant",
+    timestamp: T2,
+    message: { role: "assistant", content: [{ type: "text", text: "subagent 報告" }] },
+  });
+  expect(lastAssistantTextMs([rowAssistantText(T1), side].join("\n"))).toBe(Date.parse(T1));
+});
+
+// The caller tail-reads from a byte offset, so line 1 is normally a fragment and
+// the last line can be half-flushed. Neither may throw, and neither may blind
+// the scan to the good rows in between.
+test("lastAssistantTextMs: truncated head and tail fragments are skipped", () => {
+  const jsonl = ['ail":"broken","typ', rowAssistantText(T1), '{"type":"assistant","time'].join("\n");
+  expect(lastAssistantTextMs(jsonl)).toBe(Date.parse(T1));
+});
+
+test("lastAssistantTextMs: empty input / no qualifying row → null", () => {
+  expect(lastAssistantTextMs("")).toBeNull();
+  expect(lastAssistantTextMs("\n\n")).toBeNull();
+  expect(lastAssistantTextMs(JSON.stringify({ type: "system", timestamp: T1 }))).toBeNull();
+});
+
+test("lastAssistantTextMs: a text row with an unusable timestamp → null, not NaN", () => {
+  const noTs = JSON.stringify({
+    isSidechain: false,
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "hi" }] },
+  });
+  const badTs = JSON.stringify({
+    isSidechain: false,
+    type: "assistant",
+    timestamp: "not-a-date",
+    message: { role: "assistant", content: [{ type: "text", text: "hi" }] },
+  });
+  expect(lastAssistantTextMs(noTs)).toBeNull();
+  expect(lastAssistantTextMs(badTs)).toBeNull();
+});
