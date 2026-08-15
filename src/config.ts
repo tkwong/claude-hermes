@@ -53,7 +53,7 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToTelegram: false,
     forwardToDiscord: false,
   },
-  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, streamChannels: [], workingIndicator: true },
+  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, groupRespondToAll: {}, streamChannels: [], workingIndicator: true },
   discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "" },
@@ -62,6 +62,7 @@ const DEFAULT_SETTINGS: Settings = {
   memory: { dreamCron: false, dreamIntervalHours: 24, dreamAgeDays: 7 },
   learning: { captureCandidateSkills: true },
   contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000, thrashAlert: true, thrashResetMs: 10 * 60_000 },
+  strictMcpConfig: {},
 };
 
 export interface HeartbeatExcludeWindow {
@@ -102,6 +103,15 @@ export interface TelegramConfig {
    * The allowlist still gates WHO. Default false = the conservative mention gate.
    */
   respondToAllGroupMessages?: boolean;
+  /**
+   * Per-group override of `respondToAllGroupMessages`, keyed by chat_id string
+   * (same key space as `groupDirectories`). An entry always wins over the
+   * global flag, so this works in both directions: `true` opts ONE group into
+   * same-brain mode while every other group keeps the mention gate, and
+   * `false` opts one group out when the global flag is on. Absent key = fall
+   * back to the global flag. Default {}.
+   */
+  groupRespondToAll?: Record<string, boolean>;
   /** Chat IDs (as strings) that get the opt-in live activity feed (native status line + subagent tree). */
   streamChannels?: string[];
   /**
@@ -241,6 +251,24 @@ export interface Settings {
    * `parseSettings`.
    */
   contextRelief?: ContextReliefConfig;
+  /**
+   * Per-lane MCP diet (context-floor item 1). Key = the lane's cwd (absolute
+   * path, exactly as it appears in `channelDirectories` / `groupDirectories`);
+   * value = opt this lane into `--strict-mcp-config`. Default {} — NOBODY is
+   * strict, and there is deliberately NO wildcard/global switch: a lane that
+   * loses a server it depends on (gmail, browser-pool) dies silently, so the
+   * blast radius stays one cwd at a time.
+   *
+   * Measured 2026-08-15 on this host (two tmux lanes, same flags apart from
+   * this one): the control spawned ELEVEN MCP servers — including the channel
+   * shim `bun run --cwd .../discord/0.0.4 … start` — while the
+   * `--strict-mcp-config` lane spawned ZERO. No shim means no `reply` tool,
+   * i.e. a permanently mute lane. So hermes never passes the flag bare: an
+   * opted-in lane also gets `--mcp-config <generated>` naming the channel
+   * plugin's own server, which is what keeps `reply`/`progress` alive while
+   * the other ~50 tools stay out of the context floor.
+   */
+  strictMcpConfig?: Record<string, boolean>;
 }
 
 export interface ContextReliefConfig {
@@ -519,6 +547,17 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
           : {},
       useBrokerSessions: raw.telegram?.useBrokerSessions === true,
       respondToAllGroupMessages: raw.telegram?.respondToAllGroupMessages === true,
+      // Per-group override. Only real booleans are kept: a typo'd "true" string
+      // must NOT silently flip a group into same-brain mode, it falls through
+      // to the global flag instead.
+      groupRespondToAll:
+        raw.telegram?.groupRespondToAll && typeof raw.telegram.groupRespondToAll === "object"
+          ? Object.fromEntries(
+              Object.entries(raw.telegram.groupRespondToAll as Record<string, unknown>)
+                .filter(([, v]) => typeof v === "boolean")
+                .map(([k, v]) => [String(k), v as boolean]),
+            )
+          : {},
       // Raw-source extraction preserves unquoted 64-bit ids (#81); map(String)
       // fallback covers in-memory test injection where no rawIds were passed.
       streamChannels: (rawIds?.telegramStreamChannels.length ?? 0) > 0
@@ -600,6 +639,17 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
     memory: parseMemoryConfig(raw.memory),
     learning: parseLearningConfig(raw.learning),
     contextRelief: parseContextReliefConfig(raw.contextRelief),
+    // Same shape as discord.channelDirectories, but boolean-valued: cwd -> strict.
+    // Anything non-boolean is dropped rather than coerced — a typo'd value must
+    // not silently opt a lane into losing its tools.
+    strictMcpConfig:
+      raw.strictMcpConfig && typeof raw.strictMcpConfig === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.strictMcpConfig as Record<string, unknown>)
+              .filter(([, v]) => typeof v === "boolean")
+              .map(([k, v]) => [String(k), v as boolean]),
+          )
+        : {},
   };
 }
 

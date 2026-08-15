@@ -286,6 +286,51 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().telegram.respondToAllGroupMessages).toBe(false);
   });
 
+  test("telegram.groupRespondToAll: per-group override parses in BOTH directions (default {})", async () => {
+    // The whole point of the map: one group can be in same-brain mode while the
+    // others keep the mention gate — and with the global flag ON, one group can
+    // be pulled back OUT. Both directions live in the same map.
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "t",
+          allowedUserIds: [1],
+          respondToAllGroupMessages: true,
+          groupRespondToAll: { "-100": false, "-200": true },
+        },
+      }),
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.groupRespondToAll).toEqual({ "-100": false, "-200": true });
+
+    // Absent → {} (nobody overridden; the global flag decides everyone)
+    await writeSettings(JSON.stringify({ telegram: { token: "t", allowedUserIds: [1] } }));
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.groupRespondToAll).toEqual({});
+  });
+
+  test("telegram.groupRespondToAll drops non-boolean values (a typo'd \"true\" must NOT flip a group)", async () => {
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "t",
+          allowedUserIds: [1],
+          groupRespondToAll: { "-100": "true", "-200": 1, "-300": null, "-400": true },
+        },
+      }),
+    );
+    await config.reloadSettings();
+    // Only the real boolean survives; the rest fall through to the global flag.
+    expect(config.getSettings().telegram.groupRespondToAll).toEqual({ "-400": true });
+
+    // Wrong shape entirely → {} rather than a crash.
+    await writeSettings(
+      JSON.stringify({ telegram: { token: "t", allowedUserIds: [1], groupRespondToAll: ["-100"] } }),
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.groupRespondToAll).toEqual({});
+  });
+
   test("telegram.legacyBots parses valid entries (token+cwd required, label/allowedUserIds optional)", async () => {
     await writeSettings(
       JSON.stringify({
@@ -498,5 +543,35 @@ describe("contextRelief config (spec 2026-08-05)", () => {
     await writeSettings(`{"contextRelief": {"thrashResetMs": -1}}`);
     const s = await config.reloadSettings();
     expect(s.contextRelief?.thrashResetMs).toBe(10 * 60_000);
+  });
+});
+
+describe("strictMcpConfig (context-floor item 1)", () => {
+  test("defaults to {} — nobody is on the MCP diet unless named", async () => {
+    await writeSettings(`{}`);
+    expect((await config.reloadSettings()).strictMcpConfig).toEqual({});
+  });
+
+  test("opt-in is per-cwd, and false is preserved (an explicit 'not this one')", async () => {
+    await writeSettings(`{"strictMcpConfig": {"/Users/b/Projects/slim": true, "/Users/b/Projects/fat": false}}`);
+    const s = await config.reloadSettings();
+    expect(s.strictMcpConfig).toEqual({
+      "/Users/b/Projects/slim": true,
+      "/Users/b/Projects/fat": false,
+    });
+  });
+
+  test("non-boolean values are dropped, not coerced", async () => {
+    // Losing MCP tools is silent (the lane still prints its Channels banner), so a
+    // typo'd "true"/1 must never opt a lane in. Drop the entry and leave it fat.
+    await writeSettings(
+      `{"strictMcpConfig": {"/a": "true", "/b": 1, "/c": null, "/d": {"on": true}, "/e": true}}`
+    );
+    expect((await config.reloadSettings()).strictMcpConfig).toEqual({ "/e": true });
+  });
+
+  test("a non-object strictMcpConfig falls back to {} rather than throwing", async () => {
+    await writeSettings(`{"strictMcpConfig": "all"}`);
+    expect((await config.reloadSettings()).strictMcpConfig).toEqual({});
   });
 });

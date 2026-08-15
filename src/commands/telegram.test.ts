@@ -11,7 +11,8 @@ import {
   writeOffset,
   groupTriggerReason,
   buildLegacyGatewayConfigs,
-  withLiveGroupDirectories,
+  withLiveGroupSettings,
+  resolveRespondToAll,
   extractTelegramCommandArg,
   buildTelegramPeekReply,
   buildTelegramDaemonReply,
@@ -390,6 +391,7 @@ describe("buildLegacyGatewayConfigs", () => {
         allowedUserIds: [42, 43],
         groupDirectories: { "-100": "/p/mapped" },
         respondToAllGroupMessages: true,
+        groupRespondToAll: {},
         defaultCwd: "/p/projA",
         offsetKey: "teamA",
       },
@@ -398,6 +400,7 @@ describe("buildLegacyGatewayConfigs", () => {
         allowedUserIds: [42, 43],
         groupDirectories: { "-100": "/p/mapped" },
         respondToAllGroupMessages: true,
+        groupRespondToAll: {},
         defaultCwd: "/p/projB",
         offsetKey: "legacy1", // no label → positional key (stable across restarts as long as order holds)
       },
@@ -432,7 +435,7 @@ describe("buildLegacyGatewayConfigs", () => {
     ];
     const configs = buildLegacyGatewayConfigs({ ...main, legacyBots }, provider);
     expect(configs.map((c) => c.liveGroupDirectories)).toEqual([provider, provider]);
-    expect(withLiveGroupDirectories(configs[0]!).groupDirectories).toEqual({ "-900": "/p/added-later" });
+    expect(withLiveGroupSettings(configs[0]!).groupDirectories).toEqual({ "-900": "/p/added-later" });
   });
 });
 
@@ -442,7 +445,7 @@ describe("buildLegacyGatewayConfigs", () => {
 // read live. These lock the swap in — and lock down what must NOT be swapped.
 // ---------------------------------------------------------------------------
 
-describe("withLiveGroupDirectories", () => {
+describe("withLiveGroupSettings", () => {
   const captured = { "-100": "/p/captured" };
   const base = {
     token: "tok",
@@ -453,17 +456,17 @@ describe("withLiveGroupDirectories", () => {
   };
 
   test("no provider wired → the captured config is returned as-is (tests/embedders unaffected)", () => {
-    expect(withLiveGroupDirectories(base)).toBe(base);
+    expect(withLiveGroupSettings(base)).toBe(base);
   });
 
   test("provider wired → its map replaces the captured one", () => {
     const live = { "-100": "/p/captured", "-900": "/p/added-later" };
-    const out = withLiveGroupDirectories({ ...base, liveGroupDirectories: () => live });
+    const out = withLiveGroupSettings({ ...base, liveGroupDirectories: () => live });
     expect(out.groupDirectories).toEqual(live);
   });
 
   test("ONLY groupDirectories goes live — token/defaultCwd/allowedUserIds/offsetKey are per-gateway identity", () => {
-    const out = withLiveGroupDirectories({ ...base, liveGroupDirectories: () => ({ "-900": "/p/x" }) });
+    const out = withLiveGroupSettings({ ...base, liveGroupDirectories: () => ({ "-900": "/p/x" }) });
     expect(out.token).toBe("tok");
     expect(out.defaultCwd).toBe("/p/legacy");
     expect(out.allowedUserIds).toEqual([42]);
@@ -471,7 +474,7 @@ describe("withLiveGroupDirectories", () => {
   });
 
   test("provider throws → falls back to the captured map (getSettings() throws when uncached)", () => {
-    const out = withLiveGroupDirectories({
+    const out = withLiveGroupSettings({
       ...base,
       liveGroupDirectories: () => {
         throw new Error("Settings not loaded. Call loadSettings() first.");
@@ -481,7 +484,7 @@ describe("withLiveGroupDirectories", () => {
   });
 
   test("provider returns nothing → falls back to the captured map", () => {
-    const out = withLiveGroupDirectories({
+    const out = withLiveGroupSettings({
       ...base,
       liveGroupDirectories: () => undefined as unknown as Record<string, string>,
     });
@@ -489,8 +492,79 @@ describe("withLiveGroupDirectories", () => {
   });
 
   test("the captured config is never mutated (the gateway keeps its own identity)", () => {
-    withLiveGroupDirectories({ ...base, liveGroupDirectories: () => ({ "-900": "/p/x" }) });
+    withLiveGroupSettings({ ...base, liveGroupDirectories: () => ({ "-900": "/p/x" }) });
     expect(base.groupDirectories).toEqual({ "-100": "/p/captured" });
+  });
+
+  test("groupRespondToAll goes live too, and INDEPENDENTLY of groupDirectories", () => {
+    const out = withLiveGroupSettings({
+      ...base,
+      groupRespondToAll: { "-100": false } as Record<string, boolean>,
+      liveGroupRespondToAll: () => ({ "-100": true }),
+    });
+    expect(out.groupRespondToAll).toEqual({ "-100": true });
+    // no liveGroupDirectories wired → that map must stay captured
+    expect(out.groupDirectories).toBe(captured);
+  });
+
+  test("a throwing groupRespondToAll provider falls back to the captured map", () => {
+    const capturedFlags = { "-100": true };
+    const out = withLiveGroupSettings({
+      ...base,
+      groupRespondToAll: capturedFlags,
+      liveGroupRespondToAll: () => {
+        throw new Error("Settings not loaded. Call loadSettings() first.");
+      },
+    });
+    expect(out.groupRespondToAll).toBe(capturedFlags);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resolveRespondToAll — the per-group override rule, isolated from the poll
+// loop. An entry ALWAYS beats the global flag, in both directions; absent key
+// falls through. This is the whole decision, so it is tested on its own.
+// ---------------------------------------------------------------------------
+
+describe("resolveRespondToAll", () => {
+  test("no override → the global flag decides", () => {
+    expect(resolveRespondToAll(-100, { respondToAllGroupMessages: true })).toBe(true);
+    expect(resolveRespondToAll(-100, { respondToAllGroupMessages: false })).toBe(false);
+    expect(resolveRespondToAll(-100, {})).toBe(false);
+  });
+
+  test("an override beats the global flag in BOTH directions", () => {
+    expect(
+      resolveRespondToAll(-100, {
+        respondToAllGroupMessages: false,
+        groupRespondToAll: { "-100": true },
+      }),
+    ).toBe(true);
+    expect(
+      resolveRespondToAll(-100, {
+        respondToAllGroupMessages: true,
+        groupRespondToAll: { "-100": false },
+      }),
+    ).toBe(false);
+  });
+
+  test("only the addressed chat is affected — siblings keep the global flag", () => {
+    const cfg = { respondToAllGroupMessages: false, groupRespondToAll: { "-100": true } };
+    expect(resolveRespondToAll(-100, cfg)).toBe(true);
+    expect(resolveRespondToAll(-200, cfg)).toBe(false);
+  });
+
+  test("numeric chat ids match their string keys (Telegram gives numbers, JSON gives strings)", () => {
+    expect(resolveRespondToAll(-100, { groupRespondToAll: { "-100": true } })).toBe(true);
+    expect(resolveRespondToAll("-100", { groupRespondToAll: { "-100": true } })).toBe(true);
+  });
+
+  test("a non-boolean that slipped past config parsing falls through instead of flipping", () => {
+    const cfg = {
+      respondToAllGroupMessages: false,
+      groupRespondToAll: { "-100": "true" } as unknown as Record<string, boolean>,
+    };
+    expect(resolveRespondToAll(-100, cfg)).toBe(false);
   });
 });
 
@@ -936,6 +1010,100 @@ describe("getUpdates offset durability", () => {
     };
     await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
     expect(handled).toBe(0);
+  });
+
+  // Per-group override. The point of the map is that same-brain mode stops being
+  // an all-or-nothing global switch: ONE group opts in while every other group
+  // keeps the conservative gate — proven in the SAME poll batch, so this cannot
+  // pass by accident on a config that happens to be global.
+  const twoGroupUpdates = [
+    {
+      update_id: 4100,
+      message: {
+        message_id: 91,
+        from: { id: 42, username: "alice", first_name: "Alice" },
+        chat: { id: -100, type: "supergroup" },
+        text: "chatter in the opted-in group",
+      },
+    },
+    {
+      update_id: 4101,
+      message: {
+        message_id: 92,
+        from: { id: 42, username: "alice", first_name: "Alice" },
+        chat: { id: -200, type: "supergroup" },
+        text: "chatter in the still-gated group",
+      },
+    },
+  ];
+
+  // resolveGroupCwd only honours a mapping that EXISTS on disk (otherwise it
+  // warns and falls back to the daemon cwd), so both group dirs must be real
+  // or every group would collapse onto the same session key.
+  const twoGroupDirs = async () => {
+    const a = join(tempDir, "a");
+    const b = join(tempDir, "b");
+    await mkdir(a, { recursive: true });
+    await mkdir(b, { recursive: true });
+    return { "-100": a, "-200": b };
+  };
+
+  test("groupRespondToAll opts ONE group in while every other group stays gated", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: await twoGroupDirs(),
+      // global flag OFF — only the map opts -100 in
+      groupRespondToAll: { "-100": true },
+    };
+    globalThis.fetch = makeMockFetch(twoGroupUpdates) as typeof fetch;
+    const seen: string[] = [];
+    const sendInbound = async (sessionKey: string) => {
+      seen.push(sessionKey);
+      return { seq: 1, inserted: true };
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+    expect(seen).toEqual([workspaceKey(join(tempDir, "a"))]);
+  });
+
+  test("groupRespondToAll=false opts ONE group OUT while the global flag is on", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: await twoGroupDirs(),
+      respondToAllGroupMessages: true,
+      groupRespondToAll: { "-100": false },
+    };
+    globalThis.fetch = makeMockFetch(twoGroupUpdates) as typeof fetch;
+    const seen: string[] = [];
+    const sendInbound = async (sessionKey: string) => {
+      seen.push(sessionKey);
+      return { seq: 1, inserted: true };
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+    // -100 muted by its own entry; -200 still rides the global flag.
+    expect(seen).toEqual([workspaceKey(join(tempDir, "b"))]);
+  });
+
+  test("liveGroupRespondToAll: a group opted in AFTER boot needs no daemon restart", async () => {
+    // The captured map says nothing; the live provider (settings hot-reload)
+    // opts -100 in. A restart would kill every live lane, so ingress must read
+    // this per message — same promise groupDirectories already makes.
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: await twoGroupDirs(),
+      groupRespondToAll: {},
+      liveGroupRespondToAll: () => ({ "-100": true }),
+    };
+    globalThis.fetch = makeMockFetch(twoGroupUpdates) as typeof fetch;
+    const seen: string[] = [];
+    const sendInbound = async (sessionKey: string) => {
+      seen.push(sessionKey);
+      return { seq: 1, inserted: true };
+    };
+    await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
+    expect(seen).toEqual([workspaceKey(join(tempDir, "a"))]);
   });
 
   // #90: daemon slash-commands (/reset /compact /status) must NOT be forwarded to

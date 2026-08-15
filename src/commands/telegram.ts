@@ -133,6 +133,14 @@ export interface TelegramGatewayConfig {
    */
   respondToAllGroupMessages?: boolean;
   /**
+   * Per-group override of `respondToAllGroupMessages`, keyed by chat_id string
+   * (same key space as `groupDirectories`). An entry always wins over the
+   * global flag — `true` opts ONE group into same-brain mode while the rest
+   * keep the mention gate, `false` opts one group out of a global `true`.
+   * Absent key = the global flag. See `resolveRespondToAll`.
+   */
+  groupRespondToAll?: Record<string, boolean>;
+  /**
    * legacyBots (TEMPORARY): this gateway serves a legacy per-project bot
    * hard-bound to ONE project cwd. When set, DMs resolve to this cwd (instead
    * of the daemon-cwd fallback) and an UNMAPPED group also resolves here — a
@@ -156,10 +164,19 @@ export interface TelegramGatewayConfig {
    * Absent (tests, embedders) = the captured map, exactly as before.
    */
   liveGroupDirectories?: () => Record<string, string>;
+  /**
+   * Live provider for `groupRespondToAll` — start.ts wires
+   * `() => getSettings().telegram.groupRespondToAll`. Same contract and same
+   * reason as `liveGroupDirectories`: flipping one group into (or out of)
+   * same-brain mode is a per-group setting edit, and must land on the next 30s
+   * hot-reload rather than needing a daemon restart.
+   */
+  liveGroupRespondToAll?: () => Record<string, boolean>;
 }
 
 /**
- * Per-message config snapshot with the LIVE `groupDirectories` swapped in.
+ * Per-message config snapshot with the LIVE per-group maps swapped in
+ * (`groupDirectories` + `groupRespondToAll`).
  *
  * Why: a gateway holds its config for its whole lifetime, so ingress saw a
  * boot-frozen map while EGRESS already read live (telegram-egress.ts
@@ -170,24 +187,59 @@ export interface TelegramGatewayConfig {
  * Free: the daemon's hot-reload loop re-reads settings.json every 30s
  * regardless; this only adds an in-memory lookup per inbound message.
  *
- * ONLY `groupDirectories` goes live. `token` / `defaultCwd` / `offsetKey` /
+ * ONLY the per-group maps go live. `token` / `defaultCwd` / `offsetKey` /
  * `allowedUserIds` are per-gateway identity (a legacy bot's own project + its
- * own allowlist) and must stay as captured. Falls back to the captured map if
- * no provider is wired or it throws (e.g. settings not loaded in a unit test).
+ * own allowlist) and must stay as captured. Each map falls back to its
+ * captured value if no provider is wired or the provider throws (e.g. settings
+ * not loaded in a unit test).
  */
-export function withLiveGroupDirectories<
+export function withLiveGroupSettings<
   T extends {
     groupDirectories: Record<string, string>;
+    groupRespondToAll?: Record<string, boolean>;
     liveGroupDirectories?: () => Record<string, string>;
+    liveGroupRespondToAll?: () => Record<string, boolean>;
   },
 >(config: T): T {
-  if (!config.liveGroupDirectories) return config;
-  try {
-    const live = config.liveGroupDirectories();
-    return live ? { ...config, groupDirectories: live } : config;
-  } catch {
-    return config;
+  let out = config;
+  if (config.liveGroupDirectories) {
+    try {
+      const live = config.liveGroupDirectories();
+      if (live) out = { ...out, groupDirectories: live };
+    } catch {
+      /* keep the captured map */
+    }
   }
+  if (config.liveGroupRespondToAll) {
+    try {
+      const live = config.liveGroupRespondToAll();
+      if (live) out = { ...out, groupRespondToAll: live };
+    } catch {
+      /* keep the captured map */
+    }
+  }
+  return out;
+}
+
+/**
+ * Should this group chat be handled in full same-brain mode (every message from
+ * an allowlisted user), or only on the mention/command/reply trigger?
+ *
+ * Precedence: a `groupRespondToAll` entry for this exact chat_id ALWAYS wins,
+ * then the global `respondToAllGroupMessages`, then false. That single rule
+ * gives both directions with one map — opt ONE group in while the rest stay
+ * gated (global false + `{"-100123": true}`), or opt ONE group out of a global
+ * true (`{"-100123": false}`) — so no second "exceptions" list is ever needed.
+ *
+ * Pure: callers pass the live-refreshed snapshot from `withLiveGroupSettings`.
+ */
+export function resolveRespondToAll(
+  chatId: number | string,
+  config: { respondToAllGroupMessages?: boolean; groupRespondToAll?: Record<string, boolean> },
+): boolean {
+  const override = config.groupRespondToAll?.[String(chatId)];
+  if (typeof override === "boolean") return override;
+  return config.respondToAllGroupMessages === true;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,18 +265,22 @@ export function buildLegacyGatewayConfigs(
     allowedUserIds: number[];
     groupDirectories?: Record<string, string>;
     respondToAllGroupMessages?: boolean;
+    groupRespondToAll?: Record<string, boolean>;
     legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[] }>;
   },
   liveGroupDirectories?: () => Record<string, string>,
+  liveGroupRespondToAll?: () => Record<string, boolean>,
 ): TelegramGatewayConfig[] {
   return (tg.legacyBots ?? []).map((bot, index) => ({
     token: bot.token,
     allowedUserIds: bot.allowedUserIds?.length ? bot.allowedUserIds : tg.allowedUserIds,
     groupDirectories: tg.groupDirectories ?? {},
     respondToAllGroupMessages: tg.respondToAllGroupMessages,
+    groupRespondToAll: tg.groupRespondToAll ?? {},
     defaultCwd: bot.cwd,
     offsetKey: bot.label ?? `legacy${index}`,
     liveGroupDirectories,
+    liveGroupRespondToAll,
   }));
 }
 
@@ -1060,11 +1116,11 @@ export async function startTelegramGateway(
         ].filter((m): m is TelegramMessage => Boolean(m));
 
         for (const msg of incomingMessages) {
-          // Re-resolve groupDirectories from live settings for THIS message: the
-          // gateway config is captured once at boot, so without this a group
+          // Re-resolve the per-group maps from live settings for THIS message:
+          // the gateway config is captured once at boot, so without this a group
           // added to settings.json stays invisible to ingress until a restart
-          // (while egress already reads live — see withLiveGroupDirectories).
-          const msgConfig = withLiveGroupDirectories(config);
+          // (while egress already reads live — see withLiveGroupSettings).
+          const msgConfig = withLiveGroupSettings(config);
 
           // Group trigger check (requires bot identity; done here, not in the
           // pure mapping function, so tests can exercise telegramMessageToInbound
@@ -1076,7 +1132,9 @@ export async function startTelegramGateway(
             // Full same-brain mode bypasses the @-mention/command/reply gate:
             // every allowlisted-user group message is handled (allowlist still
             // gates WHO via telegramMessageToInbound's isTelegramAllowed).
-            if (!_r && !config.respondToAllGroupMessages) continue;
+            // Resolved per-chat off the LIVE snapshot, so one group can be in
+            // same-brain mode while the others keep the gate.
+            if (!_r && !resolveRespondToAll(msg.chat.id, msgConfig)) continue;
           }
 
           // #90: intercept daemon-control slash-commands (/reset /compact /status)

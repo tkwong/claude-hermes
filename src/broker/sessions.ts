@@ -441,6 +441,19 @@ export interface SessionSupervisorOptions {
    */
   channelPlugin?: string;
   /**
+   * Per-lane MCP diet (context-floor item 1), keyed by the lane's cwd — the same
+   * key space as discord.channelDirectories / telegram.groupDirectories. A lane
+   * whose cwd maps to `true` spawns with `--strict-mcp-config` plus an
+   * --mcp-config naming ONLY the channel server, cutting ~50 tools out of its
+   * context floor while keeping `reply`/`progress` alive.
+   *
+   * Opt-IN, one cwd at a time, and deliberately with no wildcard: lanes that live
+   * on gmail / browser-pool / n8n are useless without them, and the failure is
+   * silent (see buildChannelOnlyMcpConfig), so the blast radius of a wrong guess
+   * must stay at exactly one lane. Default {} — nobody is strict.
+   */
+  strictMcpConfig?: Record<string, boolean>;
+  /**
    * Override the on-disk registry path (tests inject a tmpdir). Falls back to
    * $HERMES_SESSION_REGISTRY, then sessionRegistryFile().
    */
@@ -621,27 +634,86 @@ function defaultShimPath(): string {
 export function installChannelShim(
   shimPath: string = defaultShimPath(),
   pluginId = "discord@claude-plugins-official",
-  home: string = homedir(),
+  home: string = pluginHome(),
+): string | null {
+  const dir = channelPluginDir(pluginId, home);
+  if (!dir) return null;
+  const target = join(dir, "server.ts");
+  const backup = `${target}.orig-backup`;
+  if (!existsSync(backup)) copyFileSync(target, backup);
+  copyFileSync(shimPath, target);
+  return target;
+}
+
+/**
+ * Where the plugin cache lives. HOME first so a test (or a lane running under a
+ * different HOME) resolves the shim and the strict lane's --mcp-config to the SAME
+ * tree; homedir() reads the passwd entry and would ignore that.
+ */
+function pluginHome(): string {
+  return process.env.HOME ?? homedir();
+}
+
+/**
+ * Resolve the on-disk dir of an installed channel plugin: the HIGHEST version dir
+ * that actually ships a server.ts. A plain string .sort() orders lexicographically,
+ * so '10.0.0' < '9.0.0' and we'd pick the stale 9.x dir while claude loads 10.x —
+ * hence compareVersionDirs. Shared by installChannelShim (which overwrites that
+ * server.ts with our shim) and buildChannelOnlyMcpConfig (which points a strict
+ * lane's --mcp-config at the same dir), so the two can never disagree about WHICH
+ * copy of the plugin a lane ends up running. Null if the plugin isn't cached here.
+ */
+export function channelPluginDir(
+  pluginId = "discord@claude-plugins-official",
+  home: string = pluginHome(),
 ): string | null {
   const [name, marketplace] = pluginId.split("@");
   if (!name || !marketplace) return null;
   const base = join(home, ".claude", "plugins", "cache", marketplace, name);
   if (!existsSync(base)) return null;
-  // Highest version dir that actually ships a server.ts. A plain string .sort()
-  // orders lexicographically, so '10.0.0' < '9.0.0' and the shim lands in the
-  // stale 9.x dir while claude loads 10.x's untouched vendor server.ts. Compare
-  // each dotted component NUMERICALLY (semver-aware) so multi-digit versions sort
-  // correctly; non-numeric/missing components fall back to a string compare.
   const versions = readdirSync(base)
     .filter((v) => existsSync(join(base, v, "server.ts")))
     .sort(compareVersionDirs);
   const ver = versions[versions.length - 1];
-  if (!ver) return null;
-  const target = join(base, ver, "server.ts");
-  const backup = `${target}.orig-backup`;
-  if (!existsSync(backup)) copyFileSync(target, backup);
-  copyFileSync(shimPath, target);
-  return target;
+  return ver ? join(base, ver) : null;
+}
+
+/**
+ * Build the channel-ONLY MCP config that a `strictMcpConfig` lane runs with, as
+ * a JSON string. Returns null when it can't be built — the caller then passes
+ * NEITHER flag (fail-open: a fat lane beats a mute one).
+ *
+ * Why this exists: `--strict-mcp-config` suppresses EVERY MCP server, including
+ * the channel plugin's own. Measured on this host 2026-08-15 with two tmux lanes
+ * differing only in that flag — control registered 12 servers; bare-strict spawned
+ * ZERO MCP children, yet still printed the same "Channels (experimental)" banner.
+ * No shim means no `reply` tool: a lane that looks perfectly healthy and can never
+ * answer anybody. Adding an --mcp-config naming just the plugin's server brings it
+ * back and nothing else — measured side by side: control 9 children vs strict
+ * exactly 1 (the shim), and `/mcp` showing a single `discord · ✔ connected ·
+ * 10 tools`.
+ *
+ * The plugin ships its own .mcp.json templated with ${CLAUDE_PLUGIN_ROOT}; claude
+ * only expands that for plugin-loaded servers, so resolve it to an absolute path
+ * ourselves. We copy the plugin's spec rather than hardcoding an argv so a future
+ * plugin release that changes how it starts keeps working.
+ */
+export function buildChannelOnlyMcpConfig(
+  pluginId = "discord@claude-plugins-official",
+  home: string = pluginHome(),
+): string | null {
+  const dir = channelPluginDir(pluginId, home);
+  if (!dir) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8")) as {
+      mcpServers?: Record<string, unknown>;
+    };
+    const servers = parsed?.mcpServers;
+    if (!servers || typeof servers !== "object" || Object.keys(servers).length === 0) return null;
+    return JSON.stringify({ mcpServers: servers }).replaceAll("${CLAUDE_PLUGIN_ROOT}", dir);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -960,6 +1032,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // the metered path) we don't pass --model for it.
   const laneModel = opts.model?.trim() && opts.model.trim() !== "glm" ? opts.model.trim() : "";
   const laneEffort = opts.effort?.trim() ?? "";
+  // cwd -> "this lane runs on the MCP diet". Spawn-time like model/effort: adding
+  // a cwd needs a daemon restart, and only that cwd's lane is affected.
+  const strictMcpLanes = opts.strictMcpConfig ?? {};
   const spawn = opts.spawn ?? realSpawn;
   const now = opts.now ?? (() => Date.now());
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
@@ -1280,6 +1355,37 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   /**
+   * Materialise the channel-only MCP config a strict lane points --mcp-config at,
+   * ONCE per supervisor (same file, next to the socket, as the lane arg-files).
+   * Null = we could not build it, and the caller then passes NEITHER strict flag:
+   * a lane keeping 50 tools it doesn't need is a nuisance, a lane silently
+   * stripped of `reply` is a lane that can never answer anyone.
+   */
+  let strictMcpFile: string | null | undefined;
+  function ensureStrictMcpConfigFile(): string | null {
+    if (strictMcpFile !== undefined) return strictMcpFile;
+    const json = buildChannelOnlyMcpConfig(channelPlugin);
+    if (!json) {
+      log(`strict-mcp-config: cannot read ${channelPlugin}'s .mcp.json; lanes stay non-strict`);
+      strictMcpFile = null;
+      return strictMcpFile;
+    }
+    try {
+      const dir = dirname(sockPath);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "lane-mcp-channel-only.json");
+      writeFileSync(file, json, "utf8");
+      strictMcpFile = file;
+    } catch (err) {
+      log(
+        `strict-mcp-config write failed (${err instanceof Error ? err.message : String(err)}); lanes stay non-strict`,
+      );
+      strictMcpFile = null;
+    }
+    return strictMcpFile;
+  }
+
+  /**
    * Launch one detached tmux session running the interactive claude REPL with
    * the channel-shim and the broker env injected. Returns the tmux pane pid on
    * success (best-effort), or undefined.
@@ -1420,6 +1526,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // #59: pass the settings JSON + the no-TTY doctrine as FILES so `ps` shows
     // two short paths instead of a multi-KB prompt wall on every lane.
     const argFiles = ensureLaneArgFiles(enableSettings, noTtyPrompt);
+    // Context-floor item 1, opt-in per cwd. The two flags travel TOGETHER or not
+    // at all: --strict-mcp-config alone also suppresses the channel plugin, and a
+    // lane without the shim has no `reply` tool — mute, while still printing the
+    // usual Channels banner. ensureStrictMcpConfigFile() returns null when it
+    // can't produce that file, and then we simply spawn a normal fat lane.
+    const strictMcpFilePath = strictMcpLanes[entry.cwd] === true ? ensureStrictMcpConfigFile() : null;
     const claudeCmd = [
       claudeBin,
       "--channels",
@@ -1429,6 +1541,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       ...(laneEffort ? ["--effort", laneEffort] : []),
       "--settings",
       argFiles ? argFiles.settings : enableSettings,
+      ...(strictMcpFilePath ? ["--strict-mcp-config", "--mcp-config", strictMcpFilePath] : []),
       "--disallowed-tools",
       "AskUserQuestion",
       ...(argFiles

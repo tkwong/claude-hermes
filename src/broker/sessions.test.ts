@@ -12,6 +12,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  buildChannelOnlyMcpConfig,
+  channelPluginDir,
   compareVersionDirs,
   composerText,
   createSessionSupervisor,
@@ -39,6 +41,67 @@ test("transcriptPathFor uses the [^a-zA-Z0-9]→- encoder; transcriptMtimeMs rea
   utimesSync(p, t, t);
   expect(transcriptMtimeMs(cwd, uuid, home)).toBe(t * 1000);
   rmSync(home, { recursive: true, force: true });
+});
+
+describe("buildChannelOnlyMcpConfig (the escape hatch --strict-mcp-config needs)", () => {
+  /** A fake ~ holding one cached plugin version. Returns [home, pluginDir]. */
+  function fakeHome(version: string, mcpJson: string | null): [string, string] {
+    const home = mkdtempSync(join(tmpdir(), "hermes-plug-"));
+    const dir = join(home, ".claude", "plugins", "cache", "claude-plugins-official", "discord", version);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "server.ts"), "// shim\n"); // what marks a dir as usable
+    if (mcpJson !== null) writeFileSync(join(dir, ".mcp.json"), mcpJson);
+    return [home, dir];
+  }
+
+  test("copies the plugin's own server spec with ${CLAUDE_PLUGIN_ROOT} resolved", () => {
+    const [home, dir] = fakeHome(
+      "0.0.4",
+      '{"mcpServers":{"discord":{"command":"bun","args":["run","--cwd","${CLAUDE_PLUGIN_ROOT}","--silent","start"]}}}'
+    );
+    const json = buildChannelOnlyMcpConfig("discord@claude-plugins-official", home);
+    expect(json).toBeTruthy();
+    const parsed = JSON.parse(json!) as { mcpServers: Record<string, { command: string; args: string[] }> };
+    // Exactly one server: that is the whole point — everything else stays suppressed.
+    expect(Object.keys(parsed.mcpServers)).toEqual(["discord"]);
+    expect(parsed.mcpServers.discord.command).toBe("bun");
+    // claude only expands ${CLAUDE_PLUGIN_ROOT} for plugin-loaded servers, so an
+    // unresolved token here would mean a --cwd that does not exist.
+    expect(json).not.toContain("${CLAUDE_PLUGIN_ROOT}");
+    expect(parsed.mcpServers.discord.args).toContain(dir);
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  test("picks the highest version numerically, matching the dir the shim is installed into", () => {
+    const [home] = fakeHome("9.0.0", '{"mcpServers":{"discord":{"command":"bun","args":["${CLAUDE_PLUGIN_ROOT}"]}}}');
+    const newer = join(home, ".claude", "plugins", "cache", "claude-plugins-official", "discord", "10.0.0");
+    mkdirSync(newer, { recursive: true });
+    writeFileSync(join(newer, "server.ts"), "// shim\n");
+    writeFileSync(join(newer, ".mcp.json"), '{"mcpServers":{"discord":{"command":"bun","args":["${CLAUDE_PLUGIN_ROOT}"]}}}');
+    // A plain string sort would call "10.0.0" < "9.0.0" and point the lane at the
+    // stale copy while claude loads the new one.
+    expect(channelPluginDir("discord@claude-plugins-official", home)).toBe(newer);
+    expect(buildChannelOnlyMcpConfig("discord@claude-plugins-official", home)).toContain(newer);
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  test("returns null when the plugin is absent, unreadable, unparseable, or has no servers", () => {
+    const missing = mkdtempSync(join(tmpdir(), "hermes-plug-"));
+    expect(channelPluginDir("discord@claude-plugins-official", missing)).toBeNull();
+    expect(buildChannelOnlyMcpConfig("discord@claude-plugins-official", missing)).toBeNull();
+    rmSync(missing, { recursive: true, force: true });
+
+    for (const bad of [null, "{ not json", "{}", '{"mcpServers":{}}']) {
+      const [home] = fakeHome("0.0.4", bad);
+      expect(buildChannelOnlyMcpConfig("discord@claude-plugins-official", home)).toBeNull();
+      rmSync(home, { recursive: true, force: true });
+    }
+
+    // A malformed plugin id can't name a cache dir either.
+    const [ok] = fakeHome("0.0.4", '{"mcpServers":{"discord":{"command":"bun"}}}');
+    expect(channelPluginDir("discord", ok)).toBeNull();
+    rmSync(ok, { recursive: true, force: true });
+  });
 });
 
 interface SpawnCall {
@@ -151,6 +214,92 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(nj).not.toContain("--model");
     expect(nj).not.toContain("--effort");
     await none.sup.shutdown();
+  });
+
+  /**
+   * Stand up a fake $HOME holding a cached channel plugin, run `fn`, restore HOME.
+   * Both flags of the MCP diet are derived from that cache, so without this the
+   * assertion would silently depend on whether the real machine has the plugin.
+   */
+  async function withFakePluginHome(
+    fn: () => Promise<void>,
+    opts?: { plugin?: boolean; mcpJson?: string },
+  ): Promise<void> {
+    const home = mkdtempSync(join(tmpdir(), "hermes-plughome-"));
+    if (opts?.plugin !== false) {
+      const plug = join(home, ".claude", "plugins", "cache", "claude-plugins-official", "discord", "0.0.4");
+      mkdirSync(plug, { recursive: true });
+      writeFileSync(join(plug, "server.ts"), "// shim\n");
+      writeFileSync(
+        join(plug, ".mcp.json"),
+        opts?.mcpJson ??
+          '{"mcpServers":{"discord":{"command":"bun","args":["run","--cwd","${CLAUDE_PLUGIN_ROOT}","start"]}}}',
+      );
+    }
+    const prev = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      await fn();
+    } finally {
+      if (prev === undefined) delete process.env.HOME;
+      else process.env.HOME = prev;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  function argvOf(calls: SpawnCall[], cwd: string): string {
+    const c = calls.find((x) => x.args[0] === "new-session" && x.args.includes(cwd));
+    return (c?.args ?? []).join(" ");
+  }
+
+  test("strictMcpConfig is per-cwd opt-in: only the listed lane gets --strict-mcp-config", async () => {
+    await withFakePluginHome(async () => {
+      const { sup, calls } = makeSup({ strictMcpConfig: { "/tmp/slim": true, "/tmp/off": false } });
+      await sup.ensureSession("workspace:slim", "/tmp/slim");
+      await sup.ensureSession("workspace:fat", "/tmp/fat");
+      await sup.ensureSession("workspace:off", "/tmp/off");
+
+      // The opted-in lane gets BOTH flags — strict alone would also suppress the
+      // channel shim, i.e. a lane with no `reply` tool.
+      const slim = argvOf(calls, "/tmp/slim");
+      expect(slim).toContain("--strict-mcp-config");
+      const cfg = slim.match(/--mcp-config (\S+)/)?.[1];
+      expect(cfg).toBeTruthy();
+      // ...and that file names the channel server with the plugin root resolved.
+      const written = JSON.parse(readFileSync(cfg!, "utf8")) as {
+        mcpServers: Record<string, { args: string[] }>;
+      };
+      expect(Object.keys(written.mcpServers)).toEqual(["discord"]);
+      expect(written.mcpServers.discord.args.join(" ")).not.toContain("${CLAUDE_PLUGIN_ROOT}");
+      expect(written.mcpServers.discord.args).toContain(
+        join(process.env.HOME!, ".claude", "plugins", "cache", "claude-plugins-official", "discord", "0.0.4"),
+      );
+
+      // Unlisted and explicitly-false lanes keep every tool they have today.
+      for (const cwd of ["/tmp/fat", "/tmp/off"]) {
+        const argv = argvOf(calls, cwd);
+        expect(argv).not.toContain("--strict-mcp-config");
+        expect(argv).not.toContain("--mcp-config");
+      }
+      await sup.shutdown();
+    });
+  });
+
+  test("strictMcpConfig fails OPEN: no readable plugin .mcp.json => neither flag", async () => {
+    await withFakePluginHome(
+      async () => {
+        const { sup, calls } = makeSup({ strictMcpConfig: { "/tmp/slim": true } });
+        await sup.ensureSession("workspace:slim", "/tmp/slim");
+        const argv = argvOf(calls, "/tmp/slim");
+        // A lane keeping 50 tools it doesn't need is a nuisance; a lane stripped of
+        // `reply` is mute. So an unbuildable config must degrade to a normal lane.
+        expect(argv).not.toContain("--strict-mcp-config");
+        expect(argv).not.toContain("--mcp-config");
+        expect(argv).toContain("--channels plugin:discord@claude-plugins-official");
+        await sup.shutdown();
+      },
+      { plugin: false },
+    );
   });
 
   test("ensureSession spawns the interactive claude --channels argv with broker env", async () => {

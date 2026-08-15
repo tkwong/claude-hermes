@@ -1025,6 +1025,9 @@ export async function start(args: string[] = []) {
       // proxy when settings.laneApi is present (token keychain-read at spawn).
       // Spawn-time config — flipping needs a daemon restart, like model/effort.
       laneApi: currentSettings.laneApi,
+      // Context-floor item 1: cwd -> "spawn this lane with --strict-mcp-config".
+      // Opt-in one cwd at a time; default {} leaves every lane exactly as it is.
+      strictMcpConfig: currentSettings.strictMcpConfig,
       // Reap a lane after N min idle (config: discord.idleReapMinutes; 0 = off).
       // Safe to enable since #1: egress (reply/progress) bumps the activity clock
       // so a long-running turn isn't killed, only live lanes are reaped (breaker
@@ -1456,6 +1459,10 @@ export async function start(args: string[] = []) {
       // (#87(a) sessionKey parity) without a restart. Costs one in-memory
       // lookup — the settings re-read already happens regardless.
       const tgLiveGroupDirs = () => getSettings().telegram.groupDirectories ?? {};
+      // Same deal for the per-group same-brain override: flipping ONE group to
+      // "reply to every message" must not need a restart either (a restart
+      // kills every live lane), so ingress reads this map live per message.
+      const tgLiveGroupRespondToAll = () => getSettings().telegram.groupRespondToAll ?? {};
       // #90: real daemon-command execution on Telegram — /reset resets the
       // lane (was only a "not supported" notice), /status reports lane state,
       // /compact stays a notice (broker lanes don't use the metered compact
@@ -1497,6 +1504,8 @@ export async function start(args: string[] = []) {
               groupDirectories: tgGroupDirs,
               liveGroupDirectories: tgLiveGroupDirs,
               respondToAllGroupMessages: tg.respondToAllGroupMessages,
+              groupRespondToAll: tg.groupRespondToAll ?? {},
+              liveGroupRespondToAll: tgLiveGroupRespondToAll,
             },
             (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
             (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
@@ -1518,7 +1527,7 @@ export async function start(args: string[] = []) {
           // token 401s inside that gateway's own poll loop and never blocks the
           // main or sibling gateways. Deleting telegram.legacyBots from
           // settings removes this whole path on the next restart.
-          buildLegacyGatewayConfigs(tg, tgLiveGroupDirs).forEach((legacyCfg) => {
+          buildLegacyGatewayConfigs(tg, tgLiveGroupDirs, tgLiveGroupRespondToAll).forEach((legacyCfg) => {
             const label = legacyCfg.offsetKey ?? "legacy";
             // Same #79 per-token lock as the main gateway — a second
             // same-machine daemon must not double-poll a legacy token.
