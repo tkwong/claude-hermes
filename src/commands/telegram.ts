@@ -19,6 +19,8 @@
 
 import { writeFile, readFile, mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { join, extname } from "node:path";
+import { existsSync } from "node:fs";
+import { getSettings } from "../config";
 import { hermesDir, telegramInboxDir } from "../paths";
 import { transcribeAudioToText } from "../whisper";
 import { workspaceKey } from "../router/session-key";
@@ -762,11 +764,16 @@ export function telegramAttachmentExt(d: TelegramFileDescriptor, filePath: strin
  * getFile → download → `<hermesDir>/inbox/telegram/<messageId>-<epochms><ext>`.
  * Returns the local path, or null when the file is too large / unavailable.
  * NEVER log the download URL: it embeds the bot token.
+ *
+ * `targetCwd` is the RECEIVING lane's cwd (twin of discord.ts): a lane can only
+ * open paths its own permission settings allow, so media must land inside the
+ * project that will be asked to read it, not in the daemon's own directory.
  */
 async function downloadTelegramFile(
   token: string,
   descriptor: TelegramFileDescriptor,
   messageId: number,
+  targetCwd?: string,
 ): Promise<string | null> {
   if (descriptor.fileSize !== undefined && descriptor.fileSize > MAX_INBOUND_FILE_BYTES) {
     console.error(
@@ -796,7 +803,7 @@ async function downloadTelegramFile(
     throw new Error(`Telegram file download failed: ${res.status} ${res.statusText}`);
   }
 
-  const dir = telegramInboxDir();
+  const dir = telegramInboxDir(targetCwd);
   await mkdir(dir, { recursive: true });
   const ext = telegramAttachmentExt(descriptor, filePath);
   const localPath = join(dir, `${messageId}-${Date.now()}${ext}`);
@@ -807,14 +814,46 @@ async function downloadTelegramFile(
 }
 
 /**
+ * Every cwd that can hold a Telegram inbox: the daemon's own, plus every mapped
+ * group dir and every legacy bot's hard-bound cwd. Downloads land in the
+ * RECEIVING lane's cwd (see `downloadTelegramFile`), so a sweep that only
+ * looked at `process.cwd()` would leave every lane's media on disk forever.
+ * Twin of discord.ts's `attachmentCwds`. Tolerates an unloaded config (tests
+ * call the prune with an explicit cwd and never reach this).
+ */
+function telegramAttachmentCwds(): string[] {
+  let mapped: string[] = [];
+  try {
+    const tg = getSettings().telegram;
+    mapped = [
+      ...Object.values(tg.groupDirectories ?? {}),
+      ...(tg.legacyBots ?? []).map((b) => b.cwd),
+    ];
+  } catch {
+    // settings not loaded (unit tests) — daemon cwd only
+  }
+  return [...new Set([process.cwd(), ...mapped.filter((d) => d && existsSync(d))])];
+}
+
+/**
  * Delete downloaded Telegram attachments older than `maxAgeMs`.
  * Twin of discord.ts's pruneOldAttachments — named differently because
  * start.ts destructures both into the same scope.
+ *
+ * `cwd` prunes exactly one lane; omitted, it sweeps the daemon cwd AND every
+ * mapped group dir, because downloads now land in the receiving lane's cwd.
  */
 export async function pruneOldTelegramAttachments(
   maxAgeMs: number,
   cwd?: string,
 ): Promise<number> {
+  if (!cwd) {
+    let total = 0;
+    for (const root of telegramAttachmentCwds()) {
+      total += await pruneOldTelegramAttachments(maxAgeMs, root);
+    }
+    return total;
+  }
   const dir = telegramInboxDir(cwd);
   let entries: string[];
   try {
@@ -1189,7 +1228,12 @@ export async function startTelegramGateway(
             const lines: string[] = [];
             for (const d of descriptors) {
               try {
-                const localPath = await downloadTelegramFile(config.token, d, msg.message_id);
+                const localPath = await downloadTelegramFile(
+                  config.token,
+                  d,
+                  msg.message_id,
+                  resolveInboundCwd(chatIdStr, config),
+                );
                 lines.push(...(await buildAttachmentLines(d, localPath)));
               } catch (dlErr) {
                 console.error(

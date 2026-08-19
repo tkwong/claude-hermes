@@ -1452,12 +1452,37 @@ export function allInboundAttachments(message: {
 }
 
 /**
+ * Every cwd that can hold a Discord inbox: the daemon's own, plus every mapped
+ * lane dir. Downloads land in the RECEIVING lane's cwd (see
+ * `downloadDiscordAttachment`), so a sweep that only looked at `process.cwd()`
+ * would leave every mapped lane's media on disk forever.
+ */
+function attachmentCwds(): string[] {
+  let mapped: string[] = [];
+  try {
+    mapped = Object.values(getSettings().discord.channelDirectories ?? {});
+  } catch {
+    // settings not loaded (unit tests) — daemon cwd only
+  }
+  return [...new Set([process.cwd(), ...mapped.filter((d) => d && existsSync(d))])];
+}
+
+/**
  * Delete downloaded inbound attachments older than `maxAgeMs`. Images/voice/files
  * fetched from Discord pile up in the inbox dir forever otherwise (#13). Best-
  * effort: a missing dir or a racing unlink is ignored. Returns the count removed.
+ *
+ * `cwd` prunes exactly one lane (tests, targeted sweeps); omitted, it sweeps the
+ * daemon cwd AND every mapped lane dir.
  */
-export async function pruneOldAttachments(maxAgeMs: number): Promise<number> {
-  const dir = discordInboxDir();
+export async function pruneOldAttachments(maxAgeMs: number, cwd?: string): Promise<number> {
+  const roots = cwd ? [cwd] : attachmentCwds();
+  let removed = 0;
+  for (const root of roots) removed += await pruneAttachmentDir(discordInboxDir(root), maxAgeMs);
+  return removed;
+}
+
+async function pruneAttachmentDir(dir: string, maxAgeMs: number): Promise<number> {
   let entries: string[];
   try {
     entries = await readdir(dir);
@@ -1495,15 +1520,24 @@ function isVoiceAttachment(a: DiscordAttachment): boolean {
 // risks filling disk. Discord's own non-Nitro upload cap is 25 MiB anyway.
 const MAX_INBOUND_FILE_BYTES = 25 * 1024 * 1024;
 
+/**
+ * `targetCwd` is the RECEIVING lane's cwd, not the daemon's. A lane can only
+ * open paths its own permission settings allow, and a locked-down project can
+ * (and did) deny the daemon's directory outright — every image then arrived as
+ * an unreadable path. Writing into the lane's own `.claude/hermes/inbox/` keeps
+ * media inside the project that asked for it and never crosses a lane boundary.
+ * Omitted (tests, non-routed callers) it falls back to the daemon cwd.
+ */
 async function downloadDiscordAttachment(
   attachment: DiscordAttachment,
   type: "image" | "voice" | "file",
+  targetCwd?: string,
 ): Promise<string | null> {
   if (attachment.size > MAX_INBOUND_FILE_BYTES) {
     debugLog(`Attachment ${attachment.filename} too large (${attachment.size}B); skipping download`);
     return null;
   }
-  const dir = discordInboxDir();
+  const dir = discordInboxDir(targetCwd);
   await mkdir(dir, { recursive: true });
 
   // CDN download is on the hot inbound path (handleMessageCreate awaits it); a
@@ -1736,6 +1770,11 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   // Typing indicator loop (Discord typing lasts 10s, fire every 8s)
   const typingInterval = setInterval(() => sendTyping(config.token, channelId), 8000);
 
+  // Resolved ONCE and reused for both the attachment downloads and the run, so
+  // the media provably lands in the same lane that is about to be asked to read
+  // it (two independent resolutions could drift — the #87 lesson).
+  const laneCwd = resolveChannelCwd(channelId);
+
   try {
     await sendTyping(config.token, channelId);
 
@@ -1754,7 +1793,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     if (hasFile) {
       for (const att of fileAttachments) {
         try {
-          const p = await downloadDiscordAttachment(att, "file");
+          const p = await downloadDiscordAttachment(att, "file", laneCwd);
           if (p) filePaths.push(p);
           else
             unsupportedNotes.push(
@@ -1773,7 +1812,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       // Download ALL image attachments so Claude can inspect each one (#35).
       for (const att of imageAttachments) {
         try {
-          const p = await downloadDiscordAttachment(att, "image");
+          const p = await downloadDiscordAttachment(att, "image", laneCwd);
           if (p) imagePaths.push(p);
         } catch (err) {
           console.error(`[Discord] Failed to download image ${att.filename} for ${label}: ${err instanceof Error ? err.message : err}`);
@@ -1785,7 +1824,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       // Transcribe the first voice clip; note any extras so the user isn't left
       // wondering why nothing happened for the second/third clip (#35).
       try {
-        const voicePath = await downloadDiscordAttachment(voiceAttachments[0], "voice");
+        const voicePath = await downloadDiscordAttachment(voiceAttachments[0], "voice", laneCwd);
         if (voicePath) {
           debugLog(`Voice file saved: path=${voicePath}`);
           try {
@@ -1998,7 +2037,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       transport: discordStatusTransport(config.token),
       channelId,
     });
-    const result = await runUserMessage("discord", prefixedPrompt, threadId, statusSink, "discord", resolveChannelCwd(channelId), {
+    const result = await runUserMessage("discord", prefixedPrompt, threadId, statusSink, "discord", laneCwd, {
       channelId,
       messageId: message.id,
       userId,

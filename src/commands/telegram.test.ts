@@ -23,6 +23,7 @@ import {
   buildAttachmentLines,
   TELEGRAM_PEEK_TAIL_CHARS,
 } from "./telegram";
+import { reloadSettings, resetSettingsCacheForTest } from "../config";
 import type {
   TelegramGatewayConfig,
   TelegramPeekLane,
@@ -1924,6 +1925,54 @@ describe("telegram attachment retention — pruneOldTelegramAttachments", () => 
     expect(await readdir(inbox)).toEqual(["keep-me"]);
   });
 });
+
+describe("telegram attachment retention — every lane dir, not just the daemon's", () => {
+  /**
+   * Downloads land in the RECEIVING lane's cwd, so a sweep that only looked at
+   * `process.cwd()` would leave every mapped group's and every legacy bot's
+   * media on disk forever. Regression guard for that silent leak.
+   */
+  test("no-cwd prune also sweeps mapped group dirs and legacy bot cwds", async () => {
+    const daemon = await mkdtemp(join(tmpdir(), "hermes-tg-daemon-"));
+    const lane = await mkdtemp(join(tmpdir(), "hermes-tg-lane-"));
+    const legacy = await mkdtemp(join(tmpdir(), "hermes-tg-legacy-"));
+    const roots = [daemon, lane, legacy];
+    const stale = new Date(Date.now() - 30 * 24 * 60 * 60_000);
+    const inboxOf = (root: string) => join(root, ".claude", "hermes", "inbox", "telegram");
+
+    for (const root of roots) {
+      await mkdir(inboxOf(root), { recursive: true });
+      const f = join(inboxOf(root), "stale.jpg");
+      await writeFile(f, "x");
+      await utimes(f, stale, stale);
+    }
+
+    await writeFile(
+      join(daemon, ".claude", "hermes", "settings.json"),
+      JSON.stringify({
+        telegram: {
+          token: "t",
+          allowedUserIds: [42],
+          groupDirectories: { "-1009999": lane },
+          legacyBots: [{ token: "l", cwd: legacy, label: "legacy-a" }],
+        },
+      }),
+    );
+
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(daemon);
+      await reloadSettings();
+      expect(await pruneOldTelegramAttachments(14 * 24 * 60 * 60_000)).toBe(3);
+      for (const root of roots) expect(await readdir(inboxOf(root))).toEqual([]);
+    } finally {
+      process.chdir(originalCwd);
+      resetSettingsCacheForTest();
+      for (const root of roots) await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 
 describe("telegram attachment lines — buildAttachmentLines", () => {
   const voice: TelegramFileDescriptor = { fileId: "v1", kind: "voice" };
