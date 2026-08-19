@@ -418,7 +418,7 @@ export interface SessionSupervisorOptions {
    * REST watchdog's self-recovery). Optional.
    */
   onFleetSilence?: () => void;
-  /** Absolute path to the tmux binary. Defaults to /opt/homebrew/bin/tmux. */
+  /** Absolute path to the tmux binary. Defaults to resolveTmuxBin() (env HERMES_TMUX_BIN, then the first Homebrew/system path that exists). */
   tmuxBin?: string;
   /**
    * Path to the `claude` binary the lane runs. Defaults to "claude" (resolved
@@ -591,7 +591,26 @@ const DEFAULT_FLEET_SILENCE_MS = 5 * 60_000; // no pong from ANY lane this long 
 const DEFAULT_SUSPEND_GRACE_MS = 30_000; // post-wake reconnect window before the wedge recycle re-arms
 const DEFAULT_CONN_LOST_GRACE_MS = 30_000; // how long a dropped shim socket may stay disconnected before the conn-count recycle
 const DEFAULT_SLA_MAX_RECYCLES = 5; // give up SLA-recycling a forever-owed row after this many (don't loop infinitely)
-const DEFAULT_TMUX_BIN = "/opt/homebrew/bin/tmux";
+/**
+ * tmux is RESOLVED, never hard-coded. Homebrew's prefix is /opt/homebrew on
+ * Apple Silicon but /usr/local on Intel, so a fixed "/opt/homebrew/bin/tmux"
+ * makes EVERY lane spawn fail on an Intel Mac: spawnSync hits ENOENT, which
+ * surfaces as `status: undefined` + empty stderr, i.e. the misleading log line
+ * "tmux new-session exited undefined", then a circuit breaker after 5 tries.
+ * (Observed live on the Intel iMac lane host, 2026-08-19.)
+ *
+ * Order: explicit env override -> both Homebrew prefixes -> Apple's stock
+ * /usr/bin/tmux -> bare "tmux" so PATH still gets a chance.
+ */
+function resolveTmuxBin(): string {
+  const override = process.env.HERMES_TMUX_BIN?.trim();
+  if (override) return override;
+  for (const candidate of ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "tmux";
+}
+const DEFAULT_TMUX_BIN = resolveTmuxBin();
 
 /**
  * On-disk path for the persisted session registry. Deliberately distinct from
