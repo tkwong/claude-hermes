@@ -1033,12 +1033,31 @@ describe("threadTaskFrameLine — threads-as-tasks prompt frame", () => {
 // this, /reset, /recycle and /compact answered in bare English while the
 // context-relief notices right beside them spoke Cantonese.
 describe("COMMAND_NOTICES — bilingual house style", () => {
+  // One sample argument list per parameterised notice. Keyed by notice name so
+  // adding a notice without a sample fails the "every notice is covered" check
+  // below instead of silently escaping the house-style assertions.
+  const SAMPLE_ARGS: Record<string, unknown[]> = {
+    recycleNoLane: ["workspace:abcdef123456"],
+    laneTierReport: ["/tmp/proj", "`opus` (channel override)", "`max` (daemon default)"],
+    laneTierSet: ["model", "sonnet", true],
+    laneTierCleared: ["effort", "`max` (daemon default)", false],
+    laneTierBadValue: ["model", "gpt-9"],
+    laneTierWriteFailed: ["effort", "EACCES"],
+  };
   const rendered = (): string[] =>
-    Object.values(COMMAND_NOTICES).map((v) => (typeof v === "function" ? v("workspace:abcdef123456") : v));
+    Object.entries(COMMAND_NOTICES).map(([name, v]) =>
+      typeof v === "function" ? (v as (...a: any[]) => string)(...(SAMPLE_ARGS[name] ?? [])) : v,
+    );
+
+  test("every parameterised notice has a sample arg list", () => {
+    for (const [name, v] of Object.entries(COMMAND_NOTICES)) {
+      if (typeof v === "function") expect(SAMPLE_ARGS[name]).toBeDefined();
+    }
+  });
 
   test("every notice carries a Cantonese head and an English tail", () => {
     const notices = rendered();
-    expect(notices).toHaveLength(6);
+    expect(notices).toHaveLength(11);
     for (const notice of notices) {
       const sep = notice.indexOf(" / ");
       expect(sep).toBeGreaterThan(0);
@@ -1054,9 +1073,23 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(COMMAND_NOTICES.recycled.startsWith("♻️")).toBe(true);
     expect(COMMAND_NOTICES.recycleNonBroker.startsWith("ℹ️")).toBe(true);
     expect(COMMAND_NOTICES.compacting.startsWith("⏳")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierReport("/tmp/p", "a", "b").startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", true).startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierCleared("model", "x", true).startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierBadValue("model", "x").startsWith("⚠️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierWriteFailed("model", "x").startsWith("⚠️")).toBe(true);
+  });
+
+  // /model and /effort must say WHETHER the lane was recycled: the flags are
+  // spawn-time, so "set" without a recycle means nothing changed yet, and an
+  // operator who reads it as live would keep talking to the old-tier lane.
+  test("laneTierSet distinguishes recycled from applies-next-spawn", () => {
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", true)).toContain("recycle");
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", false)).toContain("next lane spawn");
   });
 
   test("recycleNoLane still surfaces the truncated session key", () => {
     expect(COMMAND_NOTICES.recycleNoLane("workspace:abcdef123456")).toContain("`workspace:ab`");
   });
 });
+

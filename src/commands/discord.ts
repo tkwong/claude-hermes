@@ -17,6 +17,14 @@ import { extractSessionAndResultFromText } from "../runtime/claude-output";
 import { createDiscordStatusSink, type DiscordTransport } from "../status/sinks/discord";
 import { DISCORD_API, discordApi, gatewayBackoffMs, normalizeGatewayUrl, watchdogFetch } from "./discord-api";
 import { buildSlashCommandList } from "./slash-commands";
+import {
+  CLEAR_VALUE,
+  isEffortLevel,
+  isModelChoice,
+  type LaneEffort,
+  readLaneOverride,
+  setLaneOverride,
+} from "../broker/lane-overrides";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
 import type { SessionSupervisor } from "../broker/sessions";
@@ -104,6 +112,8 @@ interface DiscordInteraction {
   data?: {
     name?: string;
     custom_id?: string;
+    /** Slash-command arguments; present only for commands registered with options. */
+    options?: Array<{ name: string; type?: number; value?: string | number | boolean }>;
   };
   channel_id?: string;
   guild_id?: string;
@@ -2087,7 +2097,34 @@ export const COMMAND_NOTICES = {
   recycled: "♻️ 條 lane recycle 咗,breaker 清咗,開緊新 session / lane recycled (breaker cleared)",
   recycleNonBroker: "ℹ️ /recycle 淨係喺 broker mode 先有用 (useBrokerSessions=true) / broker mode only",
   compacting: "⏳ Compacting 緊個 session… / compacting",
+  /** `/model` and `/effort` invoked bare — report what the lane actually runs at. */
+  laneTierReport: (cwd: string, model: string, effort: string) =>
+    [
+      `🎛️ 呢個 channel 條 lane \`${cwd}\` / this channel's lane`,
+      `• model: ${model}`,
+      `• effort: ${effort}`,
+      "用 `/model` / `/effort` 改,改完自動 recycle / set with /model or /effort (auto-recycles)",
+    ].join("\n"),
+  laneTierSet: (field: string, value: string, recycled: boolean) =>
+    recycled
+      ? `🎛️ ${field} 改咗做 **${value}**,條 lane recycle 緊 / ${field} set to ${value} — lane recycling`
+      : `🎛️ ${field} 改咗做 **${value}**,下次開 lane 生效 / ${field} set to ${value} — applies on next lane spawn`,
+  laneTierCleared: (field: string, fallback: string, recycled: boolean) =>
+    recycled
+      ? `🎛️ ${field} override 清咗,跌返落 ${fallback},條 lane recycle 緊 / ${field} override cleared → ${fallback} — lane recycling`
+      : `🎛️ ${field} override 清咗,跌返落 ${fallback} / ${field} override cleared → ${fallback}`,
+  laneTierBadValue: (field: string, value: string) =>
+    `⚠️ \`${value}\` 唔係合法嘅 ${field} / not a valid ${field} value`,
+  laneTierWriteFailed: (field: string, reason: string) =>
+    `⚠️ 寫唔到 ${field} override (${reason}),乜都冇改 / failed to persist the ${field} override — nothing changed`,
 } as const;
+
+/** Render one tier field for `laneTierReport`, naming where the value came from. */
+function describeLaneTier(override: string | undefined, global: string | undefined): string {
+  if (override) return `\`${override}\` (channel override)`;
+  if (global) return `\`${global}\` (daemon default)`;
+  return "_claude default_";
+}
 
 async function handleInteractionCreate(token: string, interaction: DiscordInteraction): Promise<void> {
   const config = getSettings().discord;
@@ -2156,6 +2193,88 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           content: COMMAND_NOTICES.recycleNonBroker,
         });
       }
+      return;
+    }
+
+    if (interaction.data.name === "model" || interaction.data.name === "effort") {
+      // Per-CWD tier override. Both `claude --model` and `--effort` are
+      // spawn-time flags, so a write is inert until the lane respawns — hence
+      // the recycle below. Keyed by cwd (the strictMcpConfig key space), which
+      // means sibling channels/threads mapped to the SAME directory inherit the
+      // change on their next spawn; only the invoking channel's lane is
+      // recycled here. That is the existing per-cwd isolation model, not a new
+      // one — a channel with no channelDirectories mapping shares the daemon cwd.
+      const field = interaction.data.name;
+      const channelId = interaction.channel_id;
+      const tierCwd = channelId ? resolveChannelCwd(channelId) : process.cwd();
+      const rawValue = interaction.data.options?.find((o) => o.name === "value")?.value;
+      const value = typeof rawValue === "string" ? rawValue.trim() : "";
+      const globalSettings = getSettings();
+
+      // Bare invocation: report, don't mutate (mirrors /status).
+      if (!value) {
+        const current = readLaneOverride(tierCwd);
+        await respondToInteraction(interaction, {
+          content: COMMAND_NOTICES.laneTierReport(
+            tierCwd,
+            describeLaneTier(current?.model, globalSettings.model),
+            describeLaneTier(current?.effort, globalSettings.effort),
+          ),
+        });
+        return;
+      }
+
+      // Validate against the same closed list the registration offers. Discord
+      // enforces choices client-side, but an interaction can be forged/replayed,
+      // and a junk value here would spawn a lane `claude` rejects outright.
+      const clearing = value === CLEAR_VALUE;
+      const valid = field === "model" ? isModelChoice(value) : isEffortLevel(value);
+      if (!clearing && !valid) {
+        await respondToInteraction(interaction, {
+          content: COMMAND_NOTICES.laneTierBadValue(field, value),
+          flags: 64,
+        });
+        return;
+      }
+
+      try {
+        setLaneOverride(
+          tierCwd,
+          field === "model"
+            ? { model: clearing ? null : value }
+            : { effort: clearing ? null : (value as LaneEffort) },
+        );
+      } catch (err) {
+        await respondToInteraction(interaction, {
+          content: COMMAND_NOTICES.laneTierWriteFailed(field, err instanceof Error ? err.message : String(err)),
+          flags: 64,
+        });
+        return;
+      }
+
+      // Apply it: recycle this channel's lane so the respawn picks the flag up.
+      // No live lane (or metered mode) is not an error — the next spawn reads
+      // the file anyway; the reply just says "next spawn" instead of "recycling".
+      let recycled = false;
+      if (brokerSupervisor && config.useBrokerSessions && channelId) {
+        const sessionKey = knownThreads.has(channelId)
+          ? threadKey("discord", channelId)
+          : workspaceKey(tierCwd);
+        if (brokerSupervisor.get(sessionKey)) {
+          await brokerSupervisor.recycleSession(sessionKey, `operator /${field}`, true);
+          recycled = true;
+        }
+      }
+
+      await respondToInteraction(interaction, {
+        content: clearing
+          ? COMMAND_NOTICES.laneTierCleared(
+              field,
+              describeLaneTier(undefined, field === "model" ? globalSettings.model : globalSettings.effort),
+              recycled,
+            )
+          : COMMAND_NOTICES.laneTierSet(field, value, recycled),
+      });
       return;
     }
 

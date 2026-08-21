@@ -200,6 +200,67 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  /**
+   * Per-cwd override (/model, /effort). These are SPAWN-time flags, so the whole
+   * feature is "the next spawn reads the override" — if the resolver is not
+   * consulted here, the slash command silently does nothing.
+   */
+  test("a per-cwd override beats the global model/effort at spawn", async () => {
+    const { sup, calls } = makeSup({
+      model: "opus",
+      effort: "max",
+      laneOverrides: (cwd) => (cwd === "/tmp/tuned" ? { model: "sonnet", effort: "low" } : undefined),
+    });
+    await sup.ensureSession("workspace:tuned", "/tmp/tuned");
+    await sup.ensureSession("workspace:plain", "/tmp/plain");
+    const joined = (key: string) =>
+      (calls.find((c) => c.args[0] === "new-session" && c.args.join(" ").includes(key))?.args ?? []).join(" ");
+    const tuned = joined("workspace:tuned");
+    expect(tuned).toContain("--model sonnet");
+    expect(tuned).toContain("--effort low");
+    // A cwd with no override is untouched — the blast radius is exactly one lane.
+    const plain = joined("workspace:plain");
+    expect(plain).toContain("--model opus");
+    expect(plain).toContain("--effort max");
+    await sup.shutdown();
+  });
+
+  test("an override sets one field without dropping the other's global value", async () => {
+    const { sup, calls } = makeSup({
+      model: "opus",
+      effort: "max",
+      laneOverrides: () => ({ effort: "low" }),
+    });
+    await sup.ensureSession("workspace:half", "/tmp/p");
+    const joined = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(joined).toContain("--effort low");
+    expect(joined).toContain("--model opus");
+    await sup.shutdown();
+  });
+
+  test("an override of glm is skipped like the global one, and a throwing resolver falls back", async () => {
+    const glm = makeSup({ model: "opus", effort: "max", laneOverrides: () => ({ model: "glm" }) });
+    await glm.sup.ensureSession("workspace:og", "/tmp/p");
+    const gj = (glm.calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(gj).not.toContain("--model");
+    await glm.sup.shutdown();
+
+    // A corrupt overrides file must never block a spawn — the lane just runs
+    // on the global tier.
+    const boom = makeSup({
+      model: "opus",
+      effort: "max",
+      laneOverrides: () => {
+        throw new Error("unreadable");
+      },
+    });
+    await boom.sup.ensureSession("workspace:boom", "/tmp/p");
+    const bj = (boom.calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(bj).toContain("--model opus");
+    expect(bj).toContain("--effort max");
+    await boom.sup.shutdown();
+  });
+
   test("lane omits --model for glm (routes via a separate API) and when unset", async () => {
     const glm = makeSup({ model: "glm", effort: "high" });
     await glm.sup.ensureSession("workspace:g", "/tmp/p");

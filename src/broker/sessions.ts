@@ -454,6 +454,14 @@ export interface SessionSupervisorOptions {
    */
   strictMcpConfig?: Record<string, boolean>;
   /**
+   * Per-cwd model/effort override, consulted at EVERY spawn (hence a function,
+   * not a snapshot map): `/model` and `/effort` write the override to disk and
+   * recycle the lane, and the respawn must see the new value without a daemon
+   * restart. Returning undefined — the default — leaves the lane on the global
+   * `model`/`effort` above. See src/broker/lane-overrides.ts.
+   */
+  laneOverrides?: (cwd: string) => { model?: string; effort?: string } | undefined;
+  /**
    * Override the on-disk registry path (tests inject a tmpdir). Falls back to
    * $HERMES_SESSION_REGISTRY, then sessionRegistryFile().
    */
@@ -1048,12 +1056,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // DEFAULT model + effort instead of the daemon's configured opus/max — the
   // metered path passes them (runner.ts) but the lane never did, so broker lanes
   // were quietly dumber than `claude -p`. glm routes via a separate API, so (like
-  // the metered path) we don't pass --model for it.
-  const laneModel = opts.model?.trim() && opts.model.trim() !== "glm" ? opts.model.trim() : "";
+  // the metered path) we don't pass --model for it — applied to the per-cwd
+  // override too, not just this global default.
+  const normalizeModel = (m: string | undefined): string =>
+    m?.trim() && m.trim() !== "glm" ? m.trim() : "";
+  const laneModel = normalizeModel(opts.model);
   const laneEffort = opts.effort?.trim() ?? "";
   // cwd -> "this lane runs on the MCP diet". Spawn-time like model/effort: adding
   // a cwd needs a daemon restart, and only that cwd's lane is affected.
   const strictMcpLanes = opts.strictMcpConfig ?? {};
+  const laneOverridesFor = opts.laneOverrides;
   const spawn = opts.spawn ?? realSpawn;
   const now = opts.now ?? (() => Date.now());
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
@@ -1551,13 +1563,25 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // usual Channels banner. ensureStrictMcpConfigFile() returns null when it
     // can't produce that file, and then we simply spawn a normal fat lane.
     const strictMcpFilePath = strictMcpLanes[entry.cwd] === true ? ensureStrictMcpConfigFile() : null;
+    // Per-cwd /model + /effort override, read fresh on every spawn so a recycle
+    // is enough to apply it (no daemon restart). Field-by-field: overriding the
+    // model must not silently drop the configured effort. A throwing/absent
+    // resolver falls back to the global values — never block a spawn on it.
+    let override: { model?: string; effort?: string } | undefined;
+    try {
+      override = laneOverridesFor?.(entry.cwd);
+    } catch (err) {
+      log(`lane override lookup failed for ${entry.cwd}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const spawnModel = override?.model ? normalizeModel(override.model) : laneModel;
+    const spawnEffort = override?.effort?.trim() || laneEffort;
     const claudeCmd = [
       claudeBin,
       "--channels",
       `plugin:${channelPlugin}`,
       ...resumeArgs,
-      ...(laneModel ? ["--model", laneModel] : []),
-      ...(laneEffort ? ["--effort", laneEffort] : []),
+      ...(spawnModel ? ["--model", spawnModel] : []),
+      ...(spawnEffort ? ["--effort", spawnEffort] : []),
       "--settings",
       argFiles ? argFiles.settings : enableSettings,
       ...(strictMcpFilePath ? ["--strict-mcp-config", "--mcp-config", strictMcpFilePath] : []),

@@ -8,22 +8,69 @@
  *   - command names match `^[a-z0-9_-]{1,32}$`
  *   - descriptions are 1..100 chars
  *   - a single app may register at most 100 global commands
+ *   - an option may carry at most 25 choices
  *
  * The hardcoded commands always win collisions, and when two skills slug to
  * the same value we keep the first one seen (stable order from discovery).
  */
+import { CLEAR_VALUE, EFFORT_LEVELS, MODEL_CHOICES } from "../broker/lane-overrides";
 import type { SkillInfo } from "../skills/discovery";
+
+export interface SlashCommandOptionChoice {
+  name: string;
+  value: string;
+}
+
+export interface SlashCommandOption {
+  /** Discord APPLICATION_COMMAND_OPTION_TYPE.STRING */
+  type: 3;
+  name: string;
+  description: string;
+  required?: boolean;
+  choices?: SlashCommandOptionChoice[];
+}
 
 export interface SlashCommandSpec {
   name: string;
   description: string;
   /** Discord APPLICATION_COMMAND_TYPE.CHAT_INPUT */
   type: 1;
+  /** Omitted for the bare commands; registration PUTs the spec as-is. */
+  options?: SlashCommandOption[];
 }
 
 const DISCORD_COMMAND_LIMIT = 100;
 const DISCORD_NAME_MAX = 32;
 const DISCORD_DESCRIPTION_MAX = 100;
+export const DISCORD_CHOICE_LIMIT = 25;
+
+/**
+ * `/model` and `/effort` share one option shape: optional, single string, a
+ * closed choice list plus a "default" sentinel that clears the override. Making
+ * it optional is what gives us the `/status`-style read-only mode — invoked
+ * bare, the command reports the value in effect instead of setting one.
+ */
+const MODEL_OPTION: SlashCommandOption = {
+  type: 3,
+  name: "value",
+  description: "Model for this channel's lane; omit to show the current one",
+  required: false,
+  choices: [
+    ...MODEL_CHOICES.map((c) => ({ name: c.name, value: c.value })),
+    { name: "Default — clear the override (use the daemon setting)", value: CLEAR_VALUE },
+  ],
+};
+
+const EFFORT_OPTION: SlashCommandOption = {
+  type: 3,
+  name: "value",
+  description: "Reasoning effort for this channel's lane; omit to show the current one",
+  required: false,
+  choices: [
+    ...EFFORT_LEVELS.map((level) => ({ name: level, value: level })),
+    { name: "default — clear the override (use the daemon setting)", value: CLEAR_VALUE },
+  ],
+};
 
 export const HARDCODED_COMMANDS: SlashCommandSpec[] = [
   {
@@ -65,6 +112,18 @@ export const HARDCODED_COMMANDS: SlashCommandSpec[] = [
     name: "watch",
     description: "Show a snapshot of this channel's Claude lane terminal (alias of /peek).",
     type: 1,
+  },
+  {
+    name: "model",
+    description: "Show or set the Claude model for this channel's lane (recycles it)",
+    type: 1,
+    options: [MODEL_OPTION],
+  },
+  {
+    name: "effort",
+    description: "Show or set the reasoning effort for this channel's lane (recycles it)",
+    type: 1,
+    options: [EFFORT_OPTION],
   },
 ];
 
