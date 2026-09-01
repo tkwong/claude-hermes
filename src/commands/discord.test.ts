@@ -14,6 +14,7 @@ import {
   buildSelectorButtons,
   clearChatRedirect,
   COMMAND_NOTICES,
+  daemonOwnsGuildChannel,
   disableButtonRows,
   makeStatusPoster,
   maybeRedirectThreadedTurn,
@@ -26,6 +27,7 @@ import {
   snowflakeAt,
   threadTaskFrameLine,
   trackKnownThread,
+  discordLaneAcl,
 } from "./discord";
 
 // Task 8: makeStatusPoster — edit-in-place, debounced, clears on reply
@@ -1033,12 +1035,32 @@ describe("threadTaskFrameLine — threads-as-tasks prompt frame", () => {
 // this, /reset, /recycle and /compact answered in bare English while the
 // context-relief notices right beside them spoke Cantonese.
 describe("COMMAND_NOTICES — bilingual house style", () => {
+  // One sample argument list per parameterised notice. Keyed by notice name so
+  // adding a notice without a sample fails the "every notice is covered" check
+  // below instead of silently escaping the house-style assertions.
+  const SAMPLE_ARGS: Record<string, unknown[]> = {
+    foreignChannel: ["mini"],
+    recycleNoLane: ["workspace:abcdef123456"],
+    laneTierReport: ["/tmp/proj", "`opus` (channel override)", "`max` (daemon default)"],
+    laneTierSet: ["model", "sonnet", true],
+    laneTierCleared: ["effort", "`max` (daemon default)", false],
+    laneTierBadValue: ["model", "gpt-9"],
+    laneTierWriteFailed: ["effort", "EACCES"],
+  };
   const rendered = (): string[] =>
-    Object.values(COMMAND_NOTICES).map((v) => (typeof v === "function" ? v("workspace:abcdef123456") : v));
+    Object.entries(COMMAND_NOTICES).map(([name, v]) =>
+      typeof v === "function" ? (v as (...a: any[]) => string)(...(SAMPLE_ARGS[name] ?? [])) : v,
+    );
+
+  test("every parameterised notice has a sample arg list", () => {
+    for (const [name, v] of Object.entries(COMMAND_NOTICES)) {
+      if (typeof v === "function") expect(SAMPLE_ARGS[name]).toBeDefined();
+    }
+  });
 
   test("every notice carries a Cantonese head and an English tail", () => {
     const notices = rendered();
-    expect(notices).toHaveLength(6);
+    expect(notices).toHaveLength(12);
     for (const notice of notices) {
       const sep = notice.indexOf(" / ");
       expect(sep).toBeGreaterThan(0);
@@ -1054,9 +1076,184 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(COMMAND_NOTICES.recycled.startsWith("♻️")).toBe(true);
     expect(COMMAND_NOTICES.recycleNonBroker.startsWith("ℹ️")).toBe(true);
     expect(COMMAND_NOTICES.compacting.startsWith("⏳")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierReport("/tmp/p", "a", "b").startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", true).startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierCleared("model", "x", true).startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierBadValue("model", "x").startsWith("⚠️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierWriteFailed("model", "x").startsWith("⚠️")).toBe(true);
+  });
+
+  // /model and /effort must say WHETHER the lane was recycled: the flags are
+  // spawn-time, so "set" without a recycle means nothing changed yet, and an
+  // operator who reads it as live would keep talking to the old-tier lane.
+  test("laneTierSet distinguishes recycled from applies-next-spawn", () => {
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", true)).toContain("recycle");
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", false)).toContain("next lane spawn");
   });
 
   test("recycleNoLane still surfaces the truncated session key", () => {
     expect(COMMAND_NOTICES.recycleNoLane("workspace:abcdef123456")).toContain("`workspace:ab`");
+  });
+});
+
+describe("discordLaneAcl — per-user lane ACL, gated on the resolved cwd", () => {
+  const originalCwd = process.cwd();
+  let tempDir: string;
+  let projA: string;
+  let projB: string;
+  let daemonCwd: string;
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-discord-acl-"));
+    projA = join(tempDir, "projA");
+    projB = join(tempDir, "projB");
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    await mkdir(projA, { recursive: true });
+    await mkdir(projB, { recursive: true });
+    await writeFile(
+      join(tempDir, ".claude", "hermes", "settings.json"),
+      JSON.stringify({
+        discord: {
+          token: "fake-token",
+          allowedUserIds: [111222333],
+          channelDirectories: {
+            "chanA": projA,
+            "chanB": projB,
+            "chanGhost": join(tempDir, "nope-does-not-exist"),
+          },
+        },
+      }),
+    );
+    process.chdir(tempDir);
+    await reloadSettings();
+    // AFTER chdir: macOS tmpdir is a /var → /private/var symlink, so the daemon
+    // cwd fallback that resolveChannelCwd returns is the resolved form.
+    daemonCwd = process.cwd();
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    resetSettingsCacheForTest();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const OUTSIDER = "999888777";
+
+  test("(spec 1) a user with no entry is unscoped — every mapped channel stays open", () => {
+    const lanes = { [OUTSIDER]: [projA] };
+    expect(discordLaneAcl("chanA", "111222333", lanes).allowed).toBe(true);
+    expect(discordLaneAcl("chanB", "111222333", lanes).allowed).toBe(true);
+  });
+
+  test("no ACL configured at all → allowed, unchanged behaviour", () => {
+    expect(discordLaneAcl("chanB", OUTSIDER, undefined).allowed).toBe(true);
+  });
+
+  test("(spec 2) a scoped user reaches the channel that resolves onto their list", () => {
+    const out = discordLaneAcl("chanA", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.allowed).toBe(true);
+    expect(out.cwd).toBe(projA);
+  });
+
+  test("(spec 3) a scoped user is refused a channel that resolves elsewhere", () => {
+    const out = discordLaneAcl("chanB", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.allowed).toBe(false);
+    expect(out.cwd).toBe(projB);
+  });
+
+  test("(spec 6) an empty array is a total lockout, including unmapped channels", () => {
+    expect(discordLaneAcl("chanA", OUTSIDER, { [OUTSIDER]: [] }).allowed).toBe(false);
+    expect(discordLaneAcl("chanUnmapped", OUTSIDER, { [OUTSIDER]: [] }).allowed).toBe(false);
+  });
+
+  test("an UNMAPPED channel is gated on the daemon cwd — the lane that would actually run", () => {
+    // Scoping someone to projA must not hand them the daemon lane just because
+    // the channel they posted in has no mapping.
+    const out = discordLaneAcl("chanUnmapped", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.cwd).toBe(daemonCwd);
+    expect(out.allowed).toBe(false);
+  });
+
+  test("a mapped-but-MISSING dir is gated on the fallback, not the path on paper", () => {
+    // resolveChannelCwd falls back to the daemon cwd when the mapped dir does not
+    // exist. Checking the configured string instead would let a typo'd mapping
+    // authorise the daemon lane.
+    const ghost = join(tempDir, "nope-does-not-exist");
+    const out = discordLaneAcl("chanGhost", OUTSIDER, { [OUTSIDER]: [ghost] });
+    expect(out.cwd).toBe(daemonCwd);
+    expect(out.allowed).toBe(false);
+  });
+
+  test("an interaction with no channel_id falls back to the daemon cwd", () => {
+    // Slash commands can arrive without a channel. They must be gated, not waved
+    // through — and gated on the same cwd the handlers would act in.
+    expect(discordLaneAcl(undefined, OUTSIDER, { [OUTSIDER]: [projA] })).toEqual({
+      allowed: false,
+      cwd: daemonCwd,
+    });
+    expect(discordLaneAcl(undefined, OUTSIDER, { [OUTSIDER]: [daemonCwd] }).allowed).toBe(true);
+  });
+
+  test("returns the resolved cwd so the caller never resolves a second time", () => {
+    // #87: check and execute must agree. If the caller re-resolved, a settings
+    // hot-reload landing between the two could run in a cwd that was never checked.
+    const out = discordLaneAcl("chanA", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.cwd).toBe(projA);
+  });
+
+  test("a full 64-bit snowflake is matched exactly", () => {
+    const snowflake = "1539832651886895105";
+    expect(discordLaneAcl("chanA", snowflake, { [snowflake]: [projA] }).allowed).toBe(true);
+    expect(discordLaneAcl("chanB", snowflake, { [snowflake]: [projA] }).allowed).toBe(false);
+  });
+});
+
+// Two hermes daemons (Air + mini) share one guild and both register the SAME
+// global slash commands — Discord cannot scope a command to a channel, so the
+// picker shows both and the operator can invoke the wrong machine's copy.
+// Ordinary messages are gated by guildTriggerReason; interactions are not, and
+// resolveChannelCwd's unmapped fallback would quietly point the command at THIS
+// daemon's own lane. /peek then reports the wrong lane, and /reset, /recycle,
+// /model would MUTATE a lane unrelated to the channel the operator typed in.
+describe("daemonOwnsGuildChannel — refuse another machine's channel", () => {
+  const MAP = { "111": "/Users/b/Projects/a", "222": "/Users/b/Projects/b" };
+
+  test("owns a channel present in channelDirectories", () => {
+    expect(daemonOwnsGuildChannel("guild", "111", MAP)).toBe(true);
+  });
+
+  test("disowns a guild channel this daemon has no mapping for", () => {
+    expect(daemonOwnsGuildChannel("guild", "999", MAP)).toBe(false);
+  });
+
+  // A DM has no guild and legitimately runs in the daemon cwd, so the same
+  // "no mapping" state must NOT be read as someone else's channel.
+  test("a DM is always owned", () => {
+    expect(daemonOwnsGuildChannel(undefined, "999", MAP)).toBe(true);
+  });
+
+  test("an interaction with no channel is always owned", () => {
+    expect(daemonOwnsGuildChannel("guild", undefined, MAP)).toBe(true);
+  });
+
+  // A daemon booted without channelDirectories owns nothing in a guild; it can
+  // still serve DMs. Silently claiming every channel is the failure this guard
+  // exists to stop.
+  test("no channelDirectories at all disowns every guild channel", () => {
+    expect(daemonOwnsGuildChannel("guild", "111", undefined)).toBe(false);
+    expect(daemonOwnsGuildChannel("guild", "111", {})).toBe(false);
+    expect(daemonOwnsGuildChannel(undefined, "111", undefined)).toBe(true);
+  });
+
+  // The caller passes the PARENT id for a known thread, matching how
+  // resolveChannelCwd resolves it — a thread inherits its parent's mapping.
+  test("a thread resolved to its mapped parent is owned", () => {
+    expect(daemonOwnsGuildChannel("guild", "222", MAP)).toBe(true);
+  });
+
+  test("the notice names the machine so the operator can pick the other bot", () => {
+    const notice = COMMAND_NOTICES.foreignChannel("Benjamins-Mac-mini");
+    expect(notice).toContain("Benjamins-Mac-mini");
+    expect(notice).toContain("/");
   });
 });

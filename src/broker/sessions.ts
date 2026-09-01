@@ -27,6 +27,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { readKeychainSecret } from "../keychain";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -51,6 +52,7 @@ import {
   parseContextPct,
   parsePaneStatus,
 } from "./transcript-activity";
+import { planLaneFallback } from "./lane-fallback";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -66,13 +68,17 @@ export interface SessionEntry {
   failures: number;
   nextBackoffMs: number;
   /**
-   * Last USER activity (an inbound for this lane via ensureSession). NOT bumped by
-   * heartbeat pongs — those prove the lane is alive, not that it's still wanted.
-   * The idle-reap sweep kills a lane whose lastActivityAt is older than idleReapMs
-   * so abandoned conversations don't leak a claude process forever. A reaped lane
-   * cold-starts again on the next inbound (ensureSession), so this is invisible.
+   * Last meaningful lane activity (inbound or reply/progress egress). NOT bumped
+   * by heartbeat pongs — those prove the lane is alive, not that it is still
+   * wanted. Drives idle-reap; lastEgressAt below keeps the reply-SLA distinction.
    */
   lastActivityAt: number;
+  /**
+   * Last explicit lane EGRESS attempt (`reply` or `progress`). Separate from
+   * lastActivityAt because an inbound also bumps that general idle-reap clock;
+   * only egress proves an owed turn is still deliberately progressing.
+   */
+  lastEgressAt?: number;
   /**
    * When the circuit breaker last opened (now()). After breakerCooldownMs the
    * next inbound triggers a single half-open auto-retry so a transient failure
@@ -132,9 +138,20 @@ export interface SessionEntry {
    * nudgeMaxCount nudges TOTAL, then the recycle path owns it.
    */
   nudge?: { owedAt: number; count: number; lastAt: number };
+  /**
+   * Time-bounded upstream hold (2026-08-24). Keyed by the owed row, like `nudge`.
+   * `lastRetryAt` starts at the moment the hold is first observed, so the first
+   * retry lands one full upstreamHoldRetryMs later.
+   */
+  upstreamHold?: { owedAt: number; lastRetryAt: number; count: number };
   /** The owedAt already announced by the busy-defer's ⏳ one-shot status, so a
    *  long busy stretch posts ONE notice per owed row, not one per 30s sweep. */
   deferNotedOwedAt?: number;
+  /** The status line the busy-defer saw on the PREVIOUS sweep. A live spinner's
+   *  elapsed counter ticks every second, so an identical string two sweeps
+   *  running means the render is frozen and the lane is wedged, not working
+   *  (2026-08-24). Runtime-only; a cold-started entry just re-observes. */
+  deferSpinner?: string;
   /** The owedAt already announced by the upstream-block hold, so a limit that
    *  lasts hours raises ONE alert + ONE channel notice, not one per sweep. */
   blockNotedOwedAt?: number;
@@ -268,6 +285,14 @@ export interface SessionSupervisorOptions {
    *  status + recycle. Default 5 min; 0 disables. */
   replySlaMs?: number;
   /**
+   * After an explicit progress/reply egress for the CURRENT owed row,
+   * keep the reply-SLA from recycling for this long. This is deliberately longer
+   * than replySlaMs: background task notifications can land a little over five
+   * minutes apart, and an explicit status heartbeat must not lose a race to the
+   * 30s sweep. Default 2 × replySlaMs (10 min); 0 disables the extra hold.
+   */
+  replyProgressGraceMs?: number;
+  /**
    * Reply-SLA N-cap: after this many consecutive SLA recycles of the SAME owed
    * row (one that never becomes answered), give up — alert once + stop recycling —
    * instead of looping forever. A counter immune to the stable-reset that clears
@@ -298,6 +323,48 @@ export interface SessionSupervisorOptions {
    */
   nudgeMaxCount?: number;
   nudgeCooldownMs?: number;
+  /**
+   * How often to poke a lane that the SLA is HOLDING because the pane shows an
+   * upstream block (529 / 429 / logged out). The hold is self-clearing only when
+   * the block stops RENDERING — but paneUpstreamBlock reads the tail of an IDLE
+   * pane, and an idle lane emits nothing, so a 529 that has long since passed
+   * upstream keeps the lane held with nobody retrying (Claude Code does not
+   * retry the failed turn; it drops back to the prompt). Poking makes a
+   * recovered upstream self-heal instead of waiting for the next inbound.
+   * Never recycles. Default 3 min; 0 disables (pure hold, pre-2026-08-24).
+   */
+  upstreamHoldRetryMs?: number;
+  /**
+   * Ceiling for the exponential backoff on that poke (2026-08-24). Recovery is
+   * usually ~3 min, but a real capacity outage runs far longer, and poking a
+   * still-overloaded upstream every 3 min for an hour is just noise that also
+   * burns a turn each time. So the wait DOUBLES after every failed poke —
+   * 3 → 6 → 10 → 10 … capped here — and resets the moment a new owed row
+   * appears. Values below upstreamHoldRetryMs are ignored.
+   *
+   * Default 10 min, NOT 30 (revised the same day, after the first live outage).
+   * 30 min made the curve reach a 24-minute gap by poke #4, and from a phone a
+   * channel that says nothing for 24 minutes is indistinguishable from a dead
+   * lane. A poke is cheap; looking dead is not. Cap the wait below human
+   * patience, not just below the upstream's rate limit.
+   */
+  upstreamHoldRetryMaxMs?: number;
+  /**
+   * How many pokes an "unknown" upstream block may survive before the SLA stops
+   * holding it and lets the normal nudge/recycle path take over (2026-08-24).
+   *
+   * The unknown tier exists so the NEXT unrecognised error is not misread as a
+   * wedge, the way 529 was. But it is a guess: a lane that merely ended its turn
+   * on a tool error ("Error: file not found") renders the same shape, and that
+   * lane really does want a recycle. So unknown gets the benefit of the doubt for
+   * a bounded time only — each poke is itself a re-ask, so a lane that CAN answer
+   * usually does so within the first one. Named kinds (529 / auth / rate-limit)
+   * are exempt: those are proven, and recycling them is known to make it worse.
+   *
+   * Default 3 pokes (~19 min at the default backoff). 0 disables the unknown
+   * hold entirely — the tier still classifies, but the SLA ignores it.
+   */
+  unknownHoldMaxPokes?: number;
   /** Hold the nudge while a lane is this fresh from (re)spawn — a resumed lane's
    *  transcript/owed rows are pre-kill-old, so the SLA can otherwise nudge a lane
    *  that is still booting/replaying (the REPLAY markers already instruct it).
@@ -421,6 +488,12 @@ export interface SessionSupervisorOptions {
   /** Absolute path to the tmux binary. Defaults to resolveTmuxBin() (env HERMES_TMUX_BIN, then the first Homebrew/system path that exists). */
   tmuxBin?: string;
   /**
+   * Signal a pid — or, with a NEGATIVE pid, a whole process group. Defaults to
+   * process.kill (errors swallowed: reaping is best-effort). Injected so tests
+   * can observe the orphan reap without signalling real processes.
+   */
+  killPid?: (pid: number, signal?: NodeJS.Signals) => void;
+  /**
    * Path to the `claude` binary the lane runs. Defaults to "claude" (resolved
    * via PATH inside tmux). Exposed mainly so tests can point at a fake.
    */
@@ -433,6 +506,15 @@ export interface SessionSupervisorOptions {
    */
   model?: string;
   effort?: string;
+  /**
+   * Fallback chain a lane switches to when its primary model is overloaded or
+   * unavailable (Anthropic 529 / quota). Real model ids, tried in order, and
+   * they may be NON-Anthropic ones served by `laneApi` — see
+   * src/broker/lane-fallback.ts for how a foreign id is reached. Unset/empty =
+   * previous behaviour: an upstream-blocked lane just holds. Spawn-time config,
+   * so a recycle is enough to apply a change.
+   */
+  fallbackChain?: string[];
   /**
    * Allowlisted channel plugin id the lane launches as `--channels plugin:<id>`.
    * Its server.ts is masqueraded to our channel-shim by installChannelShim().
@@ -453,6 +535,14 @@ export interface SessionSupervisorOptions {
    * must stay at exactly one lane. Default {} — nobody is strict.
    */
   strictMcpConfig?: Record<string, boolean>;
+  /**
+   * Per-cwd model/effort override, consulted at EVERY spawn (hence a function,
+   * not a snapshot map): `/model` and `/effort` write the override to disk and
+   * recycle the lane, and the respawn must see the new value without a daemon
+   * restart. Returning undefined — the default — leaves the lane on the global
+   * `model`/`effort` above. See src/broker/lane-overrides.ts.
+   */
+  laneOverrides?: (cwd: string) => { model?: string; effort?: string } | undefined;
   /**
    * Override the on-disk registry path (tests inject a tmpdir). Falls back to
    * $HERMES_SESSION_REGISTRY, then sessionRegistryFile().
@@ -515,10 +605,9 @@ export interface SessionSupervisor {
    */
   markDisconnect(sessionKey: string): void;
   /**
-   * Bump the lane's activity clock from EGRESS (reply/progress) — a lane mid-way
-   * through a long turn is not idle even though no new inbound arrived, so the
-   * idle-reap must not kill it (#1). Deliberately NOT driven by pong: heartbeat
-   * pongs continue while truly idle, which would make the reap never fire.
+   * Bump the lane's activity clocks from EGRESS (reply/progress). This keeps both
+   * idle-reap and the bounded reply-SLA progress grace away from a healthy long
+   * turn. Deliberately NOT driven by pong: pongs continue while truly idle.
    */
   markActivity(sessionKey: string): void;
   get(sessionKey: string): SessionEntry | undefined;
@@ -560,6 +649,21 @@ export interface SessionSupervisor {
    * /peek and /watch slash commands to snapshot the terminal.
    */
   capturePane(sessionKey: string): string | null;
+  /**
+   * Boot-time prompt surfacing (2026-08-23 #browser-pool incident). A cold-spawned
+   * lane can land straight in Claude Code's "Is this a project you trust?" menu:
+   * with no TTY nobody presses a key, the shim never says hello, and EVERY existing
+   * watchdog is blind to it — the reply-SLA path needs a `live` lane with an OWED
+   * row, and at boot the row is still `pending`. Meanwhile the connect-timeout
+   * recyclers just respawn into the same dialog, forever.
+   *
+   * Capture the pane once and, if it is sitting at an interactive selector, arm the
+   * relay and surface it through the SAME onPrompt/onStatus egress the SLA sweep
+   * uses (Discord buttons, Telegram text). Returns true when a prompt was surfaced,
+   * so the caller can say something actionable instead of a dry saved-ack. Safe to
+   * call repeatedly: a lane that is already armed returns true without re-posting.
+   */
+  surfaceInteractivePrompt(sessionKey: string): boolean;
   /**
    * #84: snapshot of the recycle-reason tally (bucket → count) since boot —
    * in-memory evidence for the layer-rationalization work (which recycle
@@ -840,6 +944,11 @@ const SEPARATOR_LINE_RE = /[─-╿]/;
  *  output) hijack a real selector (#74). */
 const SIGNATURE_TAIL_LINES = 12;
 
+/** How far above the first option parseSelectorOptions walks looking for the
+ *  question text. Bounded so a blank-tolerant walk cannot climb out of the
+ *  dialog and glue unrelated chat output onto the prompt. */
+const PROMPT_LOOKBACK_LINES = 12;
+
 /**
  * Parse a captured tmux pane showing a Claude Code selector into a structured
  * option list for rendering as Discord buttons.
@@ -937,15 +1046,33 @@ export function parseSelectorOptions(
 
   // Extract prompt from lines immediately above the first option (strip
   // box-drawing borders so a bordered dialog's question survives the walk).
+  //
+  // A BLANK line must not terminate the walk. Claude Code spaces a dialog's
+  // question away from its options ("Detected a custom API key in your
+  // environment" ⏎ ⏎ "1. Yes"), so breaking on the first blank dropped the
+  // whole question and rendered a bare "Choose an option / Yes / No" with
+  // nothing to decide on — 2026-08-29 a custom-API-key prompt was surfaced
+  // that way, went unanswered for ~40min because it was unreadable, and the
+  // lane burned all 5 spawns into an open circuit breaker. A run of 2+ blanks
+  // IS a paragraph break into unrelated pane output, so it still stops the
+  // walk once some question text has been collected; a separator (the dialog's
+  // own top border) always stops it.
   const firstOptIdx = capped[0].lineIdx;
   const optIdxSet = new Set(capped.map((e) => e.lineIdx));
   const promptParts: string[] = [];
-  for (let i = firstOptIdx - 1; i >= 0; i--) {
+  let blankRun = 0;
+  for (let i = firstOptIdx - 1; i >= 0 && firstOptIdx - i <= PROMPT_LOOKBACK_LINES; i--) {
     const line = lines[i]
       .replace(/^[ \t]*[│┃][ \t]?/, "")
       .replace(/[ \t]*[│┃][ \t]*$/, "")
       .trim();
-    if (!line || SEPARATOR_LINE_RE.test(line)) break;
+    if (!line) {
+      blankRun++;
+      if (blankRun >= 2 && promptParts.length > 0) break;
+      continue;
+    }
+    if (SEPARATOR_LINE_RE.test(line)) break;
+    blankRun = 0;
     if (optIdxSet.has(i)) continue;
     promptParts.unshift(line);
   }
@@ -1013,14 +1140,21 @@ const DEFAULT_THRASH_RESET_MS = 10 * 60_000; // continuous thrashing this long �
 
 /**
  * The distill inbound injected by the context-relief cycle (spec 2026-08-05).
- * Pure — exported for tests. The trailer exists because of the ghost-answer
- * class (2026-07-09): an "answer" in bare text never closes the inbox row, and
- * the cycle would abort on timeout despite the lane having done the work.
+ * Pure — exported for tests. Two constraints shape the wording, both learned
+ * the expensive way:
+ *
+ *  1. The summary MUST go out through the reply tool. Bare assistant text never
+ *     closes the inbox row (ghost-answer class, 2026-07-09), so the cycle would
+ *     abort on timeout despite the lane having done the work.
+ *  2. Because of (1) that reply LANDS IN THE CHANNEL — group channels with third
+ *     parties included. So the prompt is English and the reply is pinned to one
+ *     short neutral system line: on 2026-08-26 a group saw a full Cantonese
+ *     maintenance report addressed to nobody in the room.
  */
 export function distillFrame(pct: number): string {
   return [
-    `[Context relief] 呢個 session context 用咗 ${pct}%。將呢個 session 所有值得留低嘅嘢(決策、進行中嘅嘢、待辦、教訓)flush 晒落 memory(照 auto-memory 規矩寫檔 + 更新 MEMORY.md index),寫完 reply final 一句總結你留低咗乜。`,
-    "[呢個係 broker 自動 context-relief。個總結必須經 reply tool 出一個 final reply(plain text 唔會送到);之後 broker 會開一個新 session,memory 會帶過去。]",
+    `[Context relief] This session is at ${pct}% context. Flush everything worth keeping (decisions, work in progress, open todos, lessons learned) into memory \u2014 write the files the auto-memory way and update the MEMORY.md index.`,
+    "[Automated broker context relief. When the flush is done send EXACTLY ONE final reply through the reply tool, and make it this single line and nothing else: `[context relief] flushed N notes to memory` (N = how many memory files you wrote or updated). No summary, no list, no other language \u2014 that line is visible in the channel, which may include people this session has nothing to do with. Plain text is never delivered, so the reply tool is mandatory. A fresh session starts afterwards; memory carries over.]",
   ].join("\n");
 }
 
@@ -1042,24 +1176,40 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // Idle-reap: kill a lane with no user activity for this long (0 = disabled).
   const idleReapMs = opts.idleReapMs ?? DEFAULT_IDLE_REAP_MS;
   const tmuxBin = opts.tmuxBin ?? DEFAULT_TMUX_BIN;
+  const killPidFn =
+    opts.killPid ??
+    ((pid: number, signal: NodeJS.Signals = "SIGKILL") => {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // ESRCH (already gone) / EPERM (not ours) — reaping is best-effort and
+        // must never take the broker down.
+      }
+    });
   const claudeBin = opts.claudeBin ?? "claude";
   const channelPlugin = opts.channelPlugin ?? "discord@claude-plugins-official";
   // Model/effort the lane runs at. Without these a lane silently ran claude's
   // DEFAULT model + effort instead of the daemon's configured opus/max — the
   // metered path passes them (runner.ts) but the lane never did, so broker lanes
   // were quietly dumber than `claude -p`. glm routes via a separate API, so (like
-  // the metered path) we don't pass --model for it.
-  const laneModel = opts.model?.trim() && opts.model.trim() !== "glm" ? opts.model.trim() : "";
+  // the metered path) we don't pass --model for it — applied to the per-cwd
+  // override too, not just this global default.
+  const normalizeModel = (m: string | undefined): string =>
+    m?.trim() && m.trim() !== "glm" ? m.trim() : "";
+  const laneModel = normalizeModel(opts.model);
   const laneEffort = opts.effort?.trim() ?? "";
+  const laneFallbackChain = opts.fallbackChain;
   // cwd -> "this lane runs on the MCP diet". Spawn-time like model/effort: adding
   // a cwd needs a daemon restart, and only that cwd's lane is affected.
   const strictMcpLanes = opts.strictMcpConfig ?? {};
+  const laneOverridesFor = opts.laneOverrides;
   const spawn = opts.spawn ?? realSpawn;
   const now = opts.now ?? (() => Date.now());
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
   const transcriptMtimeFn = opts.transcriptMtimeMs ?? transcriptMtimeMs;
   const transcriptAssistantTextFn = opts.transcriptAssistantTextMs ?? transcriptAssistantTextMs;
   const replySlaMs = opts.replySlaMs ?? 300_000;
+  const replyProgressGraceMs = opts.replyProgressGraceMs ?? replySlaMs * 2;
   const slaMaxRecycles = opts.slaMaxRecycles ?? DEFAULT_SLA_MAX_RECYCLES;
   const relayBoundMs = opts.relayBoundMs ?? 600_000;
   const capturePaneFn = opts.capturePaneText ?? tmuxCapturePane;
@@ -1068,6 +1218,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const owedChatId = opts.owedChatId;
   const nudgeMaxCount = opts.nudgeMaxCount ?? 2;
   const nudgeCooldownMs = opts.nudgeCooldownMs ?? 120_000;
+  const upstreamHoldRetryMs = opts.upstreamHoldRetryMs ?? 180_000;
+  const upstreamHoldRetryMaxMs = opts.upstreamHoldRetryMaxMs ?? 600_000;
+  const unknownHoldMaxPokes = opts.unknownHoldMaxPokes ?? 3;
   const nudgeBootGraceMs = opts.nudgeBootGraceMs ?? 180_000;
   const relayVerifyDelayMs = opts.relayVerifyDelayMs ?? 600;
   const onStatus = opts.onStatus;
@@ -1296,9 +1449,43 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return r.status === 0;
   }
 
+  /** pids of the processes running inside `tmuxName`'s panes ([] if it's gone). */
+  function tmuxPanePids(tmuxName: string): number[] {
+    const r = tmux(["list-panes", "-t", tmuxName, "-F", "#{pane_pid}"]);
+    if (r.status !== 0) return [];
+    return (
+      r.stdout
+        .split("\n")
+        .map((line) => Number(line.trim()))
+        // pid > 1 is a HARD guard, not tidiness: a blank line parses to 0 and
+        // kill(-0) would signal our own process group — i.e. the whole broker.
+        .filter((pid) => Number.isInteger(pid) && pid > 1)
+    );
+  }
+
   function tmuxKillSession(tmuxName: string): void {
+    // `kill-session` closes the pane but does NOT reliably kill what was running
+    // inside it: claude survives the SIGHUP tmux sends, is reparented to the tmux
+    // server, and keeps running with its OLD token — re-hello'ing every 10s
+    // ("hello token mismatch", 4372 log lines in one day) while the respawned
+    // lane --resume's the SAME transcript, so two claudes bill one conversation.
+    // That is exactly what reconcileOnBoot claims to prevent. Measured on the
+    // iMac 2026-08-24: right after two kill-sessions `list-panes -a` reported 1
+    // pane while `pgrep claude` reported 3, the oldest orphan 6h28m old.
+    // So read the pane pids FIRST — afterwards tmux can no longer tell us — then
+    // signal them ourselves.
+    const panePids = tmuxPanePids(tmuxName);
     // Best-effort: a missing session returns non-zero, which is fine for reap.
     tmux(["kill-session", "-t", tmuxName]);
+    for (const pid of panePids) {
+      // Negative pid = the pane's process GROUP. tmux setsid()s each pane, so
+      // pane_pid IS the group leader (verified live: pane_pid 95231 -> PGID
+      // 95231), which takes out claude and anything it spawned. SIGKILL rather
+      // than SIGTERM because the live orphans sat through SIGTERM for 3s and
+      // only -9 landed.
+      killPidFn(-pid, "SIGKILL");
+      killPidFn(pid, "SIGKILL");
+    }
   }
 
   function tmuxCapturePane(tmuxName: string): string {
@@ -1479,7 +1666,37 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // rendered as plain text, after which the model imitates it and stops actually
     // calling reply/progress). "default" also keeps capture-pane scrape-safe (no
     // alternate-screen buffer). 2026-06-24 wedge fix.
-    const enableSettings = JSON.stringify({ tui: "default", enabledPlugins: { [channelPlugin]: true } });
+    // Per-cwd /model + /effort override, read fresh on every spawn so a recycle
+    // is enough to apply it (no daemon restart). Field-by-field: overriding the
+    // model must not silently drop the configured effort. A throwing/absent
+    // resolver falls back to the global values — never block a spawn on it.
+    let override: { model?: string; effort?: string } | undefined;
+    try {
+      override = laneOverridesFor?.(entry.cwd);
+    } catch (err) {
+      log(`lane override lookup failed for ${entry.cwd}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const spawnModel = override?.model ? normalizeModel(override.model) : laneModel;
+    const spawnEffort = override?.effort?.trim() || laneEffort;
+    // Lane-level model fallback. Claude Code's own `fallbackModel` chain fires on
+    // an overloaded/unavailable primary, which is the ONE recovery path that keeps
+    // working when Anthropic is down org-wide — hermes's upstream-block handling
+    // can only hold the lane. It has to be resolved here, after spawnModel, because
+    // reaching a non-Anthropic model needs a decoy id that must not collide with
+    // what this lane actually runs on. See src/broker/lane-fallback.ts.
+    const fallbackPlan = planLaneFallback(laneFallbackChain, spawnModel);
+    if (fallbackPlan.skipped.length > 0) {
+      log(
+        `lane fallback: no decoy left for ${fallbackPlan.skipped.join(", ")} in ${entry.cwd} — ` +
+          `those entries are NOT in the chain`,
+      );
+    }
+    const enableSettings = JSON.stringify({
+      tui: "default",
+      enabledPlugins: { [channelPlugin]: true },
+      ...(fallbackPlan.fallbackModel ? { fallbackModel: fallbackPlan.fallbackModel } : {}),
+      ...(fallbackPlan.modelOverrides ? { modelOverrides: fallbackPlan.modelOverrides } : {}),
+    });
     // A lane is a HEADLESS interactive session — nobody is at the tmux keyboard.
     // AskUserQuestion would render a selection menu and block the turn forever (no
     // one can answer), so the lane wedges and the user's message never gets a
@@ -1556,8 +1773,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "--channels",
       `plugin:${channelPlugin}`,
       ...resumeArgs,
-      ...(laneModel ? ["--model", laneModel] : []),
-      ...(laneEffort ? ["--effort", laneEffort] : []),
+      ...(spawnModel ? ["--model", spawnModel] : []),
+      ...(spawnEffort ? ["--effort", spawnEffort] : []),
       "--settings",
       argFiles ? argFiles.settings : enableSettings,
       ...(strictMcpFilePath ? ["--strict-mcp-config", "--mcp-config", strictMcpFilePath] : []),
@@ -1690,6 +1907,76 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   /**
+   * A lane can be sitting at an interactive prompt BEFORE it has ever said hello
+   * (the boot trust dialog), so the relay + pane reads must accept `spawning` as
+   * well as `live`. The state label was never the real safety here: `tmuxHasSession`
+   * proves the pane exists and the `armedAt` check proves the answer matches the
+   * prompt that was actually surfaced. `backoff`/`dead` stay excluded — no pane.
+   */
+  function relayable(entry: SessionEntry): boolean {
+    return entry.state === "live" || entry.state === "spawning";
+  }
+
+  /**
+   * Arm `entry.relayPending` from a pane that is sitting at an interactive selector
+   * and surface it to the channel: structured options through `onPrompt` (Discord
+   * buttons / Telegram text), anything unparseable through `onStatus` as text so
+   * the prompt is never armed silently (#72 — an unsurfaced relay eats the user's
+   * next message). Returns true when a selector was found and armed.
+   *
+   * Shared by the reply-SLA sweep (a lane that wedged mid-conversation) and
+   * `surfaceInteractivePrompt` (a lane that wedged at BOOT) so both paths post the
+   * identical, clickable thing — one relay implementation, two triggers.
+   */
+  function armAndSurfacePrompt(entry: SessionEntry, pane: string, reason: string): boolean {
+    if (!hasInteractiveSelector(pane)) return false;
+    const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
+    const parsed = parseSelectorOptions(pane);
+    entry.relayPending = {
+      since: now(),
+      promptTail: tail,
+      // #69: remember whether the armed prompt is a numbered menu — a relayed
+      // single-digit answer must then NOT carry a trailing Enter.
+      numbered: parsed !== null && parsed.options.length > 0 && parsed.options.every((o) => !o.enter),
+    };
+    if (parsed && parsed.options.length > 0 && onPrompt) {
+      try {
+        onPrompt(entry.sessionKey, parsed.prompt || tail, parsed.options, entry.relayPending.since);
+      } catch {
+        /* an egress callback must never take down the caller */
+      }
+    } else {
+      try {
+        onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`);
+      } catch {
+        /* an egress callback must never take down the caller */
+      }
+    }
+    log(`lane ${entry.sessionKey} sitting at a prompt (${reason}); surfacing + awaiting a human answer`);
+    return true;
+  }
+
+  /**
+   * A `spawning` lane sitting at a surfaced boot prompt must NOT be recycled out
+   * from under the buttons the operator is about to press — the respawn lands on
+   * the same dialog and the loop restarts (that is exactly the 2026-08-23 wedge).
+   * Both connect-timeout paths call this to HOLD while an answer is outstanding,
+   * bounded by the same `relayBoundMs` the live path uses (#71). Past the bound the
+   * relay is disarmed and the caller's recycle proceeds as before.
+   *
+   * Returns true when the caller should skip its recycle this round.
+   */
+  function holdForBootPrompt(entry: SessionEntry): boolean {
+    if (!entry.relayPending) return false;
+    if (now() - entry.relayPending.since <= relayBoundMs) return true;
+    entry.relayPending = undefined;
+    log(
+      `lane ${entry.sessionKey} boot prompt unanswered after ${relayBoundMs}ms; releasing the connect-timeout hold`,
+    );
+    return false;
+  }
+
+  /**
    * If a freshly-spawned lane hasn't said hello (state still 'spawning') after
    * connectTimeoutMs, treat it as a boot failure: recycle it (automatic →
    * backoff/breaker accounting) so a wedged boot doesn't sit "spawning" forever
@@ -1702,6 +1989,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // Only fire if THIS boot is still un-promoted (a newer spawn re-arms its
       // own watchdog; a promotion to live clears the concern).
       if (!cur || cur.bootAt !== bootedAt || cur.state !== "spawning") return;
+      // Sitting at a surfaced boot prompt — a human answer is outstanding, so do
+      // NOT respawn into the same dialog. Returning here drops this one-shot timer;
+      // the sweep's spawning branch is the standing backstop (it re-evaluates every
+      // sweep and recycles once holdForBootPrompt lets go past relayBoundMs).
+      if (holdForBootPrompt(cur)) {
+        log(`lane ${entry.sessionKey} connect timeout, but it is awaiting a human answer to a boot prompt; holding`);
+        return;
+      }
       log(`lane ${entry.sessionKey} never connected within ${connectTimeoutMs}ms; recycling`);
       logPaneEvidence(cur, "connect timeout"); // capture BEFORE the kill (#60)
       void recycleSession(entry.sessionKey, "connect timeout (no hello)").catch(() => undefined);
@@ -2009,7 +2304,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   function markActivity(sessionKey: string): void {
     const entry = registry.get(sessionKey);
-    if (entry) entry.lastActivityAt = now();
+    if (!entry) return;
+    const at = now();
+    entry.lastActivityAt = at;
+    entry.lastEgressAt = at;
   }
 
   function get(sessionKey: string): SessionEntry | undefined {
@@ -2463,7 +2761,24 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           const owedAt = oldestUnansweredAt(entry.sessionKey);
           const slaTx = laneTranscriptMtime(entry);
           const txStale = slaTx === null ? Infinity : now() - slaTx;
-          if (owedAt !== null && now() - owedAt > replySlaMs && txStale > replySlaMs) {
+          // An explicit progress/non-final reply is stronger evidence than a
+          // transcript mtime: it was successfully delivered to the user-facing
+          // status surface. Give that heartbeat a wider grace than the base SLA
+          // so a healthy ~5m background monitor cadence cannot race the 30s sweep.
+          // It must post-date THIS owed row; a prior turn's status cannot mask a
+          // newly wedged turn. Once stale, the normal nudge/recycle path resumes.
+          const recentEgress =
+            replyProgressGraceMs > 0 &&
+            owedAt !== null &&
+            entry.lastEgressAt !== undefined &&
+            entry.lastEgressAt > owedAt &&
+            now() - entry.lastEgressAt <= replyProgressGraceMs;
+          if (
+            owedAt !== null &&
+            now() - owedAt > replySlaMs &&
+            txStale > replySlaMs &&
+            !recentEgress
+          ) {
             const owedS = Math.round((now() - owedAt) / 1000);
             if (entry.relayPending) {
               // already awaiting a human answer within the bound — wait (the
@@ -2478,22 +2793,38 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // lane renders "✳ Compacting conversation…" nearly all the time, so
               // an idle-gated check here would be dead code (2026-08-14).
               const thrash = paneAutocompactThrash(pane);
-              if (hasInteractiveSelector(pane)) {
-                const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join(" ").slice(0, 300);
-                const parsed = parseSelectorOptions(pane);
-                entry.relayPending = {
-                  since: now(),
-                  promptTail: tail,
-                  // #69: remember whether the armed prompt is a numbered menu — a
-                  // relayed single-digit answer must then NOT carry a trailing Enter.
-                  numbered: parsed !== null && parsed.options.length > 0 && parsed.options.every((o) => !o.enter),
-                };
-                if (parsed && parsed.options.length > 0 && onPrompt) {
-                  try { onPrompt(entry.sessionKey, parsed.prompt || tail, parsed.options, entry.relayPending.since); } catch { /* never crash the sweep */ }
-                } else {
-                  try { onStatus?.(entry.sessionKey, `⚠️ ${tail} — 答我會打返落去 / reply to answer`); } catch { /* never crash the sweep */ }
-                }
-                log(`sweep: lane ${entry.sessionKey} SLA breach at a prompt (owed ${owedS}s); surfacing + awaiting a human answer`);
+              // #76 busy-defer, hardened 2026-08-24: only a MOVING status line
+              // counts as active work. A live one's elapsed counter ticks every
+              // second, so the byte-identical string on two consecutive sweeps
+              // means the render is FROZEN — the iMac showed the same
+              // "✶ Germinating… (4m 11s · ↓ 5.9k tokens · thought for 2s)" for six
+              // hours while the lane sat on a dead Bash call, deferring the
+              // recycle every sweep and showing the channel a ⏳ with nothing
+              // behind it. Comparing the string needs no new timer and no new
+              // state machine: the counter is the clock.
+              const spinnerFrozen = busyStatus !== null && entry.deferSpinner === busyStatus;
+              if (spinnerFrozen) {
+                log(`sweep: lane ${entry.sessionKey} status line frozen at "${busyStatus.split("\n")[0]}" across two sweeps; treating as wedged, not active work`);
+              }
+              // Re-arm on every look, and clear once we've acted on a freeze, so
+              // the respawned lane always gets a first sighting (one sweep of
+              // grace) before it can be judged frozen again.
+              entry.deferSpinner = spinnerFrozen ? undefined : busyStatus ?? undefined;
+              // An "unknown" block is a GUESS — the pane tail ends in an error we
+              // have no rule for. Hold it like a real block (a poke is cheap; a
+              // wrongly-recycled lane is not), but only for a bounded number of
+              // pokes: after that there is no evidence upstream is at fault, so
+              // the normal nudge/recycle path owns it again. With pokes disabled
+              // there is no self-heal at all, so an unknown must never hold.
+              const unknownHoldExhausted =
+                upstreamBlock?.kind === "unknown" &&
+                (upstreamHoldRetryMs <= 0 ||
+                  unknownHoldMaxPokes <= 0 ||
+                  (entry.upstreamHold?.owedAt === owedAt &&
+                    entry.upstreamHold.count >= unknownHoldMaxPokes));
+              if (armAndSurfacePrompt(entry, pane, `SLA breach, owed ${owedS}s`)) {
+                // Armed + surfaced. The unconditional bound-timeout above (#71) owns
+                // the deadline; nothing else to do this round.
               } else if (thrash !== null) {
                 // Autocompact thrashing (2026-08-14): the context refills to the
                 // limit within a few turns of every compact, so the lane spends
@@ -2527,7 +2858,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                     /* never crash the sweep */
                   }
                 }
-              } else if (busyStatus !== null) {
+              } else if (busyStatus !== null && !spinnerFrozen) {
                 // #76: the pane shows the native "working" status line (spinner /
                 // subagent tree) — the lane is legitimately busy (e.g. blocked on a
                 // long background subagent whose work doesn't touch THIS lane's
@@ -2545,7 +2876,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                     /* never crash the sweep */
                   }
                 }
-              } else if (upstreamBlock !== null) {
+              } else if (upstreamBlock !== null && !unknownHoldExhausted) {
                 // Lane-level failover (2026-08-09): the lane is blocked UPSTREAM
                 // — rate limit / quota / logged out. It renders no spinner, so
                 // without this branch it reads as wedged and gets recycled; but a
@@ -2558,14 +2889,77 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 log(`sweep: lane ${entry.sessionKey} SLA breach but upstream is blocked (${upstreamBlock.kind}: ${upstreamBlock.line}); holding — a recycle cannot fix this`);
                 if (entry.blockNotedOwedAt !== owedAt) {
                   entry.blockNotedOwedAt = owedAt;
-                  const human = upstreamBlock.kind === "auth"
-                    ? "🔑 部機要 /login（lane 上游登入過期），我重啟都冇用 / host needs /login"
-                    : "🚦 撞正上游 limit / 429，唔重啟住，等佢回氣 / upstream rate-limited — holding";
+                  const human =
+                    upstreamBlock.kind === "unknown"
+                      ? "⚠️ 條 lane 停咗喺一個我唔認得嘅 error，我當上游問題 hold 住 + 自動重試 / unknown error — holding + retrying:\n" +
+                        upstreamBlock.line
+                      : upstreamBlock.kind === "auth"
+                      ? "🔑 部機要 /login（lane 上游登入過期），我重啟都冇用 / host needs /login"
+                      : upstreamBlock.kind === "overload"
+                        ? "🚦 上游 API 過載（529 at capacity）— 唔係部機死咗，重啟都冇用，等佢回氣會自動接返 / upstream overloaded (529) — holding, resumes by itself"
+                        : "🚦 撞正上游 limit / 429，唔重啟住，等佢回氣 / upstream rate-limited — holding";
                   try { onStatus?.(entry.sessionKey, human); } catch { /* never crash the sweep */ }
                   try {
                     onAlert?.(entry.sessionKey, `lane blocked upstream (${upstreamBlock.kind}) — SLA holding, no recycle: ${upstreamBlock.line}`);
                   } catch {
                     /* never crash the sweep */
+                  }
+                }
+                // Time-bounded hold (2026-08-24). The comment above says the hold
+                // is "self-clearing once the block stops rendering" — true, but
+                // nothing MAKES it stop rendering: paneUpstreamBlock reads the tail
+                // of the pane, an idle lane writes nothing, and Claude Code does not
+                // retry the turn it just failed (it drops back to the `❯` prompt).
+                // So a 529 that cleared upstream ten minutes ago can still hold the
+                // lane, and the owed row waits for the next inbound to shake it
+                // loose. Poke it instead — same send-keys path as the nudge, but it
+                // never consumes the nudge budget and never falls through to a
+                // recycle: if upstream is still down the poke just re-renders the
+                // same error and we hold again.
+                if (upstreamHoldRetryMs > 0) {
+                  if (entry.upstreamHold?.owedAt !== owedAt) {
+                    entry.upstreamHold = { owedAt, lastRetryAt: now(), count: 0 };
+                  } else if (
+                    now() - entry.upstreamHold.lastRetryAt >=
+                    Math.min(
+                      upstreamHoldRetryMs * 2 ** entry.upstreamHold.count,
+                      Math.max(upstreamHoldRetryMs, upstreamHoldRetryMaxMs),
+                    )
+                  ) {
+                    const heldChat = owedChatId?.(entry.sessionKey) ?? null;
+                    const blockWhat =
+                      upstreamBlock.kind === "unknown"
+                        ? "一個 error"
+                        : "上游封鎖（529 / rate limit）";
+                    const retryText =
+                      `[hermes broker] 你頭先個 turn 撞正${blockWhat}掛咗,唔關你事。` +
+                      `如果而家通返,請重新答返用戶最後嗰條 message${heldChat ? `（chat_id=${heldChat}）` : ""},記住用 reply tool 出。` +
+                      "如果仲係 error,唔使理,我過陣再試。";
+                    const submit = typeSubmitVerified(entry.tmuxName, retryText);
+                    entry.upstreamHold.lastRetryAt = now();
+                    entry.upstreamHold.count += 1;
+                    const nextInMs = Math.min(
+                      upstreamHoldRetryMs * 2 ** entry.upstreamHold.count,
+                      Math.max(upstreamHoldRetryMs, upstreamHoldRetryMaxMs),
+                    );
+                    log(
+                      `sweep: lane ${entry.sessionKey} upstream-hold retry #${entry.upstreamHold.count} (${upstreamBlock.kind}, owed ${owedS}s, next in ${Math.round(nextInMs / 60_000)}m)${submit !== "sent" ? ` [submit ${submit}]` : ""}`,
+                    );
+                    // Tell the CHANNEL, not just the log. The poke is silent by
+                    // design and the 🚦 notice above fires ONCE per owed row, so
+                    // through a long outage the user saw nothing at all and could
+                    // not tell "still retrying" from "the lane is dead" — from a
+                    // phone those are the same thing. Cadence is the poke cadence,
+                    // so the retry cap doubles as the spam cap.
+                    const nextInMin = Math.round(nextInMs / 60_000);
+                    try {
+                      onStatus?.(
+                        entry.sessionKey,
+                        `🚦 仲係卡住（${upstreamBlock.kind}）,啱啱再試咗第 ${entry.upstreamHold.count} 次,下次 ~${nextInMin} 分鐘後 / still blocked — retry #${entry.upstreamHold.count}, next in ${nextInMin}m`,
+                      );
+                    } catch {
+                      /* never crash the sweep */
+                    }
                   }
                 }
               } else {
@@ -2726,6 +3120,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         // respawn. The old `!tmuxHasSession` gate left the live-but-hung case stuck
         // "spawning" forever. (The connect-timeout setTimeout watchdog is the primary
         // path; this sweep branch is the backup for when that timer is lost/raced.)
+        // Same hold as the one-shot watchdog: never respawn into a dialog the
+        // operator has been asked to answer. Bounded by relayBoundMs.
+        if (holdForBootPrompt(entry)) continue;
         const stillUp = tmuxHasSession(entry.tmuxName);
         const why = stillUp ? "cold-start hang (no hello)" : "spawn died";
         log(
@@ -2779,7 +3176,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   function tryRelayInbound(sessionKey: string, text: string, rowCreatedAt?: number): boolean {
     const entry = registry.get(sessionKey);
-    if (!entry || !entry.relayPending || entry.state !== "live") return false;
+    if (!entry || !entry.relayPending || !relayable(entry)) return false;
     // #70: only a row created AFTER the relay was armed can be the human's
     // answer. A hello-replay re-delivers the lane's own owed question (oldest
     // seq first) — typing that into the prompt would destroy the question AND
@@ -2821,7 +3218,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   function relaySelectorKeys(sessionKey: string, keys: string, enter: boolean, armedAt?: number): boolean {
     const entry = registry.get(sessionKey);
-    if (!entry || !entry.relayPending || entry.state !== "live") return false;
+    if (!entry || !entry.relayPending || !relayable(entry)) return false;
     if (!tmuxHasSession(entry.tmuxName)) return false;
     if (armedAt !== undefined && entry.relayPending.since !== armedAt) return false;
     if (sendKeysFn(entry.tmuxName, keys, { enter }) === false) {
@@ -2837,11 +3234,34 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   function capturePane(sessionKey: string): string | null {
     const entry = registry.get(sessionKey);
-    if (!entry || entry.state !== "live") return null;
+    // `spawning` included on purpose: during the 2026-08-23 boot wedge /peek
+    // reported "No live lane" for a lane whose pane was showing the exact dialog
+    // the operator needed to see.
+    if (!entry || !relayable(entry)) return null;
     if (!tmuxHasSession(entry.tmuxName)) return null;
     // Same injectable seam as the SLA branch — /peek and the SLA must never
     // read different panes for the same lane.
     return capturePaneFn(entry.tmuxName);
+  }
+
+  /**
+   * Boot-time prompt surfacing — see the interface doc. Called by the runner from
+   * its `awaitDelivered` timeout fallback, the ONLY signal a boot wedge produces.
+   */
+  function surfaceInteractivePrompt(sessionKey: string): boolean {
+    const entry = registry.get(sessionKey);
+    if (!entry || !relayable(entry)) return false;
+    // Already armed + surfaced (a retry, or the SLA path got there first): report
+    // success without posting a second set of buttons for the same prompt.
+    if (entry.relayPending) return true;
+    if (!tmuxHasSession(entry.tmuxName)) return false;
+    let pane: string;
+    try {
+      pane = capturePaneFn(entry.tmuxName);
+    } catch {
+      return false;
+    }
+    return armAndSurfacePrompt(entry, pane, `boot-time, lane ${entry.state}`);
   }
 
   /**
@@ -2869,6 +3289,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     tryRelayInbound,
     relaySelectorKeys,
     capturePane,
+    surfaceInteractivePrompt,
     recycleTally,
   };
 }
@@ -2953,19 +3374,13 @@ export function transcriptPathFor(cwd: string, uuid: string, home = process.env.
  * token lives ONLY in the macOS keychain (`security add-generic-password -s
  * <service>`), read fresh at each lane spawn. Null on any failure — the caller
  * falls back to direct OAuth.
+ *
+ * Thin alias over the shared reader in src/keychain.ts, which runner.ts uses
+ * for the heartbeat/scheduled spawn path. Kept as a named export because it is
+ * the documented default for `SupervisorOptions.readKeychainSecret`.
  */
 export function defaultReadKeychainSecret(service: string): string | null {
-  try {
-    const r = spawnSync(
-      "/usr/bin/security",
-      ["find-generic-password", "-a", process.env.USER ?? "", "-s", service, "-w"],
-      { encoding: "utf8" },
-    );
-    const v = r.status === 0 ? r.stdout.trim() : "";
-    return v || null;
-  } catch {
-    return null;
-  }
+  return readKeychainSecret(service);
 }
 
 export function transcriptMtimeMs(cwd: string, uuid: string, home = process.env.HOME ?? homedir()): number | null {

@@ -118,7 +118,14 @@ export function parseContextPct(paneText: string): number | null {
  *  lane that IS 429ing. 12 lines ≈ the live error render + its surrounding box. */
 const UPSTREAM_BLOCK_TAIL_LINES = 12;
 
-export type UpstreamBlockKind = "rate-limit" | "auth";
+/** "unknown" (2026-08-24) is the CATCH-ALL: an error-shaped line in the pane tail
+ *  that matched no rule below. Detection here is a whitelist of wordings we have
+ *  personally seen, and the 529 outage proved the whitelist is always one outage
+ *  behind — an unclassified error read as "no block", so the SLA called the lane
+ *  wedged and recycled it, which fixes nothing upstream. Unknown is treated like
+ *  a block (hold + poke, raw line quoted to the channel) but the CALLER bounds
+ *  it, because a stale tool error renders identically to a dead turn. */
+export type UpstreamBlockKind = "rate-limit" | "auth" | "overload" | "unknown";
 export interface UpstreamBlock {
   kind: UpstreamBlockKind;
   /** The matched pane line, trimmed — quoted back in the operator alert. */
@@ -143,7 +150,18 @@ const BLOCK_SENTENCES: Array<[RegExp, UpstreamBlockKind]> = [
 const BLOCK_FRAGMENTS: Array<[RegExp, UpstreamBlockKind]> = [
   [/request rejected \(429\)/i, "rate-limit"],
   [/rate[_ -]?limit(?:_error|ed)?\b/i, "rate-limit"],
-  [/overloaded_error/i, "rate-limit"],
+  // 529 — the UPSTREAM is at capacity; this is not the account's quota and not
+  // a wedge. Claude Code renders it as "API Error: Repeated 529 Overloaded
+  // errors. The API is at capacity — …", which matched NOTHING here (verified
+  // 2026/08/24 against the real pane: paneUpstreamBlock returned null). The SLA
+  // therefore read the lane as wedged and fell through to the nudge/recycle arm
+  // — visible in #infra as an egress nudge injected into a lane that was 529ing,
+  // which promptly 529'd again. A recycle cannot fix someone else's capacity, so
+  // it belongs in the hold branch like every other upstream block.
+  [/overloaded_error/i, "overload"],
+  [/\b529\b/, "overload"],
+  [/overloaded errors?\b/i, "overload"],
+  [/api is at capacity/i, "overload"],
   [/too many requests/i, "rate-limit"],
   [/quota (?:exceeded|exhausted)/i, "rate-limit"],
   [/authentication_error/i, "auth"],
@@ -174,6 +192,12 @@ export function paneUpstreamBlock(paneText: string): UpstreamBlock | null {
     .filter((l) => l.trim())
     .slice(-UPSTREAM_BLOCK_TAIL_LINES);
 
+  // Tier 3 candidate: the closest-to-live error-shaped line that no rule claimed.
+  // Remembered rather than returned, so a KNOWN classification found further up
+  // the tail still wins — a named kind is better information than a guess, and
+  // only the named kinds earn an unbounded hold.
+  let unknownLine: string | null = null;
+
   for (let i = tail.length - 1; i >= 0; i--) {
     const line = tail[i];
     for (const [re, kind] of BLOCK_SENTENCES) {
@@ -183,9 +207,18 @@ export function paneUpstreamBlock(paneText: string): UpstreamBlock | null {
       for (const [re, kind] of BLOCK_FRAGMENTS) {
         if (re.test(line)) return { kind, line: truncateSurrogateSafe(line.trim(), 200) };
       }
+      if (unknownLine === null) unknownLine = line;
     }
   }
-  return null;
+
+  // No rule matched, but the lane's last visible act WAS an error. Before
+  // 2026-08-24 this returned null and the SLA recycled the lane; a recycle is
+  // the wrong move for every error we have actually met, and the ERROR_SHAPED
+  // gate is what keeps this from firing on ordinary prose. The caller must cap
+  // how long an unknown may hold — see unknownHoldMaxPokes in sessions.ts.
+  return unknownLine === null
+    ? null
+    : { kind: "unknown", line: truncateSurrogateSafe(unknownLine.trim(), 200) };
 }
 
 /** How many trailing non-empty pane lines the thrash scan may match against.

@@ -7,10 +7,22 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { buildSlashCommandList, HARDCODED_COMMANDS } from "./slash-commands";
+import { buildSlashCommandList, DISCORD_CHOICE_LIMIT, HARDCODED_COMMANDS } from "./slash-commands";
+import { CLEAR_VALUE, EFFORT_LEVELS, isModelChoice, MODEL_CHOICES } from "../broker/lane-overrides";
 import type { SkillInfo } from "../skills/discovery";
 
-const HARDCODED_NAMES = ["start", "reset", "compact", "status", "context", "recycle", "peek", "watch"];
+const HARDCODED_NAMES = [
+  "start",
+  "reset",
+  "compact",
+  "status",
+  "context",
+  "recycle",
+  "peek",
+  "watch",
+  "model",
+  "effort",
+];
 const DISCORD_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 
 function skill(overrides: Partial<SkillInfo> = {}): SkillInfo {
@@ -24,7 +36,7 @@ function skill(overrides: Partial<SkillInfo> = {}): SkillInfo {
 }
 
 describe("HARDCODED_COMMANDS", () => {
-  test("exposes the 8 hardcoded Discord commands in deterministic order", () => {
+  test("exposes the 10 hardcoded Discord commands in deterministic order", () => {
     expect(HARDCODED_COMMANDS.map((c) => c.name)).toEqual(HARDCODED_NAMES);
   });
 
@@ -39,9 +51,9 @@ describe("HARDCODED_COMMANDS", () => {
 });
 
 describe("buildSlashCommandList — hardcoded baseline", () => {
-  test("with no skills returns exactly the 8 hardcoded commands", () => {
+  test("with no skills returns exactly the 10 hardcoded commands", () => {
     const out = buildSlashCommandList([]);
-    expect(out).toHaveLength(8);
+    expect(out).toHaveLength(10);
     expect(out.map((c) => c.name)).toEqual(HARDCODED_NAMES);
     for (const cmd of out) {
       expect(cmd.type).toBe(1);
@@ -61,11 +73,11 @@ describe("buildSlashCommandList — hardcoded baseline", () => {
 });
 
 describe("buildSlashCommandList — appending skills", () => {
-  test("appends a plain valid skill after the 8 hardcoded commands", () => {
+  test("appends a plain valid skill after the hardcoded commands", () => {
     const out = buildSlashCommandList([skill({ name: "mytool", description: "does stuff" })]);
-    expect(out).toHaveLength(9);
-    expect(out.slice(0, 8).map((c) => c.name)).toEqual(HARDCODED_NAMES);
-    expect(out[8]).toEqual({
+    expect(out).toHaveLength(HARDCODED_NAMES.length + 1);
+    expect(out.slice(0, HARDCODED_NAMES.length).map((c) => c.name)).toEqual(HARDCODED_NAMES);
+    expect(out[HARDCODED_NAMES.length]).toEqual({
       name: "mytool",
       description: "does stuff",
       type: 1,
@@ -105,7 +117,7 @@ describe("buildSlashCommandList — slugification", () => {
 
   test("skill whose slug becomes empty is skipped", () => {
     const out = buildSlashCommandList([skill({ name: "🔥" })]);
-    expect(out).toHaveLength(8);
+    expect(out).toHaveLength(HARDCODED_NAMES.length);
     expect(out.map((c) => c.name)).toEqual(HARDCODED_NAMES);
   });
 
@@ -122,7 +134,7 @@ describe("buildSlashCommandList — slugification", () => {
 describe("buildSlashCommandList — collisions", () => {
   test("skill whose slug equals a hardcoded name is dropped", () => {
     const out = buildSlashCommandList([skill({ name: "compact", description: "user override" })]);
-    expect(out).toHaveLength(8);
+    expect(out).toHaveLength(HARDCODED_NAMES.length);
     expect(out.map((c) => c.name)).toEqual(HARDCODED_NAMES);
     // The surviving "compact" must be the hardcoded one, not the skill's.
     const compact = out.find((c) => c.name === "compact");
@@ -134,7 +146,7 @@ describe("buildSlashCommandList — collisions", () => {
       skill({ name: "foo", description: "first" }),
       skill({ name: "FOO", description: "second" }),
     ]);
-    expect(out).toHaveLength(9);
+    expect(out).toHaveLength(HARDCODED_NAMES.length + 1);
     const fooEntries = out.filter((c) => c.name === "foo");
     expect(fooEntries).toHaveLength(1);
     expect(fooEntries[0]?.description).toBe("first");
@@ -170,16 +182,83 @@ describe("buildSlashCommandList — total cap", () => {
     const skills = Array.from({ length: 200 }, (_, i) => skill({ name: `skill${i}`, description: "d" }));
     const out = buildSlashCommandList(skills);
     expect(out).toHaveLength(100);
-    // First 8 entries must still be the hardcoded commands in order.
-    expect(out.slice(0, 8).map((c) => c.name)).toEqual(HARDCODED_NAMES);
-    // Remaining 92 are skill slots.
-    expect(out.length - 8).toBe(92);
+    // The hardcoded commands must still lead, in order.
+    expect(out.slice(0, HARDCODED_NAMES.length).map((c) => c.name)).toEqual(HARDCODED_NAMES);
+    // The rest of the 100-command budget is skill slots.
+    expect(out.length - HARDCODED_NAMES.length).toBe(100 - HARDCODED_NAMES.length);
     // Every entry must still be Discord-safe.
     for (const cmd of out) {
       expect(cmd.type).toBe(1);
       expect(cmd.name).toMatch(DISCORD_NAME_RE);
       expect(cmd.description.length).toBeGreaterThanOrEqual(1);
       expect(cmd.description.length).toBeLessThanOrEqual(100);
+    }
+  });
+});
+
+/**
+ * `/model` and `/effort` are the first commands to carry Discord OPTIONS. The
+ * registration payload is PUT verbatim, so a malformed option (bad type, an
+ * over-long description, more than 25 choices) fails the whole command
+ * registration for the app — not just this command. These assertions guard the
+ * shape locally instead of finding out at boot.
+ */
+describe("tier commands — /model and /effort", () => {
+  const tier = () => buildSlashCommandList([]).filter((c) => c.name === "model" || c.name === "effort");
+
+  test("both are registered with a single optional string option named 'value'", () => {
+    const cmds = tier();
+    expect(cmds.map((c) => c.name)).toEqual(["model", "effort"]);
+    for (const cmd of cmds) {
+      expect(cmd.options).toHaveLength(1);
+      const opt = cmd.options![0]!;
+      expect(opt.type).toBe(3); // STRING
+      expect(opt.name).toBe("value");
+      // Optional is what gives /model its read-only mode (bare = report).
+      expect(opt.required ?? false).toBe(false);
+    }
+  });
+
+  test("choices stay inside Discord's limits and are non-empty", () => {
+    for (const cmd of tier()) {
+      const choices = cmd.options![0]!.choices!;
+      expect(choices.length).toBeGreaterThan(1);
+      expect(choices.length).toBeLessThanOrEqual(DISCORD_CHOICE_LIMIT);
+      for (const c of choices) {
+        expect(c.name.length).toBeGreaterThanOrEqual(1);
+        expect(c.name.length).toBeLessThanOrEqual(100);
+        expect(c.value.length).toBeGreaterThanOrEqual(1);
+        expect(c.value.length).toBeLessThanOrEqual(100);
+      }
+      // Duplicate values would make the dropdown ambiguous.
+      expect(new Set(choices.map((c) => c.value)).size).toBe(choices.length);
+    }
+  });
+
+  test("/effort offers exactly the CLI's levels plus the clear sentinel", () => {
+    const values = tier()
+      .find((c) => c.name === "effort")!
+      .options![0]!.choices!.map((c) => c.value);
+    expect(values).toEqual([...EFFORT_LEVELS, CLEAR_VALUE]);
+  });
+
+  test("/model offers the settable models plus the clear sentinel, and every settable one validates", () => {
+    const values = tier()
+      .find((c) => c.name === "model")!
+      .options![0]!.choices!.map((c) => c.value);
+    expect(values).toEqual([...MODEL_CHOICES.map((c) => c.value), CLEAR_VALUE]);
+    // The handler validates the submitted value against isModelChoice; a choice
+    // the dropdown offers but the handler rejects would be a dead entry.
+    for (const v of MODEL_CHOICES.map((c) => c.value)) {
+      expect(isModelChoice(v)).toBe(true);
+    }
+    expect(isModelChoice(CLEAR_VALUE)).toBe(false); // handled by the sentinel path, not as a model
+  });
+
+  test("the other hardcoded commands stay option-free", () => {
+    for (const cmd of buildSlashCommandList([])) {
+      if (cmd.name === "model" || cmd.name === "effort") continue;
+      expect(cmd.options).toBeUndefined();
     }
   });
 });

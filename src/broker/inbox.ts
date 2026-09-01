@@ -342,8 +342,11 @@ export interface MessageLogRow {
   ts: number;
 }
 
-export function logMessage(db: Database, m: MessageLogRow): void {
-  db.run(
+/** Returns the new row's id — callers stamp it as provenance when mirroring the
+ * same message into a lane's searchable `messages` table (message-mirror.ts),
+ * so a live write and a later backfill of the same row collapse into one. */
+export function logMessage(db: Database, m: MessageLogRow): number {
+  const res = db.run(
     `INSERT INTO message_log (source, chat_id, session_key, direction, content, ts) VALUES (?, ?, ?, ?, ?, ?)`,
     [m.source, m.chatId, m.sessionKey, m.direction, m.content, m.ts],
   );
@@ -354,6 +357,7 @@ export function logMessage(db: Database, m: MessageLogRow): void {
      )`,
     [m.source, m.chatId, m.source, m.chatId, MESSAGE_LOG_CHAT_CAP],
   );
+  return Number(res.lastInsertRowid);
 }
 
 /**

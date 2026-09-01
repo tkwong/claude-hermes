@@ -17,6 +17,7 @@ import {
   compareVersionDirs,
   composerText,
   createSessionSupervisor,
+  distillFrame,
   hasInteractiveSelector,
   parseSelectorOptions,
   recycleReasonCategory,
@@ -113,6 +114,8 @@ interface SpawnCall {
 function makeSpawn(opts?: {
   failNewSession?: () => boolean;
   liveSessions?: Set<string>;
+  /** pids `tmux list-panes -F '#{pane_pid}'` reports for any session. */
+  panePids?: number[];
 }): {
   spawn: (bin: string, args: string[], o: { env?: Record<string, string> }) => TmuxResult;
   calls: SpawnCall[];
@@ -130,6 +133,11 @@ function makeSpawn(opts?: {
       const name = args[args.indexOf("-t") + 1];
       live.delete(name);
       return { status: 0, stdout: "", stderr: "" };
+    }
+    if (sub === "list-panes") {
+      const name = args[args.indexOf("-t") + 1];
+      if (!live.has(name)) return { status: 1, stdout: "", stderr: "no such session" };
+      return { status: 0, stdout: (opts?.panePids ?? []).join("\n"), stderr: "" };
     }
     if (sub === "new-session") {
       if (opts?.failNewSession?.()) {
@@ -166,6 +174,8 @@ describe("session supervisor (stubbed spawn)", () => {
       // when it returns true the stubbed `tmux new-session` fails, driving a lane
       // into `backoff` so the sweep's backoff-retry path can be exercised.
       failNewSession?: () => boolean;
+      // Test-only spawn knob: what `tmux list-panes -F '#{pane_pid}'` reports.
+      panePids?: number[];
     }
   ): {
     sup: SessionSupervisor;
@@ -173,8 +183,8 @@ describe("session supervisor (stubbed spawn)", () => {
     live: Set<string>;
   } {
     const live = new Set<string>();
-    const { failNewSession, ...supExtra } = extra ?? {};
-    const { spawn, calls } = makeSpawn({ liveSessions: live, failNewSession });
+    const { failNewSession, panePids, ...supExtra } = extra ?? {};
+    const { spawn, calls } = makeSpawn({ liveSessions: live, failNewSession, panePids });
     const sup = createSessionSupervisor({
       sockPath: join(dir, "broker.sock"),
       registryPath,
@@ -198,6 +208,67 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(joined).toContain("--model opus");
     expect(joined).toContain("--effort max");
     await sup.shutdown();
+  });
+
+  /**
+   * Per-cwd override (/model, /effort). These are SPAWN-time flags, so the whole
+   * feature is "the next spawn reads the override" — if the resolver is not
+   * consulted here, the slash command silently does nothing.
+   */
+  test("a per-cwd override beats the global model/effort at spawn", async () => {
+    const { sup, calls } = makeSup({
+      model: "opus",
+      effort: "max",
+      laneOverrides: (cwd) => (cwd === "/tmp/tuned" ? { model: "sonnet", effort: "low" } : undefined),
+    });
+    await sup.ensureSession("workspace:tuned", "/tmp/tuned");
+    await sup.ensureSession("workspace:plain", "/tmp/plain");
+    const joined = (key: string) =>
+      (calls.find((c) => c.args[0] === "new-session" && c.args.join(" ").includes(key))?.args ?? []).join(" ");
+    const tuned = joined("workspace:tuned");
+    expect(tuned).toContain("--model sonnet");
+    expect(tuned).toContain("--effort low");
+    // A cwd with no override is untouched — the blast radius is exactly one lane.
+    const plain = joined("workspace:plain");
+    expect(plain).toContain("--model opus");
+    expect(plain).toContain("--effort max");
+    await sup.shutdown();
+  });
+
+  test("an override sets one field without dropping the other's global value", async () => {
+    const { sup, calls } = makeSup({
+      model: "opus",
+      effort: "max",
+      laneOverrides: () => ({ effort: "low" }),
+    });
+    await sup.ensureSession("workspace:half", "/tmp/p");
+    const joined = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(joined).toContain("--effort low");
+    expect(joined).toContain("--model opus");
+    await sup.shutdown();
+  });
+
+  test("an override of glm is skipped like the global one, and a throwing resolver falls back", async () => {
+    const glm = makeSup({ model: "opus", effort: "max", laneOverrides: () => ({ model: "glm" }) });
+    await glm.sup.ensureSession("workspace:og", "/tmp/p");
+    const gj = (glm.calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(gj).not.toContain("--model");
+    await glm.sup.shutdown();
+
+    // A corrupt overrides file must never block a spawn — the lane just runs
+    // on the global tier.
+    const boom = makeSup({
+      model: "opus",
+      effort: "max",
+      laneOverrides: () => {
+        throw new Error("unreadable");
+      },
+    });
+    await boom.sup.ensureSession("workspace:boom", "/tmp/p");
+    const bj = (boom.calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    expect(bj).toContain("--model opus");
+    expect(bj).toContain("--effort max");
+    await boom.sup.shutdown();
   });
 
   test("lane omits --model for glm (routes via a separate API) and when unset", async () => {
@@ -300,6 +371,53 @@ describe("session supervisor (stubbed spawn)", () => {
       },
       { plugin: false },
     );
+  });
+
+  test("fallbackChain reaches the lane settings file, decoying non-Anthropic ids", async () => {
+    // The ONE recovery path that still works when Anthropic is down org-wide:
+    // Claude Code's native fallbackModel chain. A foreign id can't be named
+    // directly (claude builds a `{role:"system"}` message shape for models
+    // outside its registry, which the proxy's OpenAI converter 400s on), so it
+    // goes out as a decoy id plus a modelOverrides rewrite.
+    const { sup } = makeSup({
+      model: "claude-opus-5",
+      fallbackChain: ["claude-sonnet-5", "gpt-5.6-sol"],
+    });
+    await sup.ensureSession("workspace:fb", "/tmp/fb");
+    const settingsFile = JSON.parse(readFileSync(join(dir, "lane-settings.json"), "utf8"));
+    expect(settingsFile.fallbackModel).toEqual(["claude-sonnet-5", "claude-sonnet-4-6"]);
+    expect(settingsFile.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-5.6-sol" });
+    // The keys the lane already depended on must survive the merge.
+    expect(settingsFile.tui).toBe("default");
+    expect(settingsFile.enabledPlugins["discord@claude-plugins-official"]).toBe(true);
+    await sup.shutdown();
+  });
+
+  test("no fallbackChain leaves the lane settings byte-identical to before", async () => {
+    // Unconfigured lanes must keep holding on an upstream block exactly as they
+    // did — no stray keys that could change how claude resolves a model.
+    const { sup } = makeSup({ model: "claude-opus-5" });
+    await sup.ensureSession("workspace:nofb", "/tmp/nofb");
+    const settingsFile = JSON.parse(readFileSync(join(dir, "lane-settings.json"), "utf8"));
+    expect(settingsFile.fallbackModel).toBeUndefined();
+    expect(settingsFile.modelOverrides).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  test("a decoy never shadows the lane's own /model override", async () => {
+    // laneOverrides is read at spawn time, so the decoy choice must be made
+    // AFTER it resolves — otherwise a lane /model'd onto the first-choice decoy
+    // would silently run the foreign model for its PRIMARY turns too.
+    const { sup } = makeSup({
+      model: "claude-opus-5",
+      fallbackChain: ["gpt-5.6-sol"],
+      laneOverrides: (cwd) => (cwd === "/tmp/ov" ? { model: "claude-sonnet-4-6" } : undefined),
+    });
+    await sup.ensureSession("workspace:ov", "/tmp/ov");
+    const settingsFile = JSON.parse(readFileSync(join(dir, "lane-settings.json"), "utf8"));
+    expect(settingsFile.modelOverrides["claude-sonnet-4-6"]).toBeUndefined();
+    expect(settingsFile.modelOverrides).toEqual({ "claude-haiku-4-5-20251001": "gpt-5.6-sol" });
+    await sup.shutdown();
   });
 
   test("ensureSession spawns the interactive claude --channels argv with broker env", async () => {
@@ -1362,6 +1480,46 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-SLA: recent progress holds past the base timeout; stale progress releases to recycle (2026-08-31)", async () => {
+    // Live incident: a long rebuild posted progress throughout the turn, but one
+    // step took 5m20s between updates. The 5m reply-SLA ignored the explicit
+    // progress clock and killed the lane 3s before the next monitor event landed.
+    let clock = 9_000_000;
+    const owedAt = clock;
+    const txFrozen = clock;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      replySlaMs: 300_000,
+      staleLanePongMs: 90_000,
+      nudgeMaxCount: 0,
+      transcriptMtimeMs: () => txFrozen,
+      transcriptAssistantTextMs: () => null,
+      oldestUnansweredAt: () => owedAt,
+      capturePaneText: () => "",
+    });
+    await sup.ensureSession("workspace:progress-sla", "/tmp/p");
+    sup.markPong("workspace:progress-sla");
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    // A real progress egress happened after the inbound. Its age is already just
+    // over the base 5m SLA, matching the live 5m20s monitor gap, but the turn is
+    // demonstrably active and must stay alive.
+    clock += 240_000;
+    sup.markActivity("workspace:progress-sla");
+    clock += 330_000;
+    sup.markPong("workspace:progress-sla");
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+
+    // Progress is a heartbeat, not a permanent exemption. Once it has also gone
+    // stale, the same owed row returns to the normal reply-SLA recycle path.
+    clock += 300_001;
+    sup.markPong("workspace:progress-sla");
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBeGreaterThan(killsBefore);
+    await sup.shutdown();
+  });
+
   test("reply-SLA N-cap: a forever-owed row stops recycling after slaMaxRecycles + alerts once (2026-07-09 unbounded-loop incident)", async () => {
     // Live incident: a stuck relay answer left a row unanswerable, so the SLA
     // recycled the SAME owed row every 5.5 min for ~8 h (99×). The breaker never
@@ -1439,9 +1597,229 @@ describe("session supervisor (stubbed spawn)", () => {
     const slaKills = calls.filter((c) => c.args[0] === "kill-session").length - killsBefore;
     expect(slaKills).toBe(0); // held every sweep — the budget is untouched
     expect(alerts.filter((a) => /blocked upstream/i.test(a.msg)).length).toBe(1); // one per owed row, not one per sweep
-    expect(statuses.filter((t) => t.includes("🚦")).length).toBe(1);
+    // One notice per owed ROW + one per POKE (2026-08-24). It used to be exactly
+    // one, full stop — which meant a long outage went silent after the first
+    // line and the user could not tell "still retrying" from "the lane is dead".
+    // Still nowhere near one-per-sweep, which is what this test really guards.
+    const holdNotices = statuses.filter((t) => t.includes("🚦")).length;
+    expect(holdNotices).toBeGreaterThanOrEqual(1);
+    expect(holdNotices).toBeLessThan(5); // 8 sweeps of hold, at most the row notice + a few pokes
+    // and every poke notice must carry the retry number + when the next one lands
+    for (const t of statuses.filter((t) => t.includes("仲係卡住"))) {
+      expect(t).toMatch(/retry #\d+, next in \d+m/);
+    }
     await sup.shutdown();
   });
+
+  test("reply-SLA unknown-error hold: an error NO rule covers is held + poked, then falls back to recycling (2026-08-24)", async () => {
+    // Benjamin, 2026/08/24: 「可能之後又有其他 error」. Detection used to be a pure
+    // whitelist, so an error nobody had written a rule for read as "not blocked"
+    // and the lane was recycled on sight — the exact thing that made the 529
+    // outage destructive. Tier 3 gives an unrecognised error the benefit of the
+    // doubt: hold + poke, same as a real block.
+    //
+    // But only for a WHILE. A lane that merely ended its turn on a failed tool
+    // call renders the same shape and genuinely does want a recycle, so the
+    // unknown hold is capped at unknownHoldMaxPokes and then hands the row back
+    // to the normal path. Named kinds (529 / auth / rate-limit) stay unbounded —
+    // those are proven, and recycling them is known to make things worse.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const statuses: string[] = [];
+    const sent: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      upstreamHoldRetryMs: 60_000,
+      upstreamHoldRetryMaxMs: 60_000, // flat cadence — keeps the arithmetic readable
+      unknownHoldMaxPokes: 2,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      // An error shape that matches NO rule in either tier.
+      capturePaneText: () =>
+        "  ⏺ working\n  ⎿  API Error: 503 upstream_connect_error · never seen before\n❯ ",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:unk", "/tmp/p");
+    sup.markPong("workspace:unk");
+    await sup.sweep(); // baseline: transcript is fresh, so the SLA does not trip
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    for (let i = 0; i < 8; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:unk");
+    }
+
+    // Poked exactly unknownHoldMaxPokes times — the guess is given two chances,
+    // and each poke is itself a re-ask, so a lane that CAN answer does so here.
+    expect(sent.filter((k) => k.includes("撞正一個 error")).length).toBe(2);
+    // …then the hold gives up and the normal recycle path owns the row again.
+    // This is the half that keeps a genuinely wedged lane recoverable.
+    const slaKills = calls.filter((c) => c.args[0] === "kill-session").length - killsBefore;
+    expect(slaKills).toBeGreaterThan(0);
+    expect(slaKills).toBeLessThanOrEqual(3); // still bounded by slaMaxRecycles
+    // The channel is told what actually broke — the raw line, not a guess at it,
+    // because the whole point is that we do not know what this error is.
+    const unknownNotices = statuses.filter((t) => t.includes("唔認得嘅 error"));
+    expect(unknownNotices.length).toBe(1);
+    expect(unknownNotices[0]).toContain("503 upstream_connect_error");
+    await sup.shutdown();
+  });
+
+  test("reply-SLA upstream-block hold: a 529'd lane keeps getting POKED on the retry interval, and is still never recycled (2026-08-24)", async () => {
+    // The hold is only "self-clearing" if something makes the block stop
+    // RENDERING. Nothing does: paneUpstreamBlock reads the tail of an idle pane,
+    // an idle lane writes nothing, and Claude Code does not retry the turn it
+    // failed — it drops back to the prompt. So an upstream 529 that recovered
+    // minutes ago used to hold the lane until the NEXT inbound shook it loose.
+    // Poke it on a timer instead: recovery costs one send-keys, and a still-down
+    // upstream just re-renders the same error and we hold again.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const alerts: string[] = [];
+    const statuses: string[] = [];
+    const sent: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      upstreamHoldRetryMs: 180_000,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      onAlert: (_sk, msg) => alerts.push(msg),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      // The real 2026-08-24 rendering, off the wedged pane (spinner dropped: a
+      // spinner defers the sweep as active work long before the SLA arm).
+      capturePaneText: () =>
+        "● API Error: Repeated 529 Overloaded errors. The API is at\n  capacity —\n  this is usually temporary. Try again in a moment.\n❯ ",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:o529", "/tmp/p");
+    sup.markPong("workspace:o529");
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    const pokes = () => sent.filter((k) => k.includes("撞正上游封鎖")).length;
+
+    // 12 sweeps × 80s = 960s of unbroken hold (80s keeps the pong fresh, so this
+    // stays in the SLA arm and never detours through the stale-lane branch).
+    const SWEEPS = 12;
+    for (let i = 0; i < SWEEPS; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:o529");
+    }
+
+    // Poked repeatedly — but on the retry interval, NOT once per 80s sweep. The
+    // interval also doubles after each failed poke (see the backoff test below),
+    // so 960s of hold buys a couple of pokes, not a dozen.
+    expect(pokes()).toBeGreaterThanOrEqual(2);
+    expect(pokes()).toBeLessThan(SWEEPS);
+    // …and still never recycled: that is the whole point of the hold.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(0);
+    // The channel is told once, and told the truth: overloaded upstream, not a dead lane.
+    expect(statuses.filter((t) => t.includes("529")).length).toBe(1);
+    expect(alerts.filter((m) => /blocked upstream \(overload\)/.test(m)).length).toBe(1);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA upstream-block hold: the poke BACKS OFF exponentially and caps (2026-08-24)", async () => {
+    // Recovery is usually ~3 min, so the first poke is soon. A real capacity
+    // outage runs far longer, and poking every 3 min for an hour is noise that
+    // also burns a turn each time — so each failed poke doubles the wait, up to
+    // a ceiling. Base 60s / cap 240s here: gaps should run 60 → 120 → 240 → 240.
+    let clock = 9_000_000;
+    const pokeAt: number[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      upstreamHoldRetryMs: 60_000,
+      upstreamHoldRetryMaxMs: 240_000,
+      transcriptMtimeMs: () => 9_000_000,
+      oldestUnansweredAt: () => 1,
+      capturePaneText: () =>
+        "● API Error: Repeated 529 Overloaded errors. The API is at capacity\n❯ ",
+      sendKeys: (_n, keys) => {
+        if (keys.includes("撞正上游封鎖")) pokeAt.push(clock);
+      },
+    });
+    await sup.ensureSession("workspace:backoff", "/tmp/p");
+    sup.markPong("workspace:backoff");
+    await sup.sweep(); // baseline
+
+    const SWEEPS = 40; // 40 × 30s = 1200s of unbroken hold
+    for (let i = 0; i < SWEEPS; i++) {
+      clock += 30_000;
+      await sup.sweep();
+      sup.markPong("workspace:backoff");
+    }
+
+    expect(pokeAt.length).toBeGreaterThanOrEqual(4);
+    // A flat 60s interval would poke ~20 times over this window; backing off must not.
+    expect(pokeAt.length).toBeLessThan(9);
+
+    const gaps: number[] = [];
+    for (let i = 1; i < pokeAt.length; i++) gaps.push(pokeAt[i]! - pokeAt[i - 1]!);
+    // Monotonically widening until the cap, and never past it (+1 sweep of slack,
+    // since the poke only fires on a sweep tick).
+    for (let i = 1; i < gaps.length; i++) expect(gaps[i]!).toBeGreaterThanOrEqual(gaps[i - 1]!);
+    for (const g of gaps) expect(g).toBeLessThanOrEqual(240_000 + 30_000);
+    expect(gaps.at(-1)!).toBeGreaterThan(gaps[0]!); // it really did grow
+    // Still never recycled.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(0);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA upstream-block hold: upstreamHoldRetryMs=0 restores the silent pre-2026-08-24 hold", async () => {
+    let clock = 9_000_000;
+    const sent: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      upstreamHoldRetryMs: 0,
+      transcriptMtimeMs: () => 9_000_000,
+      oldestUnansweredAt: () => 1,
+      capturePaneText: () => "  ⎿  API Error: Repeated 529 Overloaded errors. The API is at capacity\n❯ ",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:quiet", "/tmp/p");
+    sup.markPong("workspace:quiet");
+    for (let i = 0; i < 20; i++) {
+      clock += 60_000;
+      await sup.sweep();
+      sup.markPong("workspace:quiet");
+    }
+    expect(sent.filter((k) => k.includes("撞正上游封鎖"))).toHaveLength(0);
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(0);
+    await sup.shutdown();
+  });
+
 
   test("reply-SLA upstream-block hold: once the block clears, the SAME owed row recycles as normal", async () => {
     // The hold must be self-clearing — otherwise a transient limit mutes the lane
@@ -1727,7 +2105,8 @@ describe("session supervisor (stubbed spawn)", () => {
     let clock = 9_000_000;
     let owed = 9_000_000;
     const statuses: string[] = [];
-    // Busy pane: parsePaneStatus non-null → the #76 defer branch.
+    // Busy pane: parsePaneStatus non-null → the #76 defer branch. The elapsed
+    // counter MOVES — a static one now reads as a frozen render and recycles.
     const { sup } = makeSup({
       now: () => clock,
       sweepIntervalMs: 30_000,
@@ -1735,7 +2114,7 @@ describe("session supervisor (stubbed spawn)", () => {
       staleLanePongMs: 90_000,
       transcriptMtimeMs: () => 1, // ancient → txStale always > replySlaMs
       oldestUnansweredAt: () => owed,
-      capturePaneText: () => "✶ Cogitating… (1m 2s · ↓ 4.1k tokens)",
+      capturePaneText: () => `✶ Cogitating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ 4.1k tokens)`,
       onStatus: (_sk, text) => {
         statuses.push(text);
       },
@@ -1763,6 +2142,98 @@ describe("session supervisor (stubbed spawn)", () => {
     sup.markPong("workspace:vis");
     await sup.sweep();
     expect(statuses.filter((t) => t.includes("⏳")).length).toBe(2);
+    await sup.shutdown();
+  });
+
+  test("tearing a lane down kills the pane's process TREE, not just the tmux session (2026-08-24 orphan-lane leak)", async () => {
+    // Live on the iMac: after `tmux kill-session` the pane's `claude` was still
+    // running — it survives the SIGHUP tmux sends, gets reparented to the tmux
+    // server, keeps its OLD token and re-hello's every 10s ("hello token
+    // mismatch", 4372 log lines in a day). Worse, the respawned lane --resume's
+    // the SAME transcript, so two claudes bill the same conversation — exactly
+    // what reconcileOnBoot's own comment says it exists to prevent. Measured
+    // right after two kill-sessions: `list-panes -a` = 1, `pgrep claude` = 3.
+    const killed: number[] = [];
+    const { sup, calls } = makeSup({
+      panePids: [4242],
+      killPid: (pid: number) => {
+        killed.push(pid);
+      },
+    });
+    await sup.ensureSession("workspace:orphan", "/tmp/p");
+    await sup.recycleSession("workspace:orphan", "test", true);
+    // The pids must be read BEFORE the session dies — afterwards tmux can no
+    // longer say what was inside it.
+    const iList = calls.findIndex((c) => c.args[0] === "list-panes");
+    const iKill = calls.findIndex((c) => c.args[0] === "kill-session");
+    expect(iList).toBeGreaterThanOrEqual(0);
+    expect(iKill).toBeGreaterThanOrEqual(0);
+    expect(iList).toBeLessThan(iKill);
+    // Negative pid = the pane's process GROUP. tmux setsid()s each pane, so
+    // pane_pid is the group leader (verified: pane_pid 95231 -> PGID 95231),
+    // which takes out claude AND anything it spawned.
+    expect(killed).toContain(-4242);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA: a FROZEN spinner recycles instead of deferring forever (2026-08-24 iMac lane stuck 6h)", async () => {
+    // The #76 busy-defer trusted any non-null status line — including one that
+    // had STOPPED moving. The iMac logged the byte-identical "✦ Germinating…
+    // (4m 11s · ↓ 5.9k tokens · thought for 2s)" every sweep for six hours while
+    // the lane sat on a dead Bash call, so it "deferred recycle" forever and the
+    // channel saw ⏳ with nothing behind it. A LIVE spinner's elapsed counter
+    // ticks every second, so the same string on two consecutive sweeps IS the
+    // wedge signal — no new timer needed.
+    let clock = 9_000_000;
+    const owed = 9_000_000;
+    const frozen = "✦ Germinating… (4m 11s · ↓ 5.9k tokens · thought for 2s)";
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      slaMaxRecycles: 5,
+      transcriptMtimeMs: () => 1, // ancient → txStale always > replySlaMs
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => frozen, // never changes: the wedge
+    });
+    await sup.ensureSession("workspace:frozen", "/tmp/p");
+    clock += 80_000; // past replySlaMs, so the SLA arms on the very first sweep
+    sup.markPong("workspace:frozen");
+    await sup.sweep(); // first sighting: nothing to compare against → defer
+    const killsAfterFirst = calls.filter((c) => c.args[0] === "kill-session").length;
+    expect(killsAfterFirst).toBe(0);
+    clock += 80_000;
+    sup.markPong("workspace:frozen");
+    await sup.sweep(); // same string twice in a row → wedged, recycle
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(1);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA: a MOVING spinner still defers — the frozen check must not kill working lanes (#76)", async () => {
+    // The counterpart to the test above, and the reason the check compares the
+    // STRING rather than starting a timer: a lane blocked on a long subagent is
+    // legitimately busy, and killing it was the original 2026-06-26 false
+    // positive. Its elapsed counter moves, so it must keep deferring forever.
+    let clock = 9_000_000;
+    const owed = 9_000_000;
+    let secs = 61;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 1,
+      oldestUnansweredAt: () => owed,
+      capturePaneText: () => `✦ Cogitating… (${(secs += 80)}s · ↓ 4.1k tokens)`,
+    });
+    await sup.ensureSession("workspace:busy", "/tmp/p");
+    for (let i = 0; i < 6; i++) {
+      clock += 80_000;
+      sup.markPong("workspace:busy");
+      await sup.sweep();
+    }
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(0);
     await sup.shutdown();
   });
 
@@ -2431,7 +2902,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("relaySelectorKeys: returns false for unknown session, non-live lane, or no relayPending", async () => {
+  test("relaySelectorKeys: returns false for unknown session, unrelayable lane, or no relayPending", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
     const { sup } = makeSup({
       sendKeys: (_n, keys, opts) => {
@@ -2443,7 +2914,8 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(sup.relaySelectorKeys("workspace:nope", "1", false)).toBe(false);
     expect(sent).toHaveLength(0);
 
-    // Spawning but not live (no markPong yet).
+    // Spawning is relayable since 2026-08-23 (boot-prompt surfacing), but
+    // nothing is armed yet — no relayPending means there is nothing to answer.
     await sup.ensureSession("workspace:sk4", "/tmp/p");
     expect(sup.relaySelectorKeys("workspace:sk4", "1", false)).toBe(false);
     expect(sent).toHaveLength(0);
@@ -2538,7 +3010,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("capturePane returns the pane for a live lane, null for unknown/non-live", async () => {
+  test("capturePane returns the pane for a relayable lane, null for an unknown one", async () => {
     const { sup } = makeSup();
     expect(sup.capturePane("workspace:nope")).toBeNull(); // unknown
     await sup.ensureSession("workspace:pk", "/tmp/p");
@@ -2606,8 +3078,11 @@ describe("session supervisor (stubbed spawn)", () => {
       staleLanePongMs: 90_000_000, // pong wedge out of the way
       transcriptMtimeMs: () => txFrozen, // transcript stale
       oldestUnansweredAt: () => 9_000_000, // owed since the start
+      // The elapsed counter MOVES (2026-08-24): a status line that never changes
+      // is a frozen render, not a busy lane, and the SLA now recycles it — see
+      // "a FROZEN spinner recycles instead of deferring forever".
       capturePaneText: () =>
-        "✶ Cogitating… (7m 12s · ↓ 40k tokens)\n○ general-purpose Long build 6m 2s · ↓ 300k tokens\n❯ ",
+        `✶ Cogitating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ 40k tokens)\n○ general-purpose Long build 6m 2s · ↓ 300k tokens\n❯ `,
     });
     await sup.ensureSession("workspace:busy", "/tmp/p");
     const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
@@ -2808,6 +3283,22 @@ describe("session supervisor (stubbed spawn)", () => {
     return { sup, calls, injects, statuses, alerts };
   }
 
+  // The distill reply is delivered through the reply tool, so it LANDS IN THE
+  // CHANNEL — a group lane's third parties see it. On 2026-08-26 a group got a
+  // full Cantonese maintenance report; the frame now pins the reply to one short
+  // neutral English line, and this test is what keeps it that way.
+  test("distillFrame: English only, carries the pct, pins the reply to one neutral line", () => {
+    const frame = distillFrame(93);
+    expect(frame).toContain("93%");
+    expect(frame).toContain("[Context relief]");
+    // No CJK anywhere — the channel-visible instruction must not ask for Chinese.
+    expect(frame).not.toMatch(/[\u3400-\u9fff]/);
+    // The reply-tool requirement survives (ghost-answer class, 2026-07-09) ...
+    expect(frame).toContain("reply tool");
+    // ... and so does the exact one-line shape the lane must emit.
+    expect(frame).toContain("[context relief] flushed N notes to memory");
+  });
+
   test("context-relief: full cycle — one distill inject (dedup id + pct), ♻️, answered → resetLane + ✅, min-gap stamps", async () => {
     let clock = 1_000_000;
     let answered = false;
@@ -2825,8 +3316,9 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(h.injects[0].content).toContain("[Context relief]");
     expect(h.injects[0].content).toContain("93%");
     expect(h.statuses.some((s) => s.includes("♻️") && s.includes("93%"))).toBe(true);
-    // House style: Cantonese head, then " / " and a short English tail — the
-    // notice must read the same language as the distill prompt it announces.
+    // House style: Cantonese head, then " / " and a short English tail. This is
+    // the BROKER's own notice, so it keeps the bilingual house style even though
+    // the distill prompt itself is English-only (see distillFrame).
     expect(h.statuses.some((s) => s.includes("♻️") && s.includes(" / "))).toBe(true);
     expect(h.sup.get("workspace:cr")!.relief).toEqual({ phase: "distill", seq: 42, startedAt: clock });
     expect(h.sup.get("workspace:cr")!.reliefLastAt).toBe(clock);
@@ -3464,6 +3956,47 @@ test("parseSelectorOptions: plain numbered lines without ❯ cursor → 2 option
   expect(result!.options).toHaveLength(2);
   expect(result!.options[0]).toEqual({ label: "Yes", keys: "1", enter: false });
   expect(result!.options[1]).toEqual({ label: "No", keys: "2", enter: false });
+});
+
+test("parseSelectorOptions: blank lines between question and options keep the prompt (regression 2026-08-29)", () => {
+  // Claude Code's custom-API-key dialog spaces its question away from the
+  // options. Breaking the upward walk on the first blank produced a bare
+  // "Choose an option", which a human cannot answer; the prompt sat unanswered
+  // and the lane burned all 5 spawns into an open circuit breaker.
+  const pane = [
+    "",
+    "  Detected a custom API key in your environment",
+    "",
+    "  ANTHROPIC_API_KEY: sk-ant-...ea7b2e71d48fbcf2bbf8",
+    "",
+    "  Do you want to use this API key?",
+    "",
+    "    1. Yes",
+    "  \u276f 2. No (recommended)",
+    "",
+    "  Enter to confirm \u00b7 Esc to cancel",
+    "",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.prompt).toContain("Detected a custom API key");
+  expect(result!.prompt).toContain("Do you want to use this API key?");
+  expect(result!.prompt).not.toBe("Choose an option");
+  expect(result!.options.map((o) => o.label)).toEqual(["Yes", "No (recommended)"]);
+});
+
+test("parseSelectorOptions: a 2+ blank run stops the prompt walk (no unrelated pane text glued on)", () => {
+  const pane = [
+    "  UNRELATED CHAT OUTPUT",
+    "",
+    "",
+    "  Do you want to proceed?",
+    "",
+    "    1. Yes",
+    "  \u276f 2. No",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result!.prompt).toBe("Do you want to proceed?");
 });
 
 test("parseSelectorOptions: (y/n) line → Yes/No with enter:true", () => {

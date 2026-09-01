@@ -18,6 +18,7 @@ import { mkdir, readFile, writeFile, appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getSharedDb } from "../state/shared-db";
 import type { Database } from "../state/db";
+import { asPhrase, orRetryQuery, unquote } from "../state/fts";
 import { validateSkillManifest } from "./validate";
 
 export interface TrajectoryEntry {
@@ -159,18 +160,46 @@ export async function appendTrajectory(
   await appendFile(join(dir, "trajectory.jsonl"), JSON.stringify(full) + "\n", "utf8");
 }
 
+type SkillHit = { name: string; description: string; rank: number };
+
+/**
+ * Rank skills by fts5 relevance. Two fts5 sharp edges are handled the same way
+ * `search()` handles them for messages (see `../state/fts.ts`):
+ *
+ *   - Bare terms are AND-ed, so a natural-language query only matches a skill
+ *     whose description holds *every* word — usually none. On zero hits we
+ *     widen to `"a" OR "b"`, and `ORDER BY rank` sinks the loose matches.
+ *   - A bare `-` / `:` / `*` parses as an operator, so `broker-poc` used to
+ *     throw `no such column: poc`. On a parse error we retry it as a phrase.
+ *
+ * The precise query still runs first, so nothing that matched before changes.
+ */
 export function searchSkills(
   db: Database,
   query: string,
   opts: { limit?: number } = {},
-): Array<{ name: string; description: string; rank: number }> {
+): Array<SkillHit> {
   const limit = opts.limit ?? 20;
-  return db
-    .query<
-      { name: string; description: string; rank: number },
-      [string, number]
-    >(
-      "SELECT name, description, rank FROM skill_descriptions_fts WHERE skill_descriptions_fts MATCH ? ORDER BY rank LIMIT ?",
-    )
-    .all(query, limit);
+  const term = unquote(query);
+  if (term.length === 0) return [];
+
+  const run = (match: string): SkillHit[] =>
+    db
+      .query<SkillHit, [string, number]>(
+        "SELECT name, description, rank FROM skill_descriptions_fts WHERE skill_descriptions_fts MATCH ? ORDER BY rank LIMIT ?",
+      )
+      .all(match, limit);
+
+  let rows: SkillHit[];
+  try {
+    rows = run(query);
+  } catch {
+    rows = run(asPhrase(term));
+  }
+  if (rows.length > 0) return rows;
+
+  // No `tokenize=` on this index (migration 003) => unicode61, which indexes
+  // short terms, so unlike the trigram message index nothing is dropped here.
+  const retry = orRetryQuery(term);
+  return retry ? run(retry) : rows;
 }

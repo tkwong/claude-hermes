@@ -8,9 +8,11 @@ import {
   getThreadSession,
   incrementThreadTurn,
   markThreadCompactWarned,
+  removeThreadSession,
   type ThreadSource,
 } from "./sessionManager";
-import { getSettings, type ModelConfig, type SecurityConfig } from "./config";
+import { getSettings, type ModelConfig, type SecurityConfig, type Settings } from "./config";
+import { readKeychainSecret } from "./keychain";
 import { buildClockPromptPrefix } from "./timezone";
 import { selectModel } from "./model-router";
 import { claudeArgv } from "./runtime/claude-cli";
@@ -41,6 +43,7 @@ import {
   extractSessionAndResultFromText,
 } from "./runtime/claude-output";
 import type { BrokerIpc } from "./broker/ipc";
+import { modelSpawnArgs } from "./broker/lane-fallback";
 
 // These are anchored to the hermes installation (via import.meta.dir), not the
 // project's cwd, so they are safe to freeze at module load.
@@ -105,7 +108,7 @@ export function getBrokerIpc(): BrokerIpc | null {
 // model never fired on the exact outage it exists for. Alternatives are kept
 // error-shaped (not a bare \b429\b) so ordinary transcript text can't trip them.
 const RATE_LIMIT_PATTERN =
-  /you.ve hit your limit|out of extra usage|are cooling down|request rejected \(429\)|rate[_ -]?limit(?:_error|ed)?\b|overloaded_error|too many requests|quota (?:exceeded|exhausted)/i;
+  /you.ve hit your limit|out of extra usage|are cooling down|request rejected \(429\)|rate[_ -]?limit(?:_error|ed)?\b|overloaded_error|overloaded errors?\b|api is at capacity|too many requests|quota (?:exceeded|exhausted)/i;
 
 // Serial queue — prevents concurrent --resume on the same session
 // Global queue for non-thread messages (backward compatible)
@@ -225,13 +228,82 @@ function isNotFoundError(error: unknown): boolean {
   return /enoent|no such file or directory/i.test(message);
 }
 
-function buildChildEnv(baseEnv: Record<string, string>, model: string, api: string): Record<string, string> {
+/** One-shot guard so an unreadable keychain logs once, not once per heartbeat. */
+let laneApiAlerted = false;
+
+/** Test seam: reset the once-only keychain warning between cases. */
+export function resetLaneApiAlertForTest(): void {
+  laneApiAlerted = false;
+}
+
+/** laneApi as currently configured, or null when settings aren't loaded yet. */
+function currentLaneApi(): Settings["laneApi"] | null {
+  // getSettings() THROWS before loadSettings() — `claude-hermes send` and unit
+  // tests both reach buildChildEnv without a loaded cache.
+  try {
+    return getSettings().laneApi ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export type ChildEnvDeps = {
+  /** Omit to read from settings; pass null to force the no-proxy path. */
+  laneApi?: Settings["laneApi"] | null;
+  readSecret?: (service: string) => string | null;
+};
+
+/**
+ * Build the env for a spawned `claude` child (heartbeat, scheduled job,
+ * /compact, `send`).
+ *
+ * These runs are NOT broker lanes, so before 2026-08-20 they never picked up
+ * the cliproxy `laneApi` config and silently fell back to the host's
+ * subscription OAuth. When that OAuth expired, every lane kept working while
+ * every heartbeat died with `error (exit 1): Unknown` — a flood of alerts whose
+ * only real fix was a manual `claude /login` on all three machines. Applying
+ * laneApi here gives both spawn paths one auth story; see
+ * broker/sessions.ts:tmuxSpawnLane for the mirror image.
+ *
+ * Precedence, highest first:
+ *   1. `model === "glm"` — a different provider entirely, so laneApi is skipped
+ *      (sending a cliproxy token to z.ai would just fail).
+ *   2. a non-empty settings `api` — a deliberate operator override.
+ *   3. laneApi + a readable keychain token.
+ *   4. nothing — inherit host auth, i.e. exactly the pre-2026-08-20 behaviour.
+ */
+export function buildChildEnv(
+  baseEnv: Record<string, string>,
+  model: string,
+  api: string,
+  deps: ChildEnvDeps = {},
+): Record<string, string> {
   const childEnv: Record<string, string> = { ...baseEnv };
   const normalizedModel = model.trim().toLowerCase();
+  const isGlm = normalizedModel === "glm";
 
-  if (api.trim()) childEnv.ANTHROPIC_AUTH_TOKEN = api.trim();
+  if (api.trim()) {
+    childEnv.ANTHROPIC_AUTH_TOKEN = api.trim();
+  } else if (!isGlm) {
+    const laneApi = deps.laneApi !== undefined ? deps.laneApi : currentLaneApi();
+    if (laneApi) {
+      const token = (deps.readSecret ?? readKeychainSecret)(laneApi.keychainService);
+      if (token) {
+        childEnv.ANTHROPIC_BASE_URL = laneApi.baseUrl;
+        // Both names: the CLI has accepted either depending on version, and
+        // sessions.ts sets both for the same reason.
+        childEnv.ANTHROPIC_AUTH_TOKEN = token;
+        childEnv.ANTHROPIC_API_KEY = token;
+      } else if (!laneApiAlerted) {
+        laneApiAlerted = true;
+        console.error(
+          `[${new Date().toLocaleTimeString()}] laneApi: keychain service "${laneApi.keychainService}" unreadable — heartbeat/scheduled runs falling back to host OAuth`
+        );
+      }
+    }
+  }
 
-  if (normalizedModel === "glm") {
+  if (isGlm) {
     childEnv.ANTHROPIC_BASE_URL = "https://api.z.ai/api/anthropic";
     childEnv.API_TIMEOUT_MS = "3000000";
   }
@@ -252,7 +324,8 @@ async function runClaudeOnce(
 ): Promise<{ rawStdout: string; stderr: string; exitCode: number }> {
   const args = [...baseArgs];
   const normalizedModel = model.trim().toLowerCase();
-  if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
+  // "glm" is a provider alias buildChildEnv resolves via env, not a model id.
+  if (normalizedModel !== "glm") args.push(...modelSpawnArgs(model));
 
   const proc = Bun.spawn(args, {
     cwd,
@@ -336,7 +409,8 @@ async function runClaudeOnceStreaming(
 }> {
   const args = [...baseArgs, "--output-format", "stream-json", "--verbose"];
   const normalizedModel = model.trim().toLowerCase();
-  if (model.trim() && normalizedModel !== "glm") args.push("--model", model.trim());
+  // "glm" is a provider alias buildChildEnv resolves via env, not a model id.
+  if (normalizedModel !== "glm") args.push(...modelSpawnArgs(model));
 
   await sink.open(taskId, taskLabel);
 
@@ -828,7 +902,25 @@ async function execClaude(
       // source-context dump that reads like a broker crash in daemon.log.
       const msg = e instanceof Error ? e.message : String(e);
       if (/awaitDelivered timeout/.test(msg)) {
-        console.error(`[${new Date().toLocaleTimeString()}] ${msg} — falling back to saved-ack`);
+        // 2026-08-23 (#browser-pool): a cold-spawned lane can freeze at Claude
+        // Code's "Is this a project you trust?" menu. With no TTY nobody presses a
+        // key, so the shim never says hello and THIS timeout is the only signal the
+        // whole system emits — the reply-SLA sweep can't see it (needs a live lane
+        // with an owed row; this row is still `pending`) and the connect-timeout
+        // watchdogs just respawn into the same dialog. Ask the broker to capture the
+        // pane and post the prompt as buttons; when it does, stay quiet here — the
+        // operator already has a clickable message and a second "Message saved" line
+        // on top of it only adds noise. Best-effort: any failure keeps the saved-ack.
+        let surfaced = false;
+        try {
+          surfaced = ipc.surfacePrompt(sessionKey);
+        } catch {
+          surfaced = false;
+        }
+        console.error(
+          `[${new Date().toLocaleTimeString()}] ${msg} — ${surfaced ? "lane is at an interactive prompt; surfaced it as buttons" : "falling back to saved-ack"}`,
+        );
+        if (surfaced) return { stdout: "", stderr: "", exitCode: 0 };
       } else {
         console.error(`[${new Date().toLocaleTimeString()}] broker lane error for ${sessionKey}:`, e);
       }
@@ -1195,6 +1287,21 @@ async function execClaude(
       console.log(`[${new Date().toLocaleTimeString()}] Heartbeat session degenerate (timeout + compact-fail) — clearing session so the next heartbeat starts fresh.`);
       await resetSession(cwd);
     }
+  }
+
+  // Stale-session self-heal (2026-08-19 alert flood). The `sessions` row and the
+  // transcript file have independent lifetimes — session ids do not sync across
+  // machines, and Claude Code prunes old transcripts (`cleanupPeriodDays`) — so a
+  // row can outlive its transcript and `--resume` then exits 1 with
+  // `No conversation found with session ID: <id>` on EVERY interval, forever.
+  // Clear the row on claude's own verdict (not on a guess about where it keeps
+  // transcripts) so the next run cold-starts and the failure ends after one alert.
+  if (exitCode !== 0 && !isNew && /No conversation found with session ID/.test(result.stderr)) {
+    console.log(
+      `[${new Date().toLocaleTimeString()}] ${name}: claude could not load the resumed session — clearing it so the next run starts fresh.`
+    );
+    if (threadId) await removeThreadSession(source, threadId);
+    else await resetSession(cwd);
   }
 
   // --- Turn tracking & compact warning ---

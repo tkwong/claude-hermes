@@ -98,6 +98,25 @@ export function configureRestWatchdog(opts: {
   if (opts.now !== undefined) restWatchdogNow = opts.now;
 }
 
+/**
+ * Re-arm the one-shot latch after a SUPPRESSED trip (restart-storm brake), so the
+ * self-exit path can fire again once the brake's rolling window has decayed.
+ *
+ * restart-guard.ts deliberately does NOT record a suppressed trip, precisely so
+ * "the count can decay out of the window and self-recovery resumes once the storm
+ * passes" — but that intent was unreachable while `restWatchdogFired` stayed set for
+ * the process's lifetime. 2026-08-30: ONE [FATAL-SUPPRESSED] at 09:44:25, then ~7 h
+ * wedged with no further trip and no Telegram/Discord traffic served.
+ *
+ * Clearing the counter as well means re-arming costs another full threshold of
+ * consecutive failures, so this cannot spam the alert path.
+ */
+export function rearmRestWatchdog(): void {
+  restWatchdogFired = false;
+  restNetFailures = 0;
+  restLastFailureAt = 0;
+}
+
 /** Reset the watchdog to neutral (counter 0, default threshold, no hook). For tests. */
 export function resetRestWatchdog(): void {
   restNetFailures = 0;
@@ -110,6 +129,10 @@ export function resetRestWatchdog(): void {
 
 function reportRestSuccess(): void {
   restNetFailures = 0;
+  // A received response ends the wedge EPISODE, so the one-shot latch must drop too.
+  // Without this the watchdog stays dead for the rest of the process's life after its
+  // first trip, even once the pool is demonstrably healthy again (2026-08-30 outage).
+  restWatchdogFired = false;
 }
 
 function reportRestNetworkFailure(): void {

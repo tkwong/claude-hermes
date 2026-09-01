@@ -25,6 +25,7 @@ import { hermesDir, telegramInboxDir } from "../paths";
 import { transcribeAudioToText } from "../whisper";
 import { workspaceKey } from "../router/session-key";
 import { resolveGroupCwd } from "./telegram-egress";
+import { isLaneAllowedForUser, laneDenialReason, type UserLanes } from "../user-lanes";
 import type { InboxMeta } from "../broker/inbox";
 import { logMessage } from "../broker/inbox";
 import type { Database } from "bun:sqlite";
@@ -125,6 +126,14 @@ export interface TelegramGatewayConfig {
   token: string;
   /** User ids allowed to send messages; empty = fail-closed (reject all) */
   allowedUserIds: number[];
+  /**
+   * Per-user lane ACL (see src/user-lanes.ts). Checked AFTER allowedUserIds and
+   * against the RESOLVED cwd, so it narrows an already-allowed user rather than
+   * replacing the allowlist. Absent map / absent entry = unchanged behaviour.
+   * Inherited by every legacy gateway — that is what stops a scoped user from
+   * reaching a mapped group through a legacy bot.
+   */
+  userLanes?: UserLanes;
   /** chatId (as string, may be negative) → cwd mapping for group lanes */
   groupDirectories: Record<string, string>;
   /**
@@ -174,6 +183,14 @@ export interface TelegramGatewayConfig {
    * hot-reload rather than needing a daemon restart.
    */
   liveGroupRespondToAll?: () => Record<string, boolean>;
+  /**
+   * Live provider for `userLanes` — start.ts wires
+   * `() => getSettings().telegram.userLanes`. Same contract as the two above,
+   * and it matters more here than for either: revoking an outsider's access
+   * must not require a daemon restart, because a restart kills every live lane.
+   * Absent (tests, embedders) = the captured map.
+   */
+  liveUserLanes?: () => UserLanes | undefined;
 }
 
 /**
@@ -199,8 +216,10 @@ export function withLiveGroupSettings<
   T extends {
     groupDirectories: Record<string, string>;
     groupRespondToAll?: Record<string, boolean>;
+    userLanes?: UserLanes;
     liveGroupDirectories?: () => Record<string, string>;
     liveGroupRespondToAll?: () => Record<string, boolean>;
+    liveUserLanes?: () => UserLanes | undefined;
   },
 >(config: T): T {
   let out = config;
@@ -216,6 +235,19 @@ export function withLiveGroupSettings<
     try {
       const live = config.liveGroupRespondToAll();
       if (live) out = { ...out, groupRespondToAll: live };
+    } catch {
+      /* keep the captured map */
+    }
+  }
+  if (config.liveUserLanes) {
+    try {
+      // Unlike the two above, an `undefined` result is TAKEN, not skipped:
+      // undefined is the real "no ACL configured" state, so deleting the
+      // userLanes block from settings.json un-scopes on the next hot-reload
+      // instead of silently needing a restart (a restart kills every lane).
+      // A THROW still keeps the captured map — that is a broken provider, not
+      // a deliberate removal, and must not widen access by accident.
+      out = { ...out, userLanes: config.liveUserLanes() };
     } catch {
       /* keep the captured map */
     }
@@ -268,14 +300,21 @@ export function buildLegacyGatewayConfigs(
     groupDirectories?: Record<string, string>;
     respondToAllGroupMessages?: boolean;
     groupRespondToAll?: Record<string, boolean>;
+    userLanes?: UserLanes;
     legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[] }>;
   },
   liveGroupDirectories?: () => Record<string, string>,
   liveGroupRespondToAll?: () => Record<string, boolean>,
+  liveUserLanes?: () => UserLanes | undefined,
 ): TelegramGatewayConfig[] {
   return (tg.legacyBots ?? []).map((bot, index) => ({
     token: bot.token,
     allowedUserIds: bot.allowedUserIds?.length ? bot.allowedUserIds : tg.allowedUserIds,
+    // The main map, deliberately NOT per-bot: a legacy gateway inherits
+    // `groupDirectories` (below), so without inheriting the ACL too, a scoped
+    // user could reach any mapped group simply by talking to a legacy bot —
+    // the exact hole the ACL is meant to close.
+    userLanes: tg.userLanes,
     groupDirectories: tg.groupDirectories ?? {},
     respondToAllGroupMessages: tg.respondToAllGroupMessages,
     groupRespondToAll: tg.groupRespondToAll ?? {},
@@ -283,6 +322,7 @@ export function buildLegacyGatewayConfigs(
     offsetKey: bot.label ?? `legacy${index}`,
     liveGroupDirectories,
     liveGroupRespondToAll,
+    liveUserLanes,
   }));
 }
 
@@ -344,23 +384,166 @@ const API_BASE = "https://api.telegram.org/bot";
 const CALL_TIMEOUT_MS = 15_000;
 const LONG_POLL_TIMEOUT_MS = 45_000;
 
-async function callApi<T>(
+// --- Telegram poll watchdog: self-recovery for a persistently-dead gateway ---
+//
+// 2026-08-30: the getUpdates loop logged 3660 "operation timed out" lines in one
+// day and escalated ZERO times. The Discord REST pool has had self-recovery since
+// the 2026-06-10 outage (discord-api.ts); this loop had nothing — and #68's
+// "exponential backoff on consecutive poll errors" was never armed either
+// (`pollFailures` was reset on success but NEVER incremented, so every failure
+// slept a flat 5s forever). Both are fixed here.
+//
+// Mirrors discord-api.ts exactly: count CONSECUTIVE network/timeout failures — a
+// received HTTP response of ANY status resets the count, because it proves the
+// connection works — and past a threshold fire `onPersistentFailure` once.
+// start.ts wires that to the same restart-guard + self-exit path.
+//
+// NOTE: legacyBots runs N gateways in ONE process sharing this module state. That
+// is deliberate: they share one network, so any bot's success is evidence the
+// transport is alive, and N bots failing together trips the threshold sooner.
+const DEFAULT_TELEGRAM_FAILURE_THRESHOLD = 12;
+// Poll cadence is far slower than Discord REST traffic: one failure costs up to a
+// 45s abort deadline plus up to 60s of backoff, so consecutive failures can land
+// ~105s apart. The gap-reset must sit comfortably above that, or a genuine wedge
+// would keep resetting its own counter and never trip. (Discord's is 120_000, but
+// its calls are seconds apart.)
+const TELEGRAM_FAILURE_GAP_RESET_MS = 300_000;
+let tgNetFailures = 0;
+let tgLastFailureAt = 0;
+let tgWatchdogThreshold = DEFAULT_TELEGRAM_FAILURE_THRESHOLD;
+let tgWatchdogHook: ((consecutive: number) => void) | null = null;
+let tgRecoveredHook: (() => void) | null = null;
+let tgWatchdogFired = false;
+let tgWatchdogNow: () => number = Date.now;
+
+/** Register the self-recovery hook + (optional) threshold. Called once at boot. */
+export function configureTelegramWatchdog(opts: {
+  threshold?: number;
+  onPersistentFailure?: ((consecutive: number) => void) | null;
+  /**
+   * Fired when a poll succeeds after >=1 consecutive failure. onPersistentFailure
+   * says "the gateway went down"; this is the other edge, and without it a
+   * suppressed trip leaves its degraded sentinel behind for the process's life.
+   */
+  onRecovered?: (() => void) | null;
+  /** Clock injection for deterministic gap-reset tests. */
+  now?: () => number;
+}): void {
+  if (opts.threshold !== undefined) tgWatchdogThreshold = opts.threshold;
+  if (opts.onPersistentFailure !== undefined) tgWatchdogHook = opts.onPersistentFailure;
+  if (opts.onRecovered !== undefined) tgRecoveredHook = opts.onRecovered;
+  if (opts.now !== undefined) tgWatchdogNow = opts.now;
+}
+
+/** Fire the recovery hook. Exported so the poll loop's edge is unit-testable. */
+export function notifyTelegramRecovered(): void {
+  const hook = tgRecoveredHook;
+  if (!hook) return;
+  try {
+    hook();
+  } catch (err) {
+    console.error(`[Telegram] onRecovered hook threw: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Re-arm the one-shot latch after a SUPPRESSED trip (restart-storm brake), so the
+ * self-exit path can fire again once the brake's rolling window has decayed.
+ * Same rationale as rearmRestWatchdog() in discord-api.ts: the brake deliberately
+ * does not record a suppressed trip so the count can decay, but that intent is
+ * unreachable while the latch stays set for the process's life.
+ */
+export function rearmTelegramWatchdog(): void {
+  tgWatchdogFired = false;
+  tgNetFailures = 0;
+  tgLastFailureAt = 0;
+}
+
+/** Reset to neutral (counter 0, default threshold, no hook). For tests. */
+export function resetTelegramWatchdog(): void {
+  tgNetFailures = 0;
+  tgLastFailureAt = 0;
+  tgWatchdogThreshold = DEFAULT_TELEGRAM_FAILURE_THRESHOLD;
+  tgWatchdogHook = null;
+  tgWatchdogFired = false;
+  tgWatchdogNow = Date.now;
+  tgRecoveredHook = null;
+}
+
+/** Consecutive network-failure count (tests / diagnostics). */
+export function telegramWatchdogFailures(): number {
+  return tgNetFailures;
+}
+
+function reportTelegramSuccess(): void {
+  tgNetFailures = 0;
+  // A received response ends the wedge EPISODE, so the one-shot latch drops too.
+  tgWatchdogFired = false;
+}
+
+function reportTelegramNetworkFailure(): void {
+  const t = tgWatchdogNow();
+  // "Consecutive" means rapid succession. A sleep boundary between failures (no
+  // attempts possible while suspended) must not chain them into one wedge.
+  if (tgLastFailureAt > 0 && t - tgLastFailureAt > TELEGRAM_FAILURE_GAP_RESET_MS) {
+    tgNetFailures = 0;
+  }
+  tgLastFailureAt = t;
+  tgNetFailures += 1;
+  if (tgNetFailures >= tgWatchdogThreshold && !tgWatchdogFired && tgWatchdogHook) {
+    tgWatchdogFired = true;
+    try {
+      tgWatchdogHook(tgNetFailures);
+    } catch {
+      // a throwing hook must not mask the original network error
+    }
+  }
+}
+
+/**
+ * #68's intended backoff, actually armed: 5s -> 10s -> 20s -> 40s -> 60s cap.
+ *
+ * The cap must stay below TELEGRAM_FAILURE_GAP_RESET_MS minus the poll deadline,
+ * or a wedged gateway could never chain enough consecutive failures to trip the
+ * watchdog (60s + 45s = 105s < 300s).
+ */
+export function pollBackoffMs(failures: number): number {
+  const step = Math.min(Math.max(failures, 1) - 1, 4);
+  return Math.min(60_000, 5000 * 2 ** step);
+}
+
+export async function callApi<T>(
   token: string,
   method: string,
   body?: Record<string, unknown>,
   timeoutMs: number = CALL_TIMEOUT_MS,
+  // Test seam only — production always uses the global fetch. Mirrors
+  // discord-api.ts's `watchdogFetch(f, ...)` so the watchdog can be driven
+  // deterministically without touching the network.
+  fetchImpl: typeof fetch = fetch,
 ): Promise<T> {
-  const res = await fetch(`${API_BASE}${token}/${method}`, {
-    method: "POST",
+  let res: Response;
+  try {
+    res = await fetchImpl(`${API_BASE}${token}/${method}`, {
+      method: "POST",
     // Connection: close — never pool. A pooled conn that dies during a held
     // long-poll (NAT idle-reap / sleep-wake) poisons every later call on it
     // ("socket closed unexpectedly" / instant "operation timed out"): the
     // 2026-07-18 outage where intake was 100% dead across boots while a fresh
     // process reached the API instantly. One TLS handshake per ≤15s poll is noise.
-    headers: { "Content-Type": "application/json", Connection: "close" },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+      headers: { "Content-Type": "application/json", Connection: "close" },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    // fetch threw (connect refused / DNS / the abort deadline) — the wedge
+    // signature. Count it; past the threshold the watchdog escalates.
+    reportTelegramNetworkFailure();
+    throw err;
+  }
+  // A received response of ANY status proves the connection works, so clear the
+  // wedge counter. A 4xx/5xx is Telegram talking to us — not a dead transport.
+  reportTelegramSuccess();
   if (!res.ok) {
     throw new Error(`Telegram API ${method}: ${res.status} ${res.statusText}`);
   }
@@ -910,7 +1093,10 @@ export async function buildAttachmentLines(
 
 export function telegramMessageToInbound(
   message: TelegramMessage,
-  config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories" | "defaultCwd">,
+  config: Pick<
+    TelegramGatewayConfig,
+    "allowedUserIds" | "groupDirectories" | "defaultCwd" | "userLanes"
+  >,
 ): {
   sessionKey: string;
   cwd: string;
@@ -958,6 +1144,17 @@ export function telegramMessageToInbound(
   // With defaultCwd (legacy bot), unmapped chats key on the bot's project cwd
   // — resolveInboundCwd is the one resolver for both cases.
   const cwd = resolveInboundCwd(chatIdStr, config);
+
+  // Per-user lane ACL. Runs HERE — after resolution, not on the chat id —
+  // because the cwd is the thing being protected: the same chat resolves
+  // differently on a legacy gateway (defaultCwd) than on the main one, and a
+  // legacy gateway inherits the main groupDirectories, so a chat-id gate would
+  // miss exactly the case this exists for. Absent entry = unscoped = unchanged.
+  if (!isLaneAllowedForUser(String(userId), cwd, config.userLanes)) {
+    console.error(`[Telegram] dropped message: ${laneDenialReason(String(userId), cwd)}`);
+    return null;
+  }
+
   const sessionKey = workspaceKey(cwd);
 
   const label = message.from?.username ?? String(userId);
@@ -1130,6 +1327,7 @@ export async function startTelegramGateway(
         console.log(`[Telegram] Poll recovered after ${pollFailures} failure(s)`);
         pollFailures = 0;
         lastPollError = "";
+        notifyTelegramRecovered();
       }
 
       if (!data.ok || !data.result.length) continue;
@@ -1190,8 +1388,20 @@ export async function startTelegramGateway(
             // wired; otherwise fall back to the static "not supported" notice.
             // Key on the SAME lane the chat maps to (resolveGroupCwd — matches
             // both intake and egress) so /reset resets the RIGHT lane.
+            const cmdCwd = resolveInboundCwd(String(msg.chat.id), msgConfig);
+            // Same ACL as the inbound path. /reset, /status and /peek all ACT ON
+            // a lane — /peek literally dumps its tmux pane — so an ACL that only
+            // gated ordinary messages would be a half-measure. Dropped silently,
+            // exactly like an out-of-scope message: replying would confirm the
+            // lane exists to someone not scoped to it.
+            if (!isLaneAllowedForUser(String(fromId), cmdCwd, msgConfig.userLanes)) {
+              console.error(
+                `[Telegram] dropped daemon command: ${laneDenialReason(String(fromId), cmdCwd)}`,
+              );
+              continue;
+            }
             const cmd = extractTelegramCommand(getMessageText(msg)) ?? "";
-            const sessionKey = workspaceKey(resolveInboundCwd(String(msg.chat.id), msgConfig));
+            const sessionKey = workspaceKey(cmdCwd);
             // chatType + arg only exist here: extractTelegramCommand drops the
             // argument, and chat type never reaches the supervisor otherwise.
             const ctx = { chatType, arg: extractTelegramCommandArg(getMessageText(msg)) };
@@ -1318,8 +1528,18 @@ export async function startTelegramGateway(
       }
     } catch (err) {
       if (!running) break;
-      console.error(`[Telegram] Poll error: ${err instanceof Error ? err.message : err}`);
-      await Bun.sleep(5000);
+      const msg = err instanceof Error ? err.message : String(err);
+      // #68's backoff was DECLARED but never armed: pollFailures was reset on
+      // success and never incremented, so a dead gateway slept a flat 5s and
+      // logged one identical line forever (2026-08-30: 3660 in a single day).
+      // Count it, back off, and collapse the repeats. The watchdog inside
+      // callApi escalates separately once the transport looks genuinely wedged.
+      pollFailures += 1;
+      if (msg !== lastPollError || pollFailures <= 3 || pollFailures % 20 === 0) {
+        console.error(`[Telegram] Poll error (#${pollFailures}): ${msg}`);
+        lastPollError = msg;
+      }
+      await Bun.sleep(pollBackoffMs(pollFailures));
     }
   }
 

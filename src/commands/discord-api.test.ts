@@ -6,6 +6,7 @@ import {
   type FetchLike,
   gatewayBackoffMs,
   normalizeGatewayUrl,
+  rearmRestWatchdog,
   resetGlobalBlock,
   resetRestWatchdog,
   watchdogFetch,
@@ -433,6 +434,75 @@ describe("discordApi — REST watchdog (persistent-failure self-recovery)", () =
     clock += 1000; await fail();
     clock += 1000; await fail();
     expect(fired).toBe(1);
+  });
+
+  // 2026-08-30 outage: the restart-storm brake correctly suppressed a 4th self-exit,
+  // but `restWatchdogFired` is a one-shot latch for the life of the PROCESS, so the
+  // watchdog could never trip again — the daemon sat wedged ~7 h serving nothing while
+  // restart-guard.ts's own comment promised "self-recovery resumes once the storm
+  // passes". These two tests pin the re-arm paths that make that promise true.
+  test("rearmRestWatchdog() lets a still-wedged daemon trip the watchdog again", async () => {
+    let fired = 0;
+    resetRestWatchdog();
+    configureRestWatchdog({
+      threshold: 2,
+      onPersistentFailure: () => {
+        fired++;
+      },
+    });
+    const fail = async () => {
+      const { fetch, recorded } = makeFakeFetch([new Error("Unable to connect")]);
+      await discordApi("t", "GET", "/x", undefined, {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 0,
+      }).catch(() => {});
+    };
+
+    await fail();
+    await fail();
+    expect(fired).toBe(1);
+
+    await fail();
+    await fail();
+    expect(fired).toBe(1); // latched: no re-fire while the wedge continues
+
+    rearmRestWatchdog(); // what start.ts schedules ~11 min after a suppressed trip
+    await fail();
+    await fail();
+    expect(fired).toBe(2); // the self-exit path is reachable again
+  });
+
+  test("a received response re-arms the latch (the wedge episode ended)", async () => {
+    let fired = 0;
+    resetRestWatchdog();
+    configureRestWatchdog({
+      threshold: 2,
+      onPersistentFailure: () => {
+        fired++;
+      },
+    });
+    const fail = async () => {
+      const { fetch, recorded } = makeFakeFetch([new Error("Unable to connect")]);
+      await discordApi("t", "GET", "/x", undefined, {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 0,
+      }).catch(() => {});
+    };
+    const ok = async () => {
+      const { fetch, recorded } = makeFakeFetch([jsonResponse(200, {})]);
+      await discordApi("t", "GET", "/x", undefined, { fetch, sleep: makeFakeSleep(recorded) });
+    };
+
+    await fail();
+    await fail();
+    expect(fired).toBe(1);
+
+    await ok(); // pool demonstrably healthy -> episode over
+    await fail();
+    await fail();
+    expect(fired).toBe(2); // a LATER wedge still gets its self-exit
   });
 
   test("HTTP 4xx does NOT count as a network failure (connection works)", async () => {

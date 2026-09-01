@@ -5,7 +5,7 @@ import { listThreadSessions, removeThreadSession, peekThreadSession } from "../s
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { transcribeAudioToText } from "../whisper";
 import { resolveSkillPrompt } from "../skills";
 import { discoverSkills } from "../skills/discovery";
@@ -17,6 +17,15 @@ import { extractSessionAndResultFromText } from "../runtime/claude-output";
 import { createDiscordStatusSink, type DiscordTransport } from "../status/sinks/discord";
 import { DISCORD_API, discordApi, gatewayBackoffMs, normalizeGatewayUrl, watchdogFetch } from "./discord-api";
 import { buildSlashCommandList } from "./slash-commands";
+import { isLaneAllowedForUser, laneDenialReason, type UserLanes } from "../user-lanes";
+import {
+  CLEAR_VALUE,
+  isEffortLevel,
+  isModelChoice,
+  type LaneEffort,
+  readLaneOverride,
+  setLaneOverride,
+} from "../broker/lane-overrides";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
 import type { SessionSupervisor } from "../broker/sessions";
@@ -104,6 +113,8 @@ interface DiscordInteraction {
   data?: {
     name?: string;
     custom_id?: string;
+    /** Slash-command arguments; present only for commands registered with options. */
+    options?: Array<{ name: string; type?: number; value?: string | number | boolean }>;
   };
   channel_id?: string;
   guild_id?: string;
@@ -582,6 +593,58 @@ function resolveChannelCwd(channelId: string): string {
     console.warn(`[Discord] channelDirectories maps ${lookupId} → ${dir} but it does not exist; falling back to daemon cwd`);
   }
   return process.cwd();
+}
+
+/**
+ * Per-user lane ACL decision for Discord (spec: SPEC-per-user-lane-acl.md).
+ *
+ * Exported as one function — rather than two inline checks — so that the design
+ * decision it encodes is testable: the gate runs on the RESOLVED channel cwd,
+ * never on the channel id. A channel-id gate would be wrong the moment a thread
+ * inherits its parent's mapping, or a mapped directory is missing and resolution
+ * falls back to the daemon cwd; in both cases the id says one lane and the run
+ * happens in another.
+ *
+ * Returns the resolved cwd alongside the verdict so callers can reuse it and
+ * never resolve twice — a second resolution could land on the other side of a
+ * 30s settings hot-reload and execute in a cwd that was never checked (#87).
+ *
+ * `channelId` is optional because an interaction can arrive without one; that
+ * falls back to the daemon cwd, exactly as the handlers do.
+ */
+export function discordLaneAcl(
+  channelId: string | undefined,
+  userId: string,
+  userLanes: UserLanes | undefined,
+): { allowed: boolean; cwd: string } {
+  const cwd = channelId ? resolveChannelCwd(channelId) : process.cwd();
+  return { allowed: isLaneAllowedForUser(userId, cwd, userLanes), cwd };
+}
+
+/**
+ * Does THIS daemon own the guild channel a slash command came from?
+ *
+ * Two daemons (Air + mini) live in the same guild and both register the SAME
+ * global slash commands — Discord has no per-channel command scoping, so its
+ * picker offers both and the operator can invoke the wrong one. Ordinary
+ * messages are safe: the guild trigger gate drops anything not addressed to
+ * this bot. Interactions skip that gate entirely and land in
+ * resolveChannelCwd, whose unmapped-channel fallback to the daemon cwd is
+ * right for a DM and wrong here — it silently retargets the command at THIS
+ * machine's own lane, so /peek reports on the wrong lane and /reset,
+ * /recycle, /model would mutate one that has nothing to do with the channel.
+ *
+ * Gated on the same channelDirectories map resolveChannelCwd consults, so the
+ * check and the action never disagree about which lane is meant.
+ */
+export function daemonOwnsGuildChannel(
+  guildId: string | undefined,
+  lookupId: string | undefined,
+  channelDirectories: Record<string, string> | undefined,
+): boolean {
+  // No guild (a DM) or no channel at all: the daemon cwd IS the right lane.
+  if (!guildId || !lookupId) return true;
+  return Boolean((channelDirectories ?? {})[lookupId]);
 }
 
 // --- Debug ---
@@ -1699,6 +1762,25 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     return;
   }
 
+  // Per-user lane ACL (src/user-lanes.ts) — the Discord twin of the Telegram
+  // gate. Narrows an already-allowlisted user to specific project cwds; absent
+  // entry = unchanged. Gated on the RESOLVED channel cwd, and resolved here
+  // rather than reusing `laneCwd` further down because that is computed after
+  // the attachment work — an out-of-scope user must be turned away BEFORE
+  // anything downloads into a lane they cannot reach.
+  const { allowed: laneAllowed, cwd: aclCwd } = discordLaneAcl(channelId, userId, config.userLanes);
+  if (!laneAllowed) {
+    // A DM gets the same flat "Unauthorized." as above, on purpose: a distinct
+    // message would tell a scoped user which lanes exist to probe for.
+    if (isDM) {
+      await sendMessage(config.token, channelId, "Unauthorized.");
+    } else {
+      debugLog(`Skip guild message channel=${channelId} reason=lane_scope from=${userId}`);
+    }
+    console.error(`[Discord] dropped message: ${laneDenialReason(userId, aclCwd)}`);
+    return;
+  }
+
   // Authorized inbound DM — pre-warm the verified-DM cache so broker egress
   // (brokerReply/brokerProgress) can pass its allowlist gate without paying the
   // channel lookup on the reply path; DM channel ids never appear in
@@ -1772,8 +1854,12 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
 
   // Resolved ONCE and reused for both the attachment downloads and the run, so
   // the media provably lands in the same lane that is about to be asked to read
-  // it (two independent resolutions could drift — the #87 lesson).
-  const laneCwd = resolveChannelCwd(channelId);
+  // it (two independent resolutions could drift — the #87 lesson). Since the
+  // lane ACL above already had to resolve it, reuse that value rather than
+  // resolving a second time: the ACL must be checked against the very cwd the
+  // run uses, or a hot-reload landing between the two would let a message in
+  // against one cwd and then execute it in another.
+  const laneCwd = aclCwd;
 
   try {
     await sendTyping(config.token, channelId);
@@ -2080,6 +2166,8 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
  * then " / " and a short English tail.
  */
 export const COMMAND_NOTICES = {
+  foreignChannel: (host: string) =>
+    `🙅 呢個 channel 唔屬 **${host}** 呢部機,揀返另一隻 bot 個 command / this channel isn't mapped on ${host} — use the other daemon's copy of the command`,
   resetBroker: "🔄 條 lane reset 咗,下一個 turn 開新對話 / broker lane reset (fresh conversation next turn)",
   resetGlobal: "🔄 成個 session reset 咗,下一條 message 由頭開始 / global session reset",
   recycleNoLane: (sessionKey: string) =>
@@ -2087,7 +2175,34 @@ export const COMMAND_NOTICES = {
   recycled: "♻️ 條 lane recycle 咗,breaker 清咗,開緊新 session / lane recycled (breaker cleared)",
   recycleNonBroker: "ℹ️ /recycle 淨係喺 broker mode 先有用 (useBrokerSessions=true) / broker mode only",
   compacting: "⏳ Compacting 緊個 session… / compacting",
+  /** `/model` and `/effort` invoked bare — report what the lane actually runs at. */
+  laneTierReport: (cwd: string, model: string, effort: string) =>
+    [
+      `🎛️ 呢個 channel 條 lane \`${cwd}\` / this channel's lane`,
+      `• model: ${model}`,
+      `• effort: ${effort}`,
+      "用 `/model` / `/effort` 改,改完自動 recycle / set with /model or /effort (auto-recycles)",
+    ].join("\n"),
+  laneTierSet: (field: string, value: string, recycled: boolean) =>
+    recycled
+      ? `🎛️ ${field} 改咗做 **${value}**,條 lane recycle 緊 / ${field} set to ${value} — lane recycling`
+      : `🎛️ ${field} 改咗做 **${value}**,下次開 lane 生效 / ${field} set to ${value} — applies on next lane spawn`,
+  laneTierCleared: (field: string, fallback: string, recycled: boolean) =>
+    recycled
+      ? `🎛️ ${field} override 清咗,跌返落 ${fallback},條 lane recycle 緊 / ${field} override cleared → ${fallback} — lane recycling`
+      : `🎛️ ${field} override 清咗,跌返落 ${fallback} / ${field} override cleared → ${fallback}`,
+  laneTierBadValue: (field: string, value: string) =>
+    `⚠️ \`${value}\` 唔係合法嘅 ${field} / not a valid ${field} value`,
+  laneTierWriteFailed: (field: string, reason: string) =>
+    `⚠️ 寫唔到 ${field} override (${reason}),乜都冇改 / failed to persist the ${field} override — nothing changed`,
 } as const;
+
+/** Render one tier field for `laneTierReport`, naming where the value came from. */
+function describeLaneTier(override: string | undefined, global: string | undefined): string {
+  if (override) return `\`${override}\` (channel override)`;
+  if (global) return `\`${global}\` (daemon default)`;
+  return "_claude default_";
+}
 
 async function handleInteractionCreate(token: string, interaction: DiscordInteraction): Promise<void> {
   const config = getSettings().discord;
@@ -2096,6 +2211,36 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
   // Fail-closed: empty allowlist rejects every slash-command interaction.
   if (config.allowedUserIds.length === 0 || !actorId || !config.allowedUserIds.includes(actorId)) {
     await respondToInteraction(interaction, { content: "Unauthorized.", flags: 64 });
+    return;
+  }
+
+  // Per-user lane ACL — every slash command below ACTS ON a lane (/reset wipes
+  // its transcript, /recycle restarts it, /peek dumps its tmux pane), so gating
+  // only ordinary messages would leave the ACL trivially bypassable. Same
+  // resolution the handlers use, so the check and the action agree on the lane.
+  // Interactions outside a channel fall back to the daemon cwd, exactly as the
+  // handlers do.
+  const { allowed: actionAllowed, cwd: actionCwd } = discordLaneAcl(
+    interaction.channel_id,
+    actorId,
+    config.userLanes,
+  );
+  if (!actionAllowed) {
+    await respondToInteraction(interaction, { content: "Unauthorized.", flags: 64 });
+    console.error(`[Discord] dropped interaction: ${laneDenialReason(actorId, actionCwd)}`);
+    return;
+  }
+
+  // Slash-command routing across two daemons: refuse a channel this machine
+  // does not own instead of falling back to its own lane (see
+  // daemonOwnsGuildChannel). Ephemeral, so a mis-pick costs one private line.
+  const interactionLookupId = interaction.channel_id
+    ? (knownThreads.get(interaction.channel_id)?.parentId ?? interaction.channel_id)
+    : undefined;
+  if (!daemonOwnsGuildChannel(interaction.guild_id, interactionLookupId, config.channelDirectories)) {
+    const host = hostname().replace(/\.local$/i, "");
+    await respondToInteraction(interaction, { content: COMMAND_NOTICES.foreignChannel(host), flags: 64 });
+    debugLog(`Interaction declined: channel ${interactionLookupId} not mapped on ${host}`);
     return;
   }
 
@@ -2156,6 +2301,88 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           content: COMMAND_NOTICES.recycleNonBroker,
         });
       }
+      return;
+    }
+
+    if (interaction.data.name === "model" || interaction.data.name === "effort") {
+      // Per-CWD tier override. Both `claude --model` and `--effort` are
+      // spawn-time flags, so a write is inert until the lane respawns — hence
+      // the recycle below. Keyed by cwd (the strictMcpConfig key space), which
+      // means sibling channels/threads mapped to the SAME directory inherit the
+      // change on their next spawn; only the invoking channel's lane is
+      // recycled here. That is the existing per-cwd isolation model, not a new
+      // one — a channel with no channelDirectories mapping shares the daemon cwd.
+      const field = interaction.data.name;
+      const channelId = interaction.channel_id;
+      const tierCwd = channelId ? resolveChannelCwd(channelId) : process.cwd();
+      const rawValue = interaction.data.options?.find((o) => o.name === "value")?.value;
+      const value = typeof rawValue === "string" ? rawValue.trim() : "";
+      const globalSettings = getSettings();
+
+      // Bare invocation: report, don't mutate (mirrors /status).
+      if (!value) {
+        const current = readLaneOverride(tierCwd);
+        await respondToInteraction(interaction, {
+          content: COMMAND_NOTICES.laneTierReport(
+            tierCwd,
+            describeLaneTier(current?.model, globalSettings.model),
+            describeLaneTier(current?.effort, globalSettings.effort),
+          ),
+        });
+        return;
+      }
+
+      // Validate against the same closed list the registration offers. Discord
+      // enforces choices client-side, but an interaction can be forged/replayed,
+      // and a junk value here would spawn a lane `claude` rejects outright.
+      const clearing = value === CLEAR_VALUE;
+      const valid = field === "model" ? isModelChoice(value) : isEffortLevel(value);
+      if (!clearing && !valid) {
+        await respondToInteraction(interaction, {
+          content: COMMAND_NOTICES.laneTierBadValue(field, value),
+          flags: 64,
+        });
+        return;
+      }
+
+      try {
+        setLaneOverride(
+          tierCwd,
+          field === "model"
+            ? { model: clearing ? null : value }
+            : { effort: clearing ? null : (value as LaneEffort) },
+        );
+      } catch (err) {
+        await respondToInteraction(interaction, {
+          content: COMMAND_NOTICES.laneTierWriteFailed(field, err instanceof Error ? err.message : String(err)),
+          flags: 64,
+        });
+        return;
+      }
+
+      // Apply it: recycle this channel's lane so the respawn picks the flag up.
+      // No live lane (or metered mode) is not an error — the next spawn reads
+      // the file anyway; the reply just says "next spawn" instead of "recycling".
+      let recycled = false;
+      if (brokerSupervisor && config.useBrokerSessions && channelId) {
+        const sessionKey = knownThreads.has(channelId)
+          ? threadKey("discord", channelId)
+          : workspaceKey(tierCwd);
+        if (brokerSupervisor.get(sessionKey)) {
+          await brokerSupervisor.recycleSession(sessionKey, `operator /${field}`, true);
+          recycled = true;
+        }
+      }
+
+      await respondToInteraction(interaction, {
+        content: clearing
+          ? COMMAND_NOTICES.laneTierCleared(
+              field,
+              describeLaneTier(undefined, field === "model" ? globalSettings.model : globalSettings.effort),
+              recycled,
+            )
+          : COMMAND_NOTICES.laneTierSet(field, value, recycled),
+      });
       return;
     }
 

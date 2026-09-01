@@ -22,6 +22,7 @@ interface Recorded {
   sessionKey: string;
   chatId: string;
   text: string;
+  silent?: boolean;
 }
 
 function metaFor(sessionKey: string, msgId: string): InboxMeta {
@@ -123,7 +124,12 @@ describe("broker ipc (fake shim)", () => {
       sockPath,
       inboxDb: db,
       onReply: async (r) => {
-        replies.push({ sessionKey: r.sessionKey, chatId: r.chatId, text: r.text });
+        replies.push({
+          sessionKey: r.sessionKey,
+          chatId: r.chatId,
+          text: r.text,
+          silent: r.silent,
+        });
       },
       ensureSession: async (sk) => {
         ensured.push(sk);
@@ -208,6 +214,83 @@ describe("broker ipc (fake shim)", () => {
     await shim2.hello("s2", token, 22);
     const ack2 = await shim2.waitFor((m) => m.type === "hello_ack");
     expect(ack2.replayCount).toBe(0);
+    shim.close();
+    shim2.close();
+  });
+
+  // A scheduled duty ("nothing changed") had only two options: post a bare ✅ into
+  // the channel, or stay mute and let the reply-SLA watchdog recycle the lane for
+  // owing an unanswered row. `silent` is the third: close the row like any final
+  // reply, but tell the platform layer not to post. The frame still reaches
+  // onReply — that is where the lane's activity clock is bumped and where the
+  // turn is torn down (typing indicator, status line); only the send is dropped.
+  test("silent:true final reply closes the row and reaches onReply flagged silent", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("s-silent", token, 9);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const rec = await ipc.sendInbound("s-silent", "[Scheduled task #1]", metaFor("s-silent", "mq1"));
+    const inbound = await shim.waitFor((m) => m.type === "inbound");
+    shim.send({ type: "inbound_ack", sessionKey: "s-silent", seq: inbound.seq });
+
+    shim.send({
+      type: "reply",
+      sessionKey: "s-silent",
+      rpcId: "rq",
+      chat_id: "chan-A",
+      text: "no change",
+      seq: rec.seq,
+      final: true,
+      silent: true,
+    });
+    const ack = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "rq");
+    expect(ack.ok).toBe(true);
+    expect(replies).toHaveLength(1);
+    expect(replies[0].silent).toBe(true);
+
+    // Closed exactly like a real final reply → the lane no longer owes an answer,
+    // so neither the replay nor the SLA watchdog sees it.
+    const shim2 = new FakeShim(sockPath);
+    await shim2.hello("s-silent", token, 99);
+    const ack2 = await shim2.waitFor((m) => m.type === "hello_ack");
+    expect(ack2.replayCount).toBe(0);
+    shim.close();
+    shim2.close();
+  });
+
+  // silent is meaningful only on the turn-final reply. A non-final frame carrying
+  // it is an ill-formed frame the real shim never emits (it forces final:true for
+  // silent), so the broker ignores the flag rather than inventing a third mode:
+  // the row stays open and the text is posted as an ordinary progress reply.
+  // Fail-open on purpose — a stray visible progress note is recoverable, a row
+  // silently closed mid-turn is not.
+  test("silent on a NON-final reply is ignored — row stays open, egress not suppressed", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("s-silent2", token, 10);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    await ipc.sendInbound("s-silent2", "q", metaFor("s-silent2", "mq2"));
+    const inbound = await shim.waitFor((m) => m.type === "inbound");
+    shim.send({ type: "inbound_ack", sessionKey: "s-silent2", seq: inbound.seq });
+
+    shim.send({
+      type: "reply",
+      sessionKey: "s-silent2",
+      rpcId: "rq2",
+      chat_id: "chan-A",
+      text: "half way there",
+      seq: inbound.seq,
+      final: false,
+      silent: true,
+    });
+    const ack = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "rq2");
+    expect(ack.ok).toBe(true);
+    expect(replies).toHaveLength(1);
+    expect(replies[0].silent).toBeFalsy();
+
+    // Row still owed → still replays.
+    const shim2 = new FakeShim(sockPath);
+    await shim2.hello("s-silent2", token, 100);
+    const ack2 = await shim2.waitFor((m) => m.type === "hello_ack");
+    expect(ack2.replayCount).toBe(1);
     shim.close();
     shim2.close();
   });

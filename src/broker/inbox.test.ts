@@ -361,6 +361,16 @@ describe("latestChatFor — resolve session's channel for status posts", () => {
 });
 
 describe("message_log — unified recall store", () => {
+  test("returns the new row id so the caller can stamp provenance on a mirror", () => {
+    const db = openInbox(":memory:");
+    const row = { source: "discord" as const, chatId: "c1", sessionKey: "workspace:a", direction: "out" as const, content: "x", ts: 1000 };
+    const first = logMessage(db, row);
+    const second = logMessage(db, { ...row, content: "y" });
+    expect(first).toBeGreaterThan(0);
+    expect(second).toBe(first + 1);
+    closeInbox(db);
+  });
+
   test("logs in/out rows and reads them back newest-last per chat", () => {
     const db = openInbox(":memory:");
     logMessage(db, {

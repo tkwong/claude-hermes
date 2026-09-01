@@ -62,6 +62,7 @@ const DEFAULT_SETTINGS: Settings = {
   memory: { dreamCron: false, dreamIntervalHours: 24, dreamAgeDays: 7 },
   learning: { captureCandidateSkills: true },
   contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000, thrashAlert: true, thrashResetMs: 10 * 60_000 },
+  forwarding: { errorCooldownMs: 30 * 60_000 },
   strictMcpConfig: {},
 };
 
@@ -83,6 +84,14 @@ export interface HeartbeatConfig {
 export interface TelegramConfig {
   token: string;
   allowedUserIds: number[];
+  /**
+   * Per-user lane ACL: user id (as a string) → the cwds that user may reach.
+   * Absent entry = unchanged behaviour (the `allowedUserIds` gate alone);
+   * present entry = fail-closed to exactly that list, on any gateway, DM or
+   * group. Lets ONE outsider be scoped to ONE project without spending a whole
+   * `legacyBots` token on them. See src/user-lanes.ts for the full rationale.
+   */
+  userLanes?: Record<string, string[]>;
   /**
    * chat_id (as string, may be negative) → project working directory (cwd)
    * for that group chat's Claude runs. Mirrors discord's `channelDirectories`.
@@ -146,6 +155,14 @@ export interface TelegramLegacyBot {
 export interface DiscordConfig {
   token: string;
   allowedUserIds: string[]; // Discord snowflake IDs exceed Number.MAX_SAFE_INTEGER
+  /**
+   * Per-user lane ACL — the Discord twin of `telegram.userLanes`, keyed by
+   * snowflake. Same semantics (absent = unscoped, present = fail-closed to that
+   * list), same predicate (src/user-lanes.ts), enforced against the resolved
+   * channel cwd. Kept as a separate map rather than one shared top-level block
+   * because the two id spaces are unrelated.
+   */
+  userLanes?: Record<string, string[]>;
   listenChannels: string[]; // Channel IDs where bot responds to all messages (no mention needed)
   streamChannels?: string[]; // Channel IDs that get the opt-in live activity feed (⏳ <tool>)
   statusChannelId?: string; // Channel ID where live job/heartbeat status messages are posted
@@ -252,6 +269,12 @@ export interface Settings {
    */
   contextRelief?: ContextReliefConfig;
   /**
+   * Heartbeat / scheduled-job result forwarding to Discord + Telegram. Optional
+   * in the type so legacy fixtures stay typecheck-green; always populated at
+   * runtime by `parseSettings`.
+   */
+  forwarding?: ForwardingConfig;
+  /**
    * Per-lane MCP diet (context-floor item 1). Key = the lane's cwd (absolute
    * path, exactly as it appears in `channelDirectories` / `groupDirectories`);
    * value = opt this lane into `--strict-mcp-config`. Default {} — NOBODY is
@@ -269,6 +292,18 @@ export interface Settings {
    * the other ~50 tools stay out of the context floor.
    */
   strictMcpConfig?: Record<string, boolean>;
+}
+
+export interface ForwardingConfig {
+  /**
+   * Suppress an IDENTICAL forwarded failure (same label + first stderr line) for
+   * this long. The first failure of a streak always goes out immediately, and
+   * each time the window lapses one more alert goes out annotated with how many
+   * were swallowed — so a permanently-broken heartbeat costs 2 messages an hour
+   * instead of one per interval forever. Successful runs are never gated.
+   * 0 disables the gate (pre-2026-08-19 behaviour). Default 30min.
+   */
+  errorCooldownMs: number;
 }
 
 export interface ContextReliefConfig {
@@ -362,6 +397,16 @@ export interface AgenticConfig {
 export interface ModelConfig {
   model: string;
   api: string;
+  /**
+   * Lane-level fallback chain, tried in order when the primary model is
+   * overloaded or unavailable. Written with REAL model ids — including
+   * non-Anthropic ones served by `laneApi` (e.g. `["claude-sonnet-5",
+   * "gpt-5.6-sol"]`) — and translated at spawn time by `planLaneFallback()`
+   * into the `fallbackModel` / `modelOverrides` pair Claude Code understands.
+   * Only read from `settings.fallback`; unset = lanes hold on an upstream block
+   * exactly as before. Spawn-time config, so a recycle applies it.
+   */
+  chain?: string[];
 }
 
 export interface SttConfig {
@@ -444,6 +489,28 @@ function parseAgenticConfig(raw: any): AgenticConfig {
 }
 
 /**
+ * Parse a `userLanes` map defensively — the same "drop, never coerce" stance as
+ * `strictMcpConfig`, for the same reason: this map decides who reaches which
+ * project, so a typo must degrade to "no entry" (user behaves as unscoped, and
+ * the existing fail-closed `allowedUserIds` gate still applies) rather than to
+ * an accidental scope. Values that are not arrays are dropped whole; non-string
+ * elements inside an otherwise-valid array are dropped individually. An empty
+ * array SURVIVES — it is the deliberate "this user reaches nothing" lockout.
+ *
+ * Returns undefined when nothing usable was configured, so `isLaneAllowedForUser`
+ * can take its cheap "no ACL at all" path.
+ */
+function parseUserLanes(raw: unknown): Record<string, string[]> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(value)) continue;
+    out[String(key)] = value.filter((v): v is string => typeof v === "string").map((v) => v.trim());
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
  * Parse telegram.legacyBots defensively (matching the rest of parseSettings):
  * accept only entries where token and cwd are non-empty strings; label optional
  * string; allowedUserIds optional (coerced like the main list — string ids in
@@ -515,6 +582,15 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
     fallback: {
       model: typeof raw.fallback?.model === "string" ? raw.fallback.model.trim() : "",
       api: typeof raw.fallback?.api === "string" ? raw.fallback.api.trim() : "",
+      // Coerce non-strings away rather than trusting hand-edited JSON: a stray
+      // number here would reach the lane's --settings and make claude refuse to
+      // start, muting the lane far from the typo that caused it.
+      chain: Array.isArray(raw.fallback?.chain)
+        ? raw.fallback.chain
+            .filter((m: unknown): m is string => typeof m === "string")
+            .map((m: string) => m.trim())
+            .filter(Boolean)
+        : undefined,
     },
     agentic: parseAgenticConfig(raw.agentic),
     timezone: parsedTimezone,
@@ -537,6 +613,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
             .map((v: unknown) => Number(v))
             .filter((n: number) => Number.isFinite(n))
         : [],
+      userLanes: parseUserLanes(raw.telegram?.userLanes),
       groupDirectories:
         raw.telegram?.groupDirectories && typeof raw.telegram.groupDirectories === "object"
           ? Object.fromEntries(
@@ -581,6 +658,10 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
         : Array.isArray(raw.discord?.allowedUserIds)
           ? raw.discord.allowedUserIds.map(String)
           : [],
+      // No raw-source rescue needed here, unlike allowedUserIds above: these
+      // snowflakes are JSON *object keys*, which JSON.parse always hands back
+      // as strings — the 2^53 precision trap only bites unquoted array numbers.
+      userLanes: parseUserLanes(raw.discord?.userLanes),
       // Raw-source extraction preserves unquoted 64-bit snowflakes (#81); the
       // map(String) fallback covers in-memory test injection (no rawIds passed).
       listenChannels: (rawIds?.discordListenChannels.length ?? 0) > 0
@@ -639,6 +720,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
     memory: parseMemoryConfig(raw.memory),
     learning: parseLearningConfig(raw.learning),
     contextRelief: parseContextReliefConfig(raw.contextRelief),
+    forwarding: parseForwardingConfig(raw.forwarding),
     // Same shape as discord.channelDirectories, but boolean-valued: cwd -> strict.
     // Anything non-boolean is dropped rather than coerced — a typo'd value must
     // not silently opt a lane into losing its tools.
@@ -650,6 +732,20 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
               .map(([k, v]) => [String(k), v as boolean]),
           )
         : {},
+  };
+}
+
+function parseForwardingConfig(raw: any): ForwardingConfig {
+  const defaults: ForwardingConfig = { errorCooldownMs: 30 * 60_000 };
+  if (!raw || typeof raw !== "object") return { ...defaults };
+  const errorCooldownMs = Number(raw.errorCooldownMs);
+  return {
+    // 0 is a real setting here ("forward every failure, like before 2026-08-19"),
+    // so accept >= 0 rather than > 0.
+    errorCooldownMs:
+      Number.isFinite(errorCooldownMs) && errorCooldownMs >= 0
+        ? errorCooldownMs
+        : defaults.errorCooldownMs,
   };
 }
 

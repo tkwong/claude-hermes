@@ -34,7 +34,8 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markDeliveredAnsweredThrough, maxDeliveredSeq, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markDeliveredAnsweredThrough, maxDeliveredSeq, metaSource, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { mirrorMessage } from "../state/message-mirror";
 import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
@@ -198,6 +199,20 @@ export interface BrokerIpcOptions {
     /** True on the turn-final reply (the one that answers the inbox row). Lets the
      *  daemon stop the "typing…" indicator only when the turn is actually done. */
     final?: boolean;
+    /**
+     * Turn-final, but do NOT post: the lane answered its row with "nothing to
+     * report". The frame still comes through here — the daemon must bump the
+     * lane's activity clock and run the turn's teardown (stop typing, clear the
+     * status line) exactly as it would for a visible reply — and skip only the
+     * platform send. Never set on a non-final reply (see handleReply).
+     *
+     * Suppression lives at the platform layer rather than being an early return
+     * in this module so a silent ack rides the IDENTICAL row-closing path as a
+     * real one (reply-chain serialization, markAnsweredThrough, the widen call)
+     * and cannot drift from it. A platform impl that ignores the flag posts an
+     * extra message — noisy, but it never strands an unanswered row.
+     */
+    silent?: boolean;
   }) => Promise<void>;
   /**
    * Fired when an inbound is delivered to a live lane (the lane is now WORKING on
@@ -330,6 +345,14 @@ export interface BrokerIpcOptions {
    * row, must never be typed into the prompt as if it were the answer (#70).
    */
   tryRelayInbound?: (sessionKey: string, text: string, rowCreatedAt: number) => boolean;
+  /**
+   * Boot-wedge escape hatch: capture the lane's pane and, if it is frozen at an
+   * interactive selector, arm the relay and surface it (buttons/text). Returns
+   * true when something was surfaced. Called by the runner when `awaitDelivered`
+   * times out — the only signal a lane that wedged BEFORE its first hello emits.
+   * Optional; absent in unit tests and on the metered path.
+   */
+  surfacePrompt?: (sessionKey: string) => boolean;
   pingIntervalMs?: number;
   maxMissedPongs?: number;
   /** Grace for a socket to authenticate (send a valid hello) before it's reaped. */
@@ -364,6 +387,14 @@ export interface BrokerIpc {
   ): Promise<{ seq: number; inserted: boolean }>;
   /** Resolve once the shim acks delivery of `discordMsgId` (or times out). */
   awaitDelivered(sessionKey: string, discordMsgId: string, timeoutMs?: number): Promise<void>;
+  /**
+   * Surface an interactive prompt the lane is frozen at (boot trust dialog, an
+   * upsell menu) as channel buttons, arming the relay so the answer is typed back
+   * into the pane. Returns true when a prompt was surfaced — the caller should then
+   * stay quiet rather than emit the dry saved-ack, because the operator already has
+   * a clickable message. Never throws.
+   */
+  surfacePrompt(sessionKey: string): boolean;
   close(): Promise<void>;
   readonly sockPath: string;
 }
@@ -752,6 +783,11 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     // the row answered prematurely — the row stays replayable until the final
     // reply lands, so a mid-turn shim reconnect still re-delivers the prompt.
     const isFinal = msg.final === true;
+    // A scheduled duty with nothing to report closes its row without posting.
+    // Honoured on the FINAL reply only: a non-final frame carrying it is one the
+    // real shim never emits (it forces final:true for silent), and treating it as
+    // final would close a row mid-turn. Ignoring it just posts a progress note.
+    const silent = isFinal && msg.silent === true;
 
     if (rpcId === null) {
       logErr(`reply from ${sessionKey} missing rpcId; dropping`);
@@ -775,7 +811,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const run = prev.then(async () => {
       try {
         await withTimeout(
-          opts.onReply({ sessionKey, chatId, text, replyTo, files, final: isFinal }),
+          opts.onReply({ sessionKey, chatId, text, replyTo, files, final: isFinal, silent }),
           egressTimeoutMs,
           `onReply(${sessionKey})`,
         );
@@ -1679,6 +1715,25 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     // answered — do NOT re-ensure/re-push. The runner skips awaitDelivered
     // for inserted:false too, so there's no waiter to satisfy.
     if (!rec.inserted) return rec;
+    // Mirror into the lane's OWN searchable transcript. recall_memory reads
+    // state.db, not this inbox — without this the broker keeps a full history
+    // that the lane it belongs to cannot search. Past the dedupe gate, so a
+    // gateway-resume resend never doubles a row. Fire-and-forget: a mirror
+    // failure must never delay or fail ingest.
+    void mirrorMessage({
+      cwd: meta.cwd,
+      sessionKey,
+      source: metaSource(meta),
+      chatId: meta.chat_id,
+      threadId: meta.thread_id ?? null,
+      role: "user",
+      // The undecorated text — `content` carries the `[Discord from …]`
+      // scaffolding, which is noise in a recall snippet.
+      content: meta.raw ?? content,
+      origin: "inbox",
+      originId: String(rec.seq),
+      tsMs: Date.parse(meta.ts) || Date.now(),
+    });
     // 2. Ensure the lane exists (lazy cold-start). A failed spawn is logged
     //    but never thrown out of the lane (per-session isolation): the row is
     //    durable and replays once the shim eventually connects.
@@ -1697,6 +1752,15 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   // ---- broker -> runner API ----
   const ipc: BrokerIpc = {
     sendInbound: sendInboundImpl,
+
+    surfacePrompt(sessionKey) {
+      try {
+        return opts.surfacePrompt?.(sessionKey) ?? false;
+      } catch (e) {
+        logErr(`surfacePrompt(${sessionKey}) failed: ${String(e)}`);
+        return false;
+      }
+    },
 
     awaitDelivered(sessionKey, discordMsgId, timeoutMs = DEFAULT_DELIVER_TIMEOUT_MS) {
       return new Promise<void>((resolve, reject) => {

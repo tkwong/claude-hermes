@@ -1,0 +1,109 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+import { buildChildEnv, resetLaneApiAlertForTest } from "./runner";
+
+// Heartbeat / scheduled / compact runs are spawned by runner.ts, NOT by the
+// broker supervisor — so until 2026-08-20 they were the only thing on the box
+// still authenticating with the host's subscription OAuth. When that OAuth
+// expired the lanes carried on (they inject cliproxy at spawn) while every
+// heartbeat exited 1, flooding the channel with `error (exit 1): Unknown`.
+// These tests pin the precedence that makes both spawn paths agree.
+
+const LANE_API = { baseUrl: "https://proxy.example/api", keychainService: "hermes-cliproxy" };
+
+function reader(token: string | null) {
+  const calls: string[] = [];
+  return {
+    calls,
+    read: (service: string) => {
+      calls.push(service);
+      return token;
+    },
+  };
+}
+
+beforeEach(() => resetLaneApiAlertForTest());
+
+describe("buildChildEnv — laneApi (cliproxy) for non-lane spawns", () => {
+  test("applies the proxy base URL and keychain token", () => {
+    const r = reader("tok-abc");
+    const env = buildChildEnv({ HOME: "/h" }, "", "", { laneApi: LANE_API, readSecret: r.read });
+
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example/api");
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe("tok-abc");
+    // Both names — the CLI has read either depending on version, and
+    // broker/sessions.ts sets both for exactly the same reason.
+    expect(env.ANTHROPIC_API_KEY).toBe("tok-abc");
+    expect(r.calls).toEqual(["hermes-cliproxy"]);
+  });
+
+  test("preserves the rest of the base env", () => {
+    const env = buildChildEnv({ HOME: "/h", PATH: "/usr/bin" }, "", "", {
+      laneApi: LANE_API,
+      readSecret: reader("tok").read,
+    });
+    expect(env.HOME).toBe("/h");
+    expect(env.PATH).toBe("/usr/bin");
+  });
+
+  test("an explicit settings api wins — laneApi is not even read", () => {
+    const r = reader("tok-abc");
+    const env = buildChildEnv({}, "", "explicit-key", { laneApi: LANE_API, readSecret: r.read });
+
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe("explicit-key");
+    expect(env).not.toHaveProperty("ANTHROPIC_BASE_URL");
+    expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
+    expect(r.calls).toEqual([]);
+  });
+
+  test("an unreadable keychain falls back to host auth instead of breaking the run", () => {
+    const r = reader(null);
+    const env = buildChildEnv({ HOME: "/h" }, "", "", { laneApi: LANE_API, readSecret: r.read });
+
+    expect(env).not.toHaveProperty("ANTHROPIC_BASE_URL");
+    expect(env).not.toHaveProperty("ANTHROPIC_AUTH_TOKEN");
+    expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
+    expect(env.HOME).toBe("/h");
+    expect(r.calls).toEqual(["hermes-cliproxy"]);
+  });
+
+  test("no laneApi configured = pre-2026-08-20 behaviour, env untouched", () => {
+    const env = buildChildEnv({ HOME: "/h" }, "", "", { laneApi: null });
+    expect(env).toEqual({ HOME: "/h" });
+  });
+
+  test("omitting deps reads settings and must not throw when they aren't loaded", () => {
+    // getSettings() throws before loadSettings(); `claude-hermes send` and the
+    // unit suite both reach buildChildEnv that way.
+    expect(() => buildChildEnv({ HOME: "/h" }, "", "")).not.toThrow();
+  });
+});
+
+describe("buildChildEnv — GLM is a different provider, not a proxy target", () => {
+  test("glm keeps its own base URL and never spends the cliproxy token", () => {
+    const r = reader("tok-abc");
+    const env = buildChildEnv({}, "GLM", "", { laneApi: LANE_API, readSecret: r.read });
+
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://api.z.ai/api/anthropic");
+    expect(env.API_TIMEOUT_MS).toBe("3000000");
+    expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
+    expect(r.calls).toEqual([]);
+  });
+
+  test("glm with its own api key still gets that key", () => {
+    const env = buildChildEnv({}, "glm", "zai-key", { laneApi: LANE_API, readSecret: reader("tok").read });
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe("zai-key");
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://api.z.ai/api/anthropic");
+  });
+});
+
+describe("buildChildEnv — unchanged legacy behaviour", () => {
+  test("a plain model with an api key sets only the token", () => {
+    const env = buildChildEnv({ HOME: "/h" }, "sonnet", "sk-test", { laneApi: null });
+    expect(env).toEqual({ HOME: "/h", ANTHROPIC_AUTH_TOKEN: "sk-test" });
+  });
+
+  test("whitespace-only api is not a key", () => {
+    const env = buildChildEnv({ HOME: "/h" }, "", "   ", { laneApi: null });
+    expect(env).not.toHaveProperty("ANTHROPIC_AUTH_TOKEN");
+  });
+});
