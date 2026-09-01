@@ -14,6 +14,7 @@ import {
   buildSelectorButtons,
   clearChatRedirect,
   COMMAND_NOTICES,
+  daemonOwnsGuildChannel,
   disableButtonRows,
   makeStatusPoster,
   maybeRedirectThreadedTurn,
@@ -22,10 +23,14 @@ import {
   registerTriggeredChannel,
   routeRelayButtonClick,
   sendMessage,
+  selectMissedMessages,
   sendReaction,
   snowflakeAt,
+  snowflakeTime,
+  sweepChannelIds,
   threadTaskFrameLine,
   trackKnownThread,
+  discordLaneAcl,
 } from "./discord";
 
 // Task 8: makeStatusPoster — edit-in-place, debounced, clears on reply
@@ -815,6 +820,87 @@ describe("snowflakeAt — #18 backfill cursor", () => {
   });
 });
 
+// #40 gateway deaf-sweep: the two pure halves of "does Discord hold a message
+// this socket never delivered?" — the channel set to ask about, and the predicate
+// that turns a REST page into proof.
+describe("sweepChannelIds — #40 sweep coverage", () => {
+  const cfg = {
+    listenChannels: ["chan-a"],
+    channelDirectories: { "chan-b": "/tmp/b" },
+  };
+  const threads = [
+    ["thread-in-a", { parentId: "chan-a" }],
+    ["thread-elsewhere", { parentId: "chan-zzz" }],
+  ] as ReadonlyArray<readonly [string, { parentId: string }]>;
+
+  test("covers listen channels, directory channels and threads under watched parents", () => {
+    const ids = sweepChannelIds(cfg, threads);
+    expect([...ids].sort()).toEqual(["chan-a", "chan-b", "thread-in-a"]);
+  });
+
+  test("ignores threads whose parent isn't watched", () => {
+    expect(sweepChannelIds(cfg, threads).has("thread-elsewhere")).toBe(false);
+  });
+
+  test("includes verified DM channels — the gap that lost 2 DMs on 2026-09-01", () => {
+    expect(sweepChannelIds(cfg, threads, ["dm-1"]).has("dm-1")).toBe(true);
+  });
+
+  test("no config, no threads, no DMs → empty set (never sweeps blind)", () => {
+    expect(sweepChannelIds({ listenChannels: [] }, []).size).toBe(0);
+  });
+});
+
+describe("selectMissedMessages — #40 deaf-gateway predicate", () => {
+  type SweepMsg = Parameters<typeof selectMissedMessages>[0][number];
+  const NOW = 1781245321161;
+  const msg = (ageMs: number, authorId: string, bot = false): SweepMsg =>
+    ({
+      id: snowflakeAt(NOW - ageMs),
+      channel_id: "c",
+      author: { id: authorId, username: "u", discriminator: "0", bot },
+      content: "hi",
+      attachments: [],
+      mentions: [],
+      type: 0,
+    }) as SweepMsg;
+  const opts = { allowedUserIds: ["me"], now: NOW, minAgeMs: 60_000 };
+
+  test("keeps an old, undelivered, allowlisted message", () => {
+    expect(selectMissedMessages([msg(120_000, "me")], opts)).toHaveLength(1);
+  });
+
+  test("drops bots and non-allowlisted authors", () => {
+    const msgs = [msg(120_000, "me", true), msg(130_000, "someone-else")];
+    expect(selectMissedMessages(msgs, opts)).toHaveLength(0);
+  });
+
+  test("drops ids the gateway already delivered — no false 'deaf' verdict", () => {
+    const m = msg(120_000, "me");
+    expect(selectMissedMessages([m], { ...opts, delivered: new Set([m.id]) })).toHaveLength(0);
+  });
+
+  test("drops messages younger than minAgeMs — doesn't race a MESSAGE_CREATE in flight", () => {
+    expect(selectMissedMessages([msg(5_000, "me")], opts)).toHaveLength(0);
+  });
+
+  test("with no age floor (boot backfill) a fresh message still counts", () => {
+    expect(selectMissedMessages([msg(5_000, "me")], { ...opts, minAgeMs: 0 })).toHaveLength(1);
+  });
+
+  test("returns oldest first so replies keep the user's order", () => {
+    const [a, b, c] = [msg(300_000, "me"), msg(120_000, "me"), msg(200_000, "me")];
+    expect(selectMissedMessages([a, b, c], opts).map((m) => m.id)).toEqual([a.id, c.id, b.id]);
+  });
+});
+
+describe("snowflakeTime", () => {
+  test("inverts snowflakeAt", () => {
+    const ms = 1781245321161;
+    expect(snowflakeTime(snowflakeAt(ms))).toBe(ms);
+  });
+});
+
 // Task 3: buildSelectorButtons + disableButtonRows — pure helpers for the
 // button-based prompt relay (Discord component builder + disabler).
 describe("buildSelectorButtons", () => {
@@ -1043,6 +1129,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     laneTierCleared: ["effort", "`max` (daemon default)", false],
     laneTierBadValue: ["model", "gpt-9"],
     laneTierWriteFailed: ["effort", "EACCES"],
+    foreignChannel: ["mini"],
   };
   const rendered = (): string[] =>
     Object.entries(COMMAND_NOTICES).map(([name, v]) =>
@@ -1057,7 +1144,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
 
   test("every notice carries a Cantonese head and an English tail", () => {
     const notices = rendered();
-    expect(notices).toHaveLength(11);
+    expect(notices).toHaveLength(12);
     for (const notice of notices) {
       const sep = notice.indexOf(" / ");
       expect(sep).toBeGreaterThan(0);
@@ -1078,6 +1165,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(COMMAND_NOTICES.laneTierCleared("model", "x", true).startsWith("🎛️")).toBe(true);
     expect(COMMAND_NOTICES.laneTierBadValue("model", "x").startsWith("⚠️")).toBe(true);
     expect(COMMAND_NOTICES.laneTierWriteFailed("model", "x").startsWith("⚠️")).toBe(true);
+    expect(COMMAND_NOTICES.foreignChannel("mini").startsWith("🙅")).toBe(true);
   });
 
   // /model and /effort must say WHETHER the lane was recycled: the flags are
@@ -1093,3 +1181,164 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
   });
 });
 
+describe("discordLaneAcl — per-user lane ACL, gated on the resolved cwd", () => {
+  const originalCwd = process.cwd();
+  let tempDir: string;
+  let projA: string;
+  let projB: string;
+  let daemonCwd: string;
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-discord-acl-"));
+    projA = join(tempDir, "projA");
+    projB = join(tempDir, "projB");
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+    await mkdir(projA, { recursive: true });
+    await mkdir(projB, { recursive: true });
+    await writeFile(
+      join(tempDir, ".claude", "hermes", "settings.json"),
+      JSON.stringify({
+        discord: {
+          token: "fake-token",
+          allowedUserIds: [111222333],
+          channelDirectories: {
+            "chanA": projA,
+            "chanB": projB,
+            "chanGhost": join(tempDir, "nope-does-not-exist"),
+          },
+        },
+      }),
+    );
+    process.chdir(tempDir);
+    await reloadSettings();
+    // AFTER chdir: macOS tmpdir is a /var → /private/var symlink, so the daemon
+    // cwd fallback that resolveChannelCwd returns is the resolved form.
+    daemonCwd = process.cwd();
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    resetSettingsCacheForTest();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const OUTSIDER = "999888777";
+
+  test("(spec 1) a user with no entry is unscoped — every mapped channel stays open", () => {
+    const lanes = { [OUTSIDER]: [projA] };
+    expect(discordLaneAcl("chanA", "111222333", lanes).allowed).toBe(true);
+    expect(discordLaneAcl("chanB", "111222333", lanes).allowed).toBe(true);
+  });
+
+  test("no ACL configured at all → allowed, unchanged behaviour", () => {
+    expect(discordLaneAcl("chanB", OUTSIDER, undefined).allowed).toBe(true);
+  });
+
+  test("(spec 2) a scoped user reaches the channel that resolves onto their list", () => {
+    const out = discordLaneAcl("chanA", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.allowed).toBe(true);
+    expect(out.cwd).toBe(projA);
+  });
+
+  test("(spec 3) a scoped user is refused a channel that resolves elsewhere", () => {
+    const out = discordLaneAcl("chanB", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.allowed).toBe(false);
+    expect(out.cwd).toBe(projB);
+  });
+
+  test("(spec 6) an empty array is a total lockout, including unmapped channels", () => {
+    expect(discordLaneAcl("chanA", OUTSIDER, { [OUTSIDER]: [] }).allowed).toBe(false);
+    expect(discordLaneAcl("chanUnmapped", OUTSIDER, { [OUTSIDER]: [] }).allowed).toBe(false);
+  });
+
+  test("an UNMAPPED channel is gated on the daemon cwd — the lane that would actually run", () => {
+    // Scoping someone to projA must not hand them the daemon lane just because
+    // the channel they posted in has no mapping.
+    const out = discordLaneAcl("chanUnmapped", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.cwd).toBe(daemonCwd);
+    expect(out.allowed).toBe(false);
+  });
+
+  test("a mapped-but-MISSING dir is gated on the fallback, not the path on paper", () => {
+    // resolveChannelCwd falls back to the daemon cwd when the mapped dir does not
+    // exist. Checking the configured string instead would let a typo'd mapping
+    // authorise the daemon lane.
+    const ghost = join(tempDir, "nope-does-not-exist");
+    const out = discordLaneAcl("chanGhost", OUTSIDER, { [OUTSIDER]: [ghost] });
+    expect(out.cwd).toBe(daemonCwd);
+    expect(out.allowed).toBe(false);
+  });
+
+  test("an interaction with no channel_id falls back to the daemon cwd", () => {
+    // Slash commands can arrive without a channel. They must be gated, not waved
+    // through — and gated on the same cwd the handlers would act in.
+    expect(discordLaneAcl(undefined, OUTSIDER, { [OUTSIDER]: [projA] })).toEqual({
+      allowed: false,
+      cwd: daemonCwd,
+    });
+    expect(discordLaneAcl(undefined, OUTSIDER, { [OUTSIDER]: [daemonCwd] }).allowed).toBe(true);
+  });
+
+  test("returns the resolved cwd so the caller never resolves a second time", () => {
+    // #87: check and execute must agree. If the caller re-resolved, a settings
+    // hot-reload landing between the two could run in a cwd that was never checked.
+    const out = discordLaneAcl("chanA", OUTSIDER, { [OUTSIDER]: [projA] });
+    expect(out.cwd).toBe(projA);
+  });
+
+  test("a full 64-bit snowflake is matched exactly", () => {
+    const snowflake = "1539832651886895105";
+    expect(discordLaneAcl("chanA", snowflake, { [snowflake]: [projA] }).allowed).toBe(true);
+    expect(discordLaneAcl("chanB", snowflake, { [snowflake]: [projA] }).allowed).toBe(false);
+  });
+});
+
+// Two hermes daemons (Air + mini) share one guild and both register the SAME
+// global slash commands — Discord cannot scope a command to a channel, so the
+// picker shows both and the operator can invoke the wrong machine's copy.
+// Ordinary messages are gated by guildTriggerReason; interactions are not, and
+// resolveChannelCwd's unmapped fallback would quietly point the command at THIS
+// daemon's own lane. /peek then reports the wrong lane, and /reset, /recycle,
+// /model would MUTATE a lane unrelated to the channel the operator typed in.
+describe("daemonOwnsGuildChannel — refuse another machine's channel", () => {
+  const MAP = { "111": "/Users/b/Projects/a", "222": "/Users/b/Projects/b" };
+
+  test("owns a channel present in channelDirectories", () => {
+    expect(daemonOwnsGuildChannel("guild", "111", MAP)).toBe(true);
+  });
+
+  test("disowns a guild channel this daemon has no mapping for", () => {
+    expect(daemonOwnsGuildChannel("guild", "999", MAP)).toBe(false);
+  });
+
+  // A DM has no guild and legitimately runs in the daemon cwd, so the same
+  // "no mapping" state must NOT be read as someone else's channel.
+  test("a DM is always owned", () => {
+    expect(daemonOwnsGuildChannel(undefined, "999", MAP)).toBe(true);
+  });
+
+  test("an interaction with no channel is always owned", () => {
+    expect(daemonOwnsGuildChannel("guild", undefined, MAP)).toBe(true);
+  });
+
+  // A daemon booted without channelDirectories owns nothing in a guild; it can
+  // still serve DMs. Silently claiming every channel is the failure this guard
+  // exists to stop.
+  test("no channelDirectories at all disowns every guild channel", () => {
+    expect(daemonOwnsGuildChannel("guild", "111", undefined)).toBe(false);
+    expect(daemonOwnsGuildChannel("guild", "111", {})).toBe(false);
+    expect(daemonOwnsGuildChannel(undefined, "111", undefined)).toBe(true);
+  });
+
+  // The caller passes the PARENT id for a known thread, matching how
+  // resolveChannelCwd resolves it — a thread inherits its parent's mapping.
+  test("a thread resolved to its mapped parent is owned", () => {
+    expect(daemonOwnsGuildChannel("guild", "222", MAP)).toBe(true);
+  });
+
+  test("the notice names the machine so the operator can pick the other bot", () => {
+    const notice = COMMAND_NOTICES.foreignChannel("Benjamins-Mac-mini");
+    expect(notice).toContain("Benjamins-Mac-mini");
+    expect(notice).toContain("/");
+  });
+});

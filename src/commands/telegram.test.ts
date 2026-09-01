@@ -2015,3 +2015,277 @@ describe("telegram attachment lines — buildAttachmentLines", () => {
     expect(lines).toEqual(["Attachment (voice) saved locally: /tmp/v.oga"]);
   });
 });
+
+describe("per-user lane ACL — telegramMessageToInbound", () => {
+  let tempDir: string;
+  let projA: string;
+  let projB: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-acl-"));
+    projA = join(tempDir, "projA");
+    projB = join(tempDir, "projB");
+    await mkdir(projA, { recursive: true });
+    await mkdir(projB, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const msgFrom = (userId: number, chatId: number, type: "private" | "supergroup") => ({
+    message_id: 7,
+    chat: { id: chatId, type },
+    from: { id: userId, username: "u", first_name: "u" },
+    text: "hi",
+  });
+
+  test("(spec 1) an unscoped user is untouched — every mapped chat still resolves", () => {
+    // The whole point of fail-open-by-absence: naming ONE outsider must not
+    // quietly re-gate Benjamin, who has no entry.
+    const inbound = telegramMessageToInbound(msgFrom(42, -100, "supergroup"), {
+      groupDirectories: { "-100": projA },
+      allowedUserIds: [42, 777],
+      userLanes: { "777": [projB] },
+    });
+    expect(inbound?.cwd).toBe(projA);
+  });
+
+  test("(spec 2) a scoped user reaches a group that resolves onto their list", () => {
+    const inbound = telegramMessageToInbound(msgFrom(777, -100, "supergroup"), {
+      groupDirectories: { "-100": projA },
+      allowedUserIds: [777],
+      userLanes: { "777": [projA] },
+    });
+    expect(inbound?.cwd).toBe(projA);
+  });
+
+  test("(spec 3) a scoped user in a mapped group resolving elsewhere is dropped", () => {
+    // This is the hole the ACL closes: the user passes allowedUserIds, the group
+    // IS mapped, and before this gate the message would have run in projB.
+    const inbound = telegramMessageToInbound(msgFrom(777, -200, "supergroup"), {
+      groupDirectories: { "-200": projB },
+      allowedUserIds: [777],
+      userLanes: { "777": [projA] },
+    });
+    expect(inbound).toBeNull();
+  });
+
+  test("(spec 6) an empty array locks a user out of their own DM", () => {
+    const inbound = telegramMessageToInbound(msgFrom(777, 777, "private"), {
+      groupDirectories: {},
+      allowedUserIds: [777],
+      defaultCwd: projA,
+      userLanes: { "777": [] },
+    });
+    expect(inbound).toBeNull();
+  });
+
+  test("the gate runs on the RESOLVED cwd, so a legacy bot's defaultCwd is what is checked", () => {
+    // Same chat id, two gateways: on a legacy bot the DM resolves to defaultCwd.
+    // A chat-id-based ACL could not tell these apart.
+    const base = { groupDirectories: {}, allowedUserIds: [777], userLanes: { "777": [projA] } };
+    expect(telegramMessageToInbound(msgFrom(777, 777, "private"), { ...base, defaultCwd: projA })?.cwd).toBe(projA);
+    expect(telegramMessageToInbound(msgFrom(777, 777, "private"), { ...base, defaultCwd: projB })).toBeNull();
+  });
+
+  test("a MISSING mapped dir is gated on the fallback cwd, matching what would actually run", () => {
+    // #87 again: intake falls back to the daemon cwd for a missing dir. The ACL
+    // must check that fallback, not the path on paper — otherwise scoping a user
+    // to a typo'd dir would hand them the daemon lane.
+    const missing = join(tempDir, "nope-does-not-exist");
+    const inbound = telegramMessageToInbound(msgFrom(777, -300, "supergroup"), {
+      groupDirectories: { "-300": missing },
+      allowedUserIds: [777],
+      userLanes: { "777": [missing] },
+    });
+    expect(inbound).toBeNull();
+  });
+
+  test("no userLanes key at all → the config behaves exactly as before the ACL existed", () => {
+    const inbound = telegramMessageToInbound(msgFrom(777, -100, "supergroup"), {
+      groupDirectories: { "-100": projA },
+      allowedUserIds: [777],
+    });
+    expect(inbound?.cwd).toBe(projA);
+  });
+});
+
+describe("per-user lane ACL — propagation to legacy gateways + hot reload", () => {
+  test("legacy gateways inherit the MAIN userLanes map and its live provider", () => {
+    // Not per-bot, deliberately: a legacy gateway inherits groupDirectories, so
+    // without inheriting the ACL a scoped user could reach any mapped group just
+    // by DMing a different bot — the exact hole this closes.
+    const userLanes = { "777": ["/p/projA"] };
+    const provider = () => ({ "777": ["/p/projB"] });
+    const configs = buildLegacyGatewayConfigs(
+      {
+        allowedUserIds: [42],
+        groupDirectories: { "-100": "/p/mapped" },
+        userLanes,
+        legacyBots: [
+          { token: "tok-a", cwd: "/p/a" },
+          { token: "tok-b", cwd: "/p/b" },
+        ],
+      },
+      undefined,
+      undefined,
+      provider,
+    );
+    expect(configs.map((c) => c.userLanes)).toEqual([userLanes, userLanes]);
+    expect(configs.map((c) => c.liveUserLanes)).toEqual([provider, provider]);
+    expect(withLiveGroupSettings(configs[0]!).userLanes).toEqual({ "777": ["/p/projB"] });
+  });
+
+  test("withLiveGroupSettings TAKES an undefined provider result — deleting the block un-scopes live", () => {
+    // Unlike liveGroupDirectories, undefined is a real value here ("no ACL
+    // configured"). If it were skipped, removing someone's scope would need a
+    // daemon restart — which kills every live lane on the machine.
+    const out = withLiveGroupSettings({
+      token: "tok",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      userLanes: { "777": ["/p/a"] },
+      liveUserLanes: () => undefined,
+    });
+    expect(out.userLanes).toBeUndefined();
+  });
+
+  test("a THROWING provider keeps the captured map — a broken read must not widen access", () => {
+    const out = withLiveGroupSettings({
+      token: "tok",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      userLanes: { "777": ["/p/a"] },
+      liveUserLanes: () => {
+        throw new Error("settings.json is mid-write");
+      },
+    });
+    expect(out.userLanes).toEqual({ "777": ["/p/a"] });
+  });
+
+  test("no provider wired → the captured map is used (tests/embedders unaffected)", () => {
+    const base = {
+      token: "tok",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      userLanes: { "777": ["/p/a"] },
+    };
+    expect(withLiveGroupSettings(base)).toBe(base);
+  });
+});
+
+describe("per-user lane ACL — daemon commands are gated too", () => {
+  const originalFetch = globalThis.fetch;
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "hermes-tg-aclcmd-"));
+    await mkdir(join(tempDir, ".claude", "hermes"), { recursive: true });
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  function mockFetch(updates: unknown[], sent: Array<{ text?: string }>) {
+    let calls = 0;
+    return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.includes("/getMe")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { id: 999, username: "testbot", can_read_all_group_messages: false } }),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/getUpdates")) {
+        calls++;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ ok: true, result: updates }), {
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        process.emit("SIGINT");
+        return new Response(JSON.stringify({ ok: true, result: [] }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/sendMessage")) {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { text?: string }) : {};
+        sent.push({ text: body.text });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+  }
+
+  const cmdUpdate = (cmd: string) => [
+    {
+      update_id: 7100,
+      message: {
+        message_id: 96,
+        from: { id: 777, username: "outsider", first_name: "O" },
+        chat: { id: 777, type: "private" },
+        text: cmd,
+      },
+    },
+  ];
+
+  for (const cmd of ["/reset", "/status", "/peek"]) {
+    test(`${cmd} from an out-of-scope user never reaches the lane, and answers nothing`, async () => {
+      // /peek dumps the lane's tmux pane, /reset wipes its transcript — gating
+      // ordinary messages only would make the ACL a formality. Silent on purpose:
+      // any reply confirms the lane exists to someone not scoped to it.
+      const sent: Array<{ text?: string }> = [];
+      globalThis.fetch = mockFetch(cmdUpdate(cmd), sent) as typeof fetch;
+      const calls: string[] = [];
+      const config: TelegramGatewayConfig = {
+        token: "fake-token",
+        allowedUserIds: [777],
+        groupDirectories: {},
+        defaultCwd: tempDir,
+        userLanes: { "777": ["/p/somewhere-else"] },
+      };
+      await startTelegramGateway(
+        config,
+        async () => ({ seq: 1, inserted: true }),
+        undefined,
+        undefined,
+        tempDir,
+        async (sessionKey, command) => {
+          calls.push(`${sessionKey}:${command}`);
+          return "SHOULD-NOT-HAPPEN";
+        },
+      );
+      expect(calls).toEqual([]);
+      expect(sent).toEqual([]);
+    });
+  }
+
+  test("the same command from an IN-scope user still works (the gate is not a blanket off-switch)", async () => {
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = mockFetch(cmdUpdate("/reset"), sent) as typeof fetch;
+    const calls: string[] = [];
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [777],
+      groupDirectories: {},
+      defaultCwd: tempDir,
+      userLanes: { "777": [tempDir] },
+    };
+    await startTelegramGateway(
+      config,
+      async () => ({ seq: 1, inserted: true }),
+      undefined,
+      undefined,
+      tempDir,
+      async (sessionKey, command) => {
+        calls.push(`${sessionKey}:${command}`);
+        return "RESET-OK";
+      },
+    );
+    expect(calls).toEqual([`${workspaceKey(tempDir)}:/reset`]);
+  });
+});

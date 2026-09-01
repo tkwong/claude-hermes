@@ -579,3 +579,95 @@ test("lastAssistantTextMs: a text row with an unusable timestamp → null, not N
   expect(lastAssistantTextMs(noTs)).toBeNull();
   expect(lastAssistantTextMs(badTs)).toBeNull();
 });
+
+// ── 529 / upstream overload (2026-08-24, the #infra "Asset Management IB
+// Gateway" thread) ───────────────────────────────────────────────────────────
+// The pane below is the real rendering. Before this fix every pattern missed
+// it, so the lane read as WEDGED: the SLA skipped the hold branch and injected
+// an egress nudge into a lane that was 529ing, which 529'd again. 529 is the
+// upstream at capacity — a recycle cannot fix it, and the user should simply be
+// told to wait.
+const PANE_529 = [
+  "● API Error: Repeated 529 Overloaded errors. The API is at",
+  "  capacity —",
+  "  this is usually temporary. Try again in a moment. If it persists,",
+  "  check your inference gateway (cliproxy-twk.zeabur.app).",
+  "",
+  "✻ Sautéed for 37s",
+].join("\n");
+
+test("paneUpstreamBlock: the 2026-08-24 529 rendering → overload, so the SLA holds", () => {
+  const hit = paneUpstreamBlock(PANE_529);
+  expect(hit?.kind).toBe("overload");
+  expect(hit?.line).toContain("529");
+});
+
+test("paneUpstreamBlock: overloaded_error is an overload, not this account's quota", () => {
+  expect(paneUpstreamBlock("  ⎿  Error: overloaded_error\n❯ ")?.kind).toBe("overload");
+});
+
+test("paneUpstreamBlock: 529 mentioned on a NON-error line is still ignored", () => {
+  const pane = [
+    "  we were talking about how http 529 means overloaded errors",
+    "  and that the api is at capacity sometimes",
+    "❯ ",
+  ].join("\n");
+  expect(paneUpstreamBlock(pane)).toBeNull();
+});
+
+// ── paneUpstreamBlock tier 3: the unknown catch-all (2026-08-24) ─────────────
+// The two tiers above are a WHITELIST of wordings we have personally met, and
+// the 529 outage proved a whitelist is always one outage behind: an error nobody
+// had written a rule for read as "no block at all", so the SLA called the lane
+// wedged and recycled it — which cannot fix anything upstream. Tier 3 says: if
+// the lane's last visible act was an ERROR of any kind, treat it as blocked and
+// let the caller bound how long that guess is allowed to hold.
+
+test("paneUpstreamBlock: an error wording NO rule covers → unknown, with the raw line", () => {
+  const pane = [
+    "  ⏺ 執緊 supplier sync",
+    "  ⎿  API Error: 503 upstream_connect_error · gateway said no",
+    "❯ ",
+  ].join("\n");
+  const hit = paneUpstreamBlock(pane);
+  expect(hit?.kind).toBe("unknown");
+  // the whole line is carried so the channel can show the user what actually broke
+  expect(hit?.line).toContain("503 upstream_connect_error");
+});
+
+test("paneUpstreamBlock: a KNOWN kind higher in the tail beats an unknown lower down", () => {
+  // Both are visible; the 529 is the real diagnosis and earns the unbounded hold,
+  // so it must win even though the unclassified line is closer to the prompt.
+  const pane = [
+    "  ⎿  API Error: Repeated 529 Overloaded errors. The API is at capacity",
+    "  ⎿  Error: something we have never seen",
+    "❯ ",
+  ].join("\n");
+  expect(paneUpstreamBlock(pane)?.kind).toBe("overload");
+});
+
+test("paneUpstreamBlock: a plain TOOL error also reads as unknown — this is why the caller caps it", () => {
+  // Documented false positive, not a bug. A lane whose turn merely ended on a
+  // failed tool call looks identical to a lane killed by an upstream error, and
+  // that lane genuinely does want a recycle. sessions.ts bounds the unknown hold
+  // to unknownHoldMaxPokes for exactly this case; each poke is itself a re-ask,
+  // so a lane that CAN answer usually does before the cap is reached.
+  const pane = [
+    "  ⏺ Bash(bun test src)",
+    "  ⎿  Error: No such file or directory",
+    "❯ ",
+  ].join("\n");
+  expect(paneUpstreamBlock(pane)?.kind).toBe("unknown");
+});
+
+test("paneUpstreamBlock: prose that merely MENTIONS an error is still null", () => {
+  // The ERROR_SHAPED gate is the whole reason tier 3 is safe to have: without it
+  // every lane discussing an error would read as blocked, including this repo's
+  // own tests and the channel conversation that produced this feature.
+  const pane = [
+    "  ⏺ 個 error 係 upstream_connect_error,我加咗 rule",
+    "  ⏺ 跑晒 test,130 pass",
+    "❯ ",
+  ].join("\n");
+  expect(paneUpstreamBlock(pane)).toBeNull();
+});

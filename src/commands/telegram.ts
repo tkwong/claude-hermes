@@ -25,6 +25,7 @@ import { hermesDir, telegramInboxDir } from "../paths";
 import { transcribeAudioToText } from "../whisper";
 import { workspaceKey } from "../router/session-key";
 import { resolveGroupCwd } from "./telegram-egress";
+import { isLaneAllowedForUser, laneDenialReason, type UserLanes } from "../user-lanes";
 import type { InboxMeta } from "../broker/inbox";
 import { logMessage } from "../broker/inbox";
 import type { Database } from "bun:sqlite";
@@ -125,6 +126,14 @@ export interface TelegramGatewayConfig {
   token: string;
   /** User ids allowed to send messages; empty = fail-closed (reject all) */
   allowedUserIds: number[];
+  /**
+   * Per-user lane ACL (see src/user-lanes.ts). Checked AFTER allowedUserIds and
+   * against the RESOLVED cwd, so it narrows an already-allowed user rather than
+   * replacing the allowlist. Absent map / absent entry = unchanged behaviour.
+   * Inherited by every legacy gateway — that is what stops a scoped user from
+   * reaching a mapped group through a legacy bot.
+   */
+  userLanes?: UserLanes;
   /** chatId (as string, may be negative) → cwd mapping for group lanes */
   groupDirectories: Record<string, string>;
   /**
@@ -174,6 +183,14 @@ export interface TelegramGatewayConfig {
    * hot-reload rather than needing a daemon restart.
    */
   liveGroupRespondToAll?: () => Record<string, boolean>;
+  /**
+   * Live provider for `userLanes` — start.ts wires
+   * `() => getSettings().telegram.userLanes`. Same contract as the two above,
+   * and it matters more here than for either: revoking an outsider's access
+   * must not require a daemon restart, because a restart kills every live lane.
+   * Absent (tests, embedders) = the captured map.
+   */
+  liveUserLanes?: () => UserLanes | undefined;
 }
 
 /**
@@ -199,8 +216,10 @@ export function withLiveGroupSettings<
   T extends {
     groupDirectories: Record<string, string>;
     groupRespondToAll?: Record<string, boolean>;
+    userLanes?: UserLanes;
     liveGroupDirectories?: () => Record<string, string>;
     liveGroupRespondToAll?: () => Record<string, boolean>;
+    liveUserLanes?: () => UserLanes | undefined;
   },
 >(config: T): T {
   let out = config;
@@ -216,6 +235,19 @@ export function withLiveGroupSettings<
     try {
       const live = config.liveGroupRespondToAll();
       if (live) out = { ...out, groupRespondToAll: live };
+    } catch {
+      /* keep the captured map */
+    }
+  }
+  if (config.liveUserLanes) {
+    try {
+      // Unlike the two above, an `undefined` result is TAKEN, not skipped:
+      // undefined is the real "no ACL configured" state, so deleting the
+      // userLanes block from settings.json un-scopes on the next hot-reload
+      // instead of silently needing a restart (a restart kills every lane).
+      // A THROW still keeps the captured map — that is a broken provider, not
+      // a deliberate removal, and must not widen access by accident.
+      out = { ...out, userLanes: config.liveUserLanes() };
     } catch {
       /* keep the captured map */
     }
@@ -268,14 +300,21 @@ export function buildLegacyGatewayConfigs(
     groupDirectories?: Record<string, string>;
     respondToAllGroupMessages?: boolean;
     groupRespondToAll?: Record<string, boolean>;
+    userLanes?: UserLanes;
     legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[] }>;
   },
   liveGroupDirectories?: () => Record<string, string>,
   liveGroupRespondToAll?: () => Record<string, boolean>,
+  liveUserLanes?: () => UserLanes | undefined,
 ): TelegramGatewayConfig[] {
   return (tg.legacyBots ?? []).map((bot, index) => ({
     token: bot.token,
     allowedUserIds: bot.allowedUserIds?.length ? bot.allowedUserIds : tg.allowedUserIds,
+    // The main map, deliberately NOT per-bot: a legacy gateway inherits
+    // `groupDirectories` (below), so without inheriting the ACL too, a scoped
+    // user could reach any mapped group simply by talking to a legacy bot —
+    // the exact hole the ACL is meant to close.
+    userLanes: tg.userLanes,
     groupDirectories: tg.groupDirectories ?? {},
     respondToAllGroupMessages: tg.respondToAllGroupMessages,
     groupRespondToAll: tg.groupRespondToAll ?? {},
@@ -283,6 +322,7 @@ export function buildLegacyGatewayConfigs(
     offsetKey: bot.label ?? `legacy${index}`,
     liveGroupDirectories,
     liveGroupRespondToAll,
+    liveUserLanes,
   }));
 }
 
@@ -910,7 +950,10 @@ export async function buildAttachmentLines(
 
 export function telegramMessageToInbound(
   message: TelegramMessage,
-  config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories" | "defaultCwd">,
+  config: Pick<
+    TelegramGatewayConfig,
+    "allowedUserIds" | "groupDirectories" | "defaultCwd" | "userLanes"
+  >,
 ): {
   sessionKey: string;
   cwd: string;
@@ -958,6 +1001,17 @@ export function telegramMessageToInbound(
   // With defaultCwd (legacy bot), unmapped chats key on the bot's project cwd
   // — resolveInboundCwd is the one resolver for both cases.
   const cwd = resolveInboundCwd(chatIdStr, config);
+
+  // Per-user lane ACL. Runs HERE — after resolution, not on the chat id —
+  // because the cwd is the thing being protected: the same chat resolves
+  // differently on a legacy gateway (defaultCwd) than on the main one, and a
+  // legacy gateway inherits the main groupDirectories, so a chat-id gate would
+  // miss exactly the case this exists for. Absent entry = unscoped = unchanged.
+  if (!isLaneAllowedForUser(String(userId), cwd, config.userLanes)) {
+    console.error(`[Telegram] dropped message: ${laneDenialReason(String(userId), cwd)}`);
+    return null;
+  }
+
   const sessionKey = workspaceKey(cwd);
 
   const label = message.from?.username ?? String(userId);
@@ -1190,8 +1244,20 @@ export async function startTelegramGateway(
             // wired; otherwise fall back to the static "not supported" notice.
             // Key on the SAME lane the chat maps to (resolveGroupCwd — matches
             // both intake and egress) so /reset resets the RIGHT lane.
+            const cmdCwd = resolveInboundCwd(String(msg.chat.id), msgConfig);
+            // Same ACL as the inbound path. /reset, /status and /peek all ACT ON
+            // a lane — /peek literally dumps its tmux pane — so an ACL that only
+            // gated ordinary messages would be a half-measure. Dropped silently,
+            // exactly like an out-of-scope message: replying would confirm the
+            // lane exists to someone not scoped to it.
+            if (!isLaneAllowedForUser(String(fromId), cmdCwd, msgConfig.userLanes)) {
+              console.error(
+                `[Telegram] dropped daemon command: ${laneDenialReason(String(fromId), cmdCwd)}`,
+              );
+              continue;
+            }
             const cmd = extractTelegramCommand(getMessageText(msg)) ?? "";
-            const sessionKey = workspaceKey(resolveInboundCwd(String(msg.chat.id), msgConfig));
+            const sessionKey = workspaceKey(cmdCwd);
             // chatType + arg only exist here: extractTelegramCommand drops the
             // argument, and chat type never reaches the supervisor otherwise.
             const ctx = { chatType, arg: extractTelegramCommandArg(getMessageText(msg)) };

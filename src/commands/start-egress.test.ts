@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { egressTarget } from "./start-egress";
+import { egressTarget, replyEgressPlan } from "./start-egress";
 import {
   brokerTelegramSendTyping,
   brokerTelegramProgress,
@@ -59,5 +59,42 @@ describe("source-aware egress selection", () => {
   test("the once-dead Telegram helpers are importable (now live)", () => {
     expect(typeof brokerTelegramSendTyping).toBe("function");
     expect(typeof clearTelegramStatus).toBe("function");
+  });
+});
+
+// `silent` (2026/08/31) — a scheduled duty with nothing to report needs a way to
+// close its inbox row WITHOUT posting. Getting this half-right is the trap: skip
+// only the send and the turn's teardown still has to run, otherwise the lane
+// leaves a stuck "typing…" indicator and a stale progress status line behind —
+// louder than the bare ✅ the flag exists to remove. The plan below is what
+// start.ts's onReply follows, so the three columns can't drift apart.
+
+describe("replyEgressPlan", () => {
+  test("progress reply: no teardown, posts, logged", () => {
+    expect(replyEgressPlan({ final: false })).toEqual({ teardown: false, send: true, log: true });
+  });
+
+  test("ordinary final reply: teardown, posts, logged", () => {
+    expect(replyEgressPlan({ final: true })).toEqual({ teardown: true, send: true, log: true });
+  });
+
+  test("silent final reply: teardown still runs, but nothing is sent", () => {
+    expect(replyEgressPlan({ final: true, silent: true })).toEqual({
+      teardown: true,
+      send: false,
+      log: false,
+    });
+  });
+
+  test("silent final reply is NOT logged — the message log records sent replies only", () => {
+    expect(replyEgressPlan({ final: true, silent: true }).log).toBe(false);
+  });
+
+  test("silent on a non-final reply is ignored, matching the broker (ipc.ts)", () => {
+    expect(replyEgressPlan({ final: false, silent: true })).toEqual({
+      teardown: false,
+      send: true,
+      log: true,
+    });
   });
 });

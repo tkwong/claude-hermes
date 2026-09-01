@@ -575,3 +575,100 @@ describe("strictMcpConfig (context-floor item 1)", () => {
     expect((await config.reloadSettings()).strictMcpConfig).toEqual({});
   });
 });
+
+describe("userLanes (per-user lane ACL)", () => {
+  test("absent → undefined, which the predicate reads as 'nobody is scoped'", async () => {
+    await writeSettings(`{}`);
+    const s = await config.reloadSettings();
+    expect(s.telegram.userLanes).toBeUndefined();
+    expect(s.discord.userLanes).toBeUndefined();
+  });
+
+  test("parses on both surfaces, keyed by user id as a string", async () => {
+    await writeSettings(
+      `{"telegram": {"userLanes": {"777": ["/Users/b/Projects/kt-fund-2026"]}},
+        "discord": {"userLanes": {"1234567890123456789": ["/Users/b/Projects/shfh", "/Users/b/Projects/kt-fund-2026"]}}}`
+    );
+    const s = await config.reloadSettings();
+    expect(s.telegram.userLanes).toEqual({ "777": ["/Users/b/Projects/kt-fund-2026"] });
+    expect(s.discord.userLanes).toEqual({
+      "1234567890123456789": ["/Users/b/Projects/shfh", "/Users/b/Projects/kt-fund-2026"],
+    });
+  });
+
+  test("a 64-bit Discord snowflake key keeps every digit", async () => {
+    // The allowedUserIds raw-source rescue exists because unquoted array numbers
+    // lose precision past 2^53. Object KEYS never do — JSON.parse hands them back
+    // as strings — so this must survive without any rescue.
+    await writeSettings(`{"discord": {"userLanes": {"1539832651886895105": ["/a"]}}}`);
+    const s = await config.reloadSettings();
+    expect(Object.keys(s.discord.userLanes ?? {})).toEqual(["1539832651886895105"]);
+  });
+
+  test("(spec 5) a non-array value is dropped, not coerced — that user stays unscoped", async () => {
+    // Coercing "/a" into ["/a"] would invent a scope nobody wrote. Dropping it
+    // leaves the user exactly as they were before the typo.
+    await writeSettings(
+      `{"telegram": {"userLanes": {"777": "/Users/b/Projects/kt-fund-2026", "888": ["/ok"]}}}`
+    );
+    expect((await config.reloadSettings()).telegram.userLanes).toEqual({ "888": ["/ok"] });
+  });
+
+  test("non-string elements inside a good array are dropped individually", async () => {
+    await writeSettings(`{"telegram": {"userLanes": {"777": ["/a", 1, null, {"p": "/b"}, "  /c  "]}}}`);
+    expect((await config.reloadSettings()).telegram.userLanes).toEqual({ "777": ["/a", "/c"] });
+  });
+
+  test("(spec 6) an empty array SURVIVES parsing — it is a deliberate lockout", async () => {
+    // If parsing dropped it as "empty", the entry would vanish and the user would
+    // fall back to unscoped — turning a total lockout into total access.
+    await writeSettings(`{"telegram": {"userLanes": {"777": []}}}`);
+    expect((await config.reloadSettings()).telegram.userLanes).toEqual({ "777": [] });
+  });
+
+  test("a userLanes that is not an object at all falls back to undefined, no throw", async () => {
+    await writeSettings(`{"telegram": {"userLanes": "everyone"}, "discord": {"userLanes": ["/a"]}}`);
+    const s = await config.reloadSettings();
+    expect(s.telegram.userLanes).toBeUndefined();
+    expect(s.discord.userLanes).toBeUndefined();
+  });
+
+  test("a map whose every entry is malformed collapses to undefined, not {}", async () => {
+    // {} and undefined behave identically in the predicate, but undefined is the
+    // honest "nothing usable was configured" and is what the hot-reload log counts.
+    await writeSettings(`{"telegram": {"userLanes": {"777": "nope", "888": 5}}}`);
+    expect((await config.reloadSettings()).telegram.userLanes).toBeUndefined();
+  });
+});
+
+describe("fallback.chain (lane model fallback)", () => {
+  test("absent chain stays undefined — an unset chain must not become []", async () => {
+    // planLaneFallback() treats [] and undefined alike, but `undefined` is what
+    // says "never configured" when this is read back for a config dump.
+    await writeSettings(`{"fallback": {"model": "claude-sonnet-5", "api": ""}}`);
+    const s = await config.reloadSettings();
+    expect(s.fallback.chain).toBeUndefined();
+    expect(s.fallback.model).toBe("claude-sonnet-5");
+  });
+
+  test("real model ids survive in order, including non-Anthropic ones", async () => {
+    await writeSettings(`{"fallback": {"chain": ["claude-sonnet-5", "gpt-5.6-sol"]}}`);
+    expect((await config.reloadSettings()).fallback.chain).toEqual([
+      "claude-sonnet-5",
+      "gpt-5.6-sol",
+    ]);
+  });
+
+  test("non-strings and blanks are dropped, and entries are trimmed", async () => {
+    // This reaches the lane's --settings verbatim; a number in there makes claude
+    // refuse to start, muting the lane far from the typo that caused it.
+    await writeSettings(`{"fallback": {"chain": ["  claude-sonnet-5 ", 5, null, "", "  ", {}]}}`);
+    expect((await config.reloadSettings()).fallback.chain).toEqual(["claude-sonnet-5"]);
+  });
+
+  test("a non-array chain falls back to undefined rather than throwing", async () => {
+    await writeSettings(`{"fallback": {"chain": "claude-sonnet-5"}}`);
+    expect((await config.reloadSettings()).fallback.chain).toBeUndefined();
+  });
+});
+

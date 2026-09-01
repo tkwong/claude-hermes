@@ -74,7 +74,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         "`reply_to` to that message's id (the message_id attribute in the <channel> frame) — the " +
         "reaction lands on that message; remaining text is sent as a normal message (omit text " +
         "to react only). To QUOTE-REPLY a specific message, set `reply_to` to its message_id. " +
-        "To send file(s)/image(s) back, pass absolute paths in `files`.",
+        "To send file(s)/image(s) back, pass absolute paths in `files`. " +
+        "If the turn genuinely has NOTHING to say to the user — a scheduled check that found " +
+        "no change, a duty that was already done — set `silent:true`: it closes the prompt " +
+        "exactly like a normal final reply (so the watchdog never sees you as owing an answer) " +
+        "but posts nothing to the chat. Put the reason in `text`; it goes to the daemon log, " +
+        "not to the user. Use it INSTEAD of a bare '✅' filler message, and never as a way to " +
+        "dodge a question the user actually asked.",
       inputSchema: {
         type: "object",
         required: ["chat_id", "text"],
@@ -87,6 +93,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
               "True (default) if this is the LAST reply of the turn — closes the prompt (stops " +
               "typing, clears status, marks answered). Set false if you will send more replies for " +
               "this same message.",
+          },
+          silent: {
+            type: "boolean",
+            description:
+              "Close the turn WITHOUT posting anything (nothing-to-report acks). Implies final. " +
+              "`text` becomes the daemon-log reason, not a chat message. Do not use when the " +
+              "user asked something — they would see silence.",
           },
           reply_to: {
             type: "string",
@@ -482,6 +495,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     chat_id: string;
     text: string;
     final?: boolean;
+    silent?: boolean;
     reply_to?: string;
     files?: string[];
   };
@@ -491,7 +505,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     // the real answer; only the FINAL reply closes the prompt. We must NOT treat
     // an intermediate reply as turn-final, or it marks the row answered + clears
     // the status before the substantive answer and a crash in between loses it.
-    const isFinal = a.final !== false;
+    // "Nothing to report" ENDS the turn by definition, so a silent ack is always
+    // final — it never rides an intermediate frame.
+    const silent = a.silent === true;
+    const isFinal = silent || a.final !== false;
     // The inbound seq this reply answers. Only a FINAL reply carries the seq +
     // `final` flag so the broker marks the row answered exactly once; an
     // intermediate reply carries no seq + final:false so the row stays open and
@@ -506,7 +523,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       reply_to: a.reply_to,
       files: a.files,
       seq,
-      final: seq !== undefined,
+      // Normally final only when a seq resolved. A silent ack must be final even
+      // with NO seq: the broker honours `silent` on final frames only, so
+      // downgrading here would post the text instead of suppressing it. Its
+      // no-seq branch still closes the lane's oldest open row.
+      final: silent || seq !== undefined,
+      silent,
     });
     if (!ack.ok) {
       return {
@@ -515,7 +537,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       };
     }
     if (seq !== undefined) clearInboundSeqFor(a.chat_id);
-    return { content: [{ type: "text", text: ack.id }] };
+    // Don't echo the broker's "sent" for a reply that was deliberately not sent.
+    return { content: [{ type: "text", text: silent ? "silent-ack (nothing posted)" : ack.id }] };
   }
   // POC sink: append to a log file.
   appendFileSync(
@@ -892,6 +915,7 @@ function rpcReply(args: {
   files?: string[];
   seq?: number;
   final?: boolean;
+  silent?: boolean;
 }): Promise<ReplyAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<ReplyAck>((resolve) => {
@@ -914,6 +938,7 @@ function rpcReply(args: {
       files: args.files,
       seq: args.seq,
       final: args.final,
+      silent: args.silent,
     });
   });
 }

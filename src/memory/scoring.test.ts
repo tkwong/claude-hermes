@@ -411,8 +411,11 @@ describe("toFtsMatchQuery — FTS5 operator escaping (#58)", () => {
         `INSERT INTO messages (session_id, ts, role, content, importance) VALUES (?, ?, ?, ?, ?)`
       ).run(s.id, new Date().toISOString(), "user", "notes about broker-poc stabilization", 5);
 
-      // Raw query reproduces the bug: FTS5 reads `poc` as a column.
-      expect(() => messagesRepo.search(db, "broker-poc")).toThrow(/no such column/);
+      // This used to throw: FTS5 read `poc` as a column (#58). search() now
+      // retries an unparseable query as a literal phrase, so the crash is gone
+      // at the repo layer too — not only at the pre-escaped call site below.
+      const raw = messagesRepo.search(db, "broker-poc");
+      expect(raw.length).toBe(1);
 
       // The escaped query is safe AND still matches the row.
       const hits = messagesRepo.search(db, scoring.toFtsMatchQuery("broker-poc"));

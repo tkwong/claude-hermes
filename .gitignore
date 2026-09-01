@@ -2,3 +2,7 @@
 node_modules
 .codemachine
 runtime/
+
+# editor/agent snapshots — never part of the tree
+*.bak-*
+*.bak

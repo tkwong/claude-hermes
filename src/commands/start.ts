@@ -1,11 +1,13 @@
 import { mkdir, unlink, writeFile } from "fs/promises";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
 import { claudeDir, gatewayLockFile, projectClaudeSettingsFile, restartGuardFile, statuslineFile } from "../paths";
 import { createRestartGuard } from "../broker/restart-guard";
 import { claimGatewayLock, releaseGatewayLock } from "../broker/gateway-lock";
+import { readLaneOverride } from "../broker/lane-overrides";
+import { createForwardGate, type ForwardGate } from "./forward-cooldown";
 import {
   getSettings,
   type HeartbeatConfig,
@@ -32,12 +34,14 @@ import {
 import type { BrokerIpc } from "../broker/ipc";
 import type { InboxMeta, MessageSource } from "../broker/inbox";
 import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, logMessage } from "../broker/inbox";
-import { egressTarget } from "./start-egress";
+import { getKnownThreadInfo } from "./discord";
+import { egressTarget, replyEgressPlan } from "./start-egress";
 import { type StateData, writeState } from "../statusline";
 import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
 import { syncActiveSkills } from "../skills/bridge";
 import { getSharedDb } from "../state/shared-db";
+import { mirrorMessage } from "../state/message-mirror";
 import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
 import { toFtsMatchQuery } from "../memory/scoring";
@@ -184,12 +188,36 @@ interface ForwardDiscordResultOptions {
   sendToUser?: DiscordForwardSender | null;
   statusChannelId?: string;
   onError?: (message: string) => void;
+  /**
+   * Dedup gate for repeated failures. Omitted = no gating (every result is
+   * delivered), which is what the direct unit tests and the trigger path want.
+   */
+  gate?: ForwardGate | null;
 }
 
-function formatForwardedResult(label: string, result: CommandResult): string {
+/**
+ * Short machine name for forwarded-result labels. Each machine runs its own
+ * daemon and its own bot, and a heartbeat belongs to no channel or lane — so
+ * without this a failing heartbeat arrives as a bare `error (exit 1): Unknown`
+ * with nothing at all saying which host produced it. `.local` is macOS noise.
+ */
+const MACHINE_LABEL = hostname().replace(/\.local$/i, "");
+
+/**
+ * Suffix a forwarder label with the machine it ran on. Applied inside the
+ * daemon's forward helpers rather than at each call site so every caller —
+ * heartbeat, startup trigger, and scheduled jobs — is covered by construction.
+ * The suffix is constant per host, so it does not disturb the cooldown gate's
+ * label-based dedup key.
+ */
+export function machineTag(label: string): string {
+  return label ? `${label} @ ${MACHINE_LABEL}` : MACHINE_LABEL;
+}
+
+function formatForwardedResult(label: string, result: CommandResult, note = ""): string {
   return result.exitCode === 0
     ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
-    : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${result.stderr || "Unknown"}`;
+    : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${result.stderr || "Unknown"}${note}`;
 }
 
 export async function forwardDiscordResult({
@@ -200,18 +228,29 @@ export async function forwardDiscordResult({
   sendToUser,
   statusChannelId,
   onError,
-}: ForwardDiscordResultOptions): Promise<"channel" | "dm" | "skip"> {
-  const text = formatForwardedResult(label, result);
+  gate,
+}: ForwardDiscordResultOptions): Promise<"channel" | "dm" | "skip" | "suppressed"> {
   const trimmedChannelId = statusChannelId?.trim();
-  if (trimmedChannelId && sendToChannel) {
+  const hasChannel = Boolean(trimmedChannelId && sendToChannel);
+  const hasDm = Boolean(sendToUser) && allowedUserIds.length > 0;
+  // Resolve deliverability BEFORE consulting the gate: a result we were never
+  // going to send must not start (or extend) a cooldown streak, or the first
+  // alert after the channel comes back would be silently swallowed.
+  if (!hasChannel && !hasDm) return "skip";
+
+  const decision = gate?.evaluate("discord", label, result);
+  if (decision && !decision.send) return "suppressed";
+
+  const text = formatForwardedResult(label, result, decision?.note ?? "");
+  if (hasChannel) {
     try {
-      await sendToChannel(trimmedChannelId, text);
+      await sendToChannel!(trimmedChannelId!, text);
     } catch (err) {
       onError?.(`[Discord] Failed to forward to channel ${trimmedChannelId}: ${err}`);
     }
     return "channel";
   }
-  if (!sendToUser || allowedUserIds.length === 0) return "skip";
+  if (!sendToUser) return "skip";
   await Promise.all(
     allowedUserIds.map(async (userId) => {
       try {
@@ -629,6 +668,11 @@ export async function start(args: string[] = []) {
   // --- Mutable state ---
   let currentSettings: Settings = settings;
   let currentJobs: Job[] = jobs;
+  // Dedup gate shared by both forwarders. Streak state lives for the life of the
+  // daemon; a cooldown change in settings.json rebuilds it (below), which also
+  // clears the streaks so the next failure alerts immediately under the new window.
+  let forwardCooldownMs = currentSettings.forwarding?.errorCooldownMs ?? 30 * 60_000;
+  let forwardGate: ForwardGate = createForwardGate(forwardCooldownMs);
   let nextHeartbeatAt = 0;
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   const daemonStartedAt = Date.now();
@@ -992,9 +1036,18 @@ export async function start(args: string[] = []) {
     // #81: read streamChannels LIVE from currentSettings (which reloadSettings
     // keeps updated) so a settings change hot-reloads without a daemon restart —
     // the old `new Set([...])` was snapshotted once at bring-up and went stale.
-    const streamKeyFor = (chatId: string): boolean =>
-      (currentSettings.discord.streamChannels ?? []).includes(chatId) ||
-      (currentSettings.telegram.streamChannels ?? []).includes(chatId);
+    // A THREAD's chatId is the thread id, which can never be pre-listed in
+    // settings because it does not exist until the thread is created. Without a
+    // parent fallback the feed is armed for top-level channels ONLY, so every
+    // thread went dark for its whole turn — including the "Compacting
+    // conversation…" status parsePaneStatus already knows how to read.
+    const streamKeyFor = (chatId: string): boolean => {
+      const parentId = getKnownThreadInfo(chatId)?.parentId;
+      const ids = parentId ? [chatId, parentId] : [chatId];
+      const discordOn = currentSettings.discord.streamChannels ?? [];
+      const telegramOn = currentSettings.telegram.streamChannels ?? [];
+      return ids.some((id) => discordOn.includes(id) || telegramOn.includes(id));
+    };
     function disarmFeed(chatId: string): void {
       streamWatchers.get(chatId)?.stop();
       streamWatchers.delete(chatId);
@@ -1014,6 +1067,30 @@ export async function start(args: string[] = []) {
         pollMs: egressTarget(source) === "telegram" ? 5000 : 3000,
       }));
     }
+    // 2026-08-23 (#browser-pool): Claude Code asks "Is this a project you
+    // trust?" the first time it opens a cwd, and a no-TTY lane has nobody to
+    // answer it — the lane freezes at the menu and the connect-timeout
+    // watchdogs respawn straight back into the same dialog. Bypass-permissions
+    // does NOT cover it (verified). Mapping a cwd into channelDirectories /
+    // groupDirectories IS the operator's trust decision for that directory, so
+    // record it where Claude Code looks, BEFORE the first lane can spawn. Only
+    // mapped cwds — never a blanket open. Bounded + best-effort (it declines
+    // the lock and does nothing rather than clobber a concurrent writer), so it
+    // can never take down boot.
+    try {
+      const { seedTrustedProjects } = await import("../broker/trust-seed");
+      const res = await seedTrustedProjects(
+        [
+          ...Object.values(currentSettings.discord.channelDirectories ?? {}),
+          ...Object.values(currentSettings.telegram.groupDirectories ?? {}),
+        ],
+        { log: (m) => console.log(`[${ts()}] ${m}`) },
+      );
+      if (res.reason) console.log(`[${ts()}] trust-seed: no-op (${res.reason})`);
+    } catch (err) {
+      console.error(`[${ts()}] trust-seed failed (non-fatal): ${String(err)}`);
+    }
+
     const supervisor = createSessionSupervisor({
       sockPath,
       // Run lanes at the daemon's configured model/effort (e.g. opus / max). Without
@@ -1021,6 +1098,7 @@ export async function start(args: string[] = []) {
       // path got opus/max — broker lanes were quietly weaker.
       model: currentSettings.model,
       effort: currentSettings.effort,
+      fallbackChain: currentSettings.fallback?.chain,
       // cliproxy flip (2026-07-20): route lanes through the Anthropic-compatible
       // proxy when settings.laneApi is present (token keychain-read at spawn).
       // Spawn-time config — flipping needs a daemon restart, like model/effort.
@@ -1028,6 +1106,10 @@ export async function start(args: string[] = []) {
       // Context-floor item 1: cwd -> "spawn this lane with --strict-mcp-config".
       // Opt-in one cwd at a time; default {} leaves every lane exactly as it is.
       strictMcpConfig: currentSettings.strictMcpConfig,
+      // Per-cwd /model + /effort overrides (lane-overrides.json). Read on every
+      // spawn rather than snapshotted at boot, so the recycle that /model fires
+      // is enough to apply the change — no daemon restart.
+      laneOverrides: (cwd) => readLaneOverride(cwd),
       // Reap a lane after N min idle (config: discord.idleReapMinutes; 0 = off).
       // Safe to enable since #1: egress (reply/progress) bumps the activity clock
       // so a long-running turn isn't killed, only live lanes are reaped (breaker
@@ -1276,51 +1358,82 @@ export async function start(args: string[] = []) {
 
     const ipc = await startBrokerIpc({
       inboxDb,
-      onReply: async ({ sessionKey, chatId, text, replyTo, files, final }) => {
+      onReply: async ({ sessionKey, chatId, text, replyTo, files, final, silent }) => {
         // Egress = the lane is mid-turn, not idle — keep the idle-reap away (#1).
         // Bump activity for BOTH platforms BEFORE routing so a Telegram turn is
-        // protected from the reaper exactly like a Discord one.
+        // protected from the reaper exactly like a Discord one. A SILENT ack
+        // counts as egress too: the lane did work and answered its row, it just
+        // had nothing to post.
         supervisor.markActivity(sessionKey);
+        // Suppressing the send is only half of a silent ack — the turn is over,
+        // so its teardown still runs or the lane strands a "typing…" indicator
+        // and a stale status line, which is louder than the ✅ it replaces.
+        const plan = replyEgressPlan({ final, silent });
         const source = latestChatSource(inboxDb, sessionKey, chatId);
         // #65: disarm the activity feed on the FINAL reply for BOTH platforms.
         // This was Discord-branch-only, so a Telegram stream chat's watcher kept
         // capture-pane-polling forever and its stale feed message never cleared.
         // disarmFeed/feedClear are source-aware via feedMsg's stored source.
-        if (final) disarmFeed(chatId);
+        if (plan.teardown) disarmFeed(chatId);
         if (egressTarget(source) === "telegram") {
-          if (final) clearTelegramStatus(chatId);
+          if (plan.teardown) clearTelegramStatus(chatId);
           try {
-            await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
+            if (plan.send) await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
           } finally {
-            if (final) stopTyping(chatId);
+            if (plan.teardown) stopTyping(chatId);
           }
         } else {
           // Turn done → remove the live status message BEFORE posting the answer.
-          if (final) {
+          if (plan.teardown) {
             clearBrokerStatus(chatId);
             void statusPoster.clearFor(chatId).catch(() => {});
           }
           try {
-            await brokerReply(sessionKey, chatId, text, replyTo, files);
+            if (plan.send) await brokerReply(sessionKey, chatId, text, replyTo, files);
           } finally {
-            if (final) {
+            if (plan.teardown) {
               stopTyping(chatId);
               clearChatRedirect(chatId);
             }
           }
+        }
+        if (!plan.log) {
+          // Nothing was sent, so nothing goes in the message log / recall mirror
+          // (their contract is "successful send only"). One daemon.log line keeps
+          // the turn auditable — the row DID close here, silently and on purpose.
+          console.log(
+            `[${ts()}] [broker] [silent-ack] ${sessionKey} chat=${chatId} ${text.slice(0, 120)}`,
+          );
+          return;
         }
         // Outbound side of the recall log (mirrors the inbound logMessage). Only
         // reached after a SUCCESSFUL send — a throw above skips it so the log
         // never records a reply that didn't land. Best-effort: a log failure must
         // not turn a delivered reply into a failed egress (the lane already sent).
         try {
-          logMessage(inboxDb, {
+          const sentAt = Date.now();
+          const logId = logMessage(inboxDb, {
             source,
             chatId,
             sessionKey,
             direction: "out",
             content: text,
-            ts: Date.now(),
+            ts: sentAt,
+          });
+          // Mirror into the lane's own searchable transcript. recall_memory
+          // reads state.db, not this log, so without this a lane cannot search
+          // its own replies. A lane we can no longer resolve a cwd for is
+          // skipped, NOT written to the daemon's DB (see mirrorMessage).
+          void mirrorMessage({
+            cwd: supervisor.get(sessionKey)?.cwd,
+            sessionKey,
+            source,
+            chatId,
+            role: "assistant",
+            content: text,
+            origin: "message_log",
+            originId: String(logId),
+            tsMs: sentAt,
           });
         } catch (err) {
           console.error(`[${ts()}] [broker] out-log failed for ${sessionKey}: ${String(err)}`);
@@ -1431,6 +1544,7 @@ export async function start(args: string[] = []) {
       markDisconnect: (sessionKey) => supervisor.markDisconnect(sessionKey),
       laneState: (sessionKey) => supervisor.get(sessionKey)?.state,
       tryRelayInbound: (sessionKey, text) => supervisor.tryRelayInbound(sessionKey, text),
+      surfacePrompt: (sessionKey) => supervisor.surfaceInteractivePrompt(sessionKey),
     });
 
     brokerIpc = ipc;
@@ -1463,6 +1577,13 @@ export async function start(args: string[] = []) {
       // "reply to every message" must not need a restart either (a restart
       // kills every live lane), so ingress reads this map live per message.
       const tgLiveGroupRespondToAll = () => getSettings().telegram.groupRespondToAll ?? {};
+      // Per-user lane ACL, live for the same reason and then some: revoking an
+      // outsider's access must land on the next 30s hot-reload, because the
+      // alternative — a daemon restart — kills every live lane on the machine.
+      // No `?? {}` here: undefined is the meaningful "no ACL configured" state
+      // (see withLiveGroupSettings), and {} would read as an empty-but-present
+      // map that still means "unscoped" but hides the distinction.
+      const tgLiveUserLanes = () => getSettings().telegram.userLanes;
       // #90: real daemon-command execution on Telegram — /reset resets the
       // lane (was only a "not supported" notice), /status reports lane state,
       // /compact stays a notice (broker lanes don't use the metered compact
@@ -1506,6 +1627,8 @@ export async function start(args: string[] = []) {
               respondToAllGroupMessages: tg.respondToAllGroupMessages,
               groupRespondToAll: tg.groupRespondToAll ?? {},
               liveGroupRespondToAll: tgLiveGroupRespondToAll,
+              userLanes: tg.userLanes,
+              liveUserLanes: tgLiveUserLanes,
             },
             (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
             (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
@@ -1527,7 +1650,7 @@ export async function start(args: string[] = []) {
           // token 401s inside that gateway's own poll loop and never blocks the
           // main or sibling gateways. Deleting telegram.legacyBots from
           // settings removes this whole path on the next restart.
-          buildLegacyGatewayConfigs(tg, tgLiveGroupDirs, tgLiveGroupRespondToAll).forEach((legacyCfg) => {
+          buildLegacyGatewayConfigs(tg, tgLiveGroupDirs, tgLiveGroupRespondToAll, tgLiveUserLanes).forEach((legacyCfg) => {
             const label = legacyCfg.offsetKey ?? "legacy";
             // Same #79 per-token lock as the main gateway — a second
             // same-machine daemon must not double-poll a legacy token.
@@ -1684,11 +1807,15 @@ export async function start(args: string[] = []) {
     label: string,
     result: { exitCode: number; stdout: string; stderr: string },
   ) {
+    // Deliverability first, then the gate — see forwardDiscordResult.
     if (!telegramSend || currentSettings.telegram.allowedUserIds.length === 0) return;
+    const tagged = machineTag(label);
+    const decision = forwardGate.evaluate("telegram", tagged, result);
+    if (!decision.send) return;
     const text =
       result.exitCode === 0
-        ? `${label ? `[${label}]\n` : ""}${result.stdout || "(empty)"}`
-        : `${label ? `[${label}] ` : ""}error (exit ${result.exitCode}): ${result.stderr || "Unknown"}`;
+        ? `${tagged ? `[${tagged}]\n` : ""}${result.stdout || "(empty)"}`
+        : `${tagged ? `[${tagged}] ` : ""}error (exit ${result.exitCode}): ${result.stderr || "Unknown"}${decision.note}`;
     for (const userId of currentSettings.telegram.allowedUserIds) {
       telegramSend(userId, text).catch((err) =>
         console.error(`[Telegram] Failed to forward to ${userId}: ${err}`),
@@ -1702,12 +1829,13 @@ export async function start(args: string[] = []) {
   ) {
     void forwardDiscordResult({
       allowedUserIds: currentSettings.discord.allowedUserIds,
-      label,
+      label: machineTag(label),
       result,
       sendToChannel: discordSendToChannel,
       sendToUser: discordSendToUser,
       statusChannelId: currentSettings.discord.statusChannelId,
       onError: (message) => console.error(message),
+      gate: forwardGate,
     });
   }
 
@@ -1762,10 +1890,10 @@ export async function start(args: string[] = []) {
           // updates always forward — they exist precisely to be seen.
           const isRoutine = r.stdout.trim().startsWith("HEARTBEAT_OK");
           if (!isRoutine || currentSettings.heartbeat.forwardToTelegram) {
-            forwardToTelegram("", r);
+            forwardToTelegram("heartbeat", r);
           }
           if (!isRoutine || currentSettings.heartbeat.forwardToDiscord) {
-            forwardToDiscord("", r);
+            forwardToDiscord("heartbeat", r);
           }
         });
       nextHeartbeatAt = nextAllowedHeartbeatAt(
@@ -1789,8 +1917,8 @@ export async function start(args: string[] = []) {
     const triggerPrompt = hasPromptFlag ? payload : "Wake up, my friend!";
     const triggerResult = await run("trigger", triggerPrompt);
     console.log(triggerResult.stdout);
-    if (telegramFlag) forwardToTelegram("", triggerResult);
-    if (discordFlag) forwardToDiscord("", triggerResult);
+    if (telegramFlag) forwardToTelegram("trigger", triggerResult);
+    if (discordFlag) forwardToDiscord("trigger", triggerResult);
     if (triggerResult.exitCode !== 0) {
       console.error(
         `[${ts()}] Startup trigger failed (exit ${triggerResult.exitCode}). Daemon will continue running.`,
@@ -1876,8 +2004,64 @@ export async function start(args: string[] = []) {
         console.log(`[${ts()}] Telegram groupDirectories changed → effective immediately (no restart)`);
       }
 
+      // A newly-mapped cwd is a newly-trusted cwd: re-seed so the first lane
+      // launched there does not hit the trust dialog (see the boot seed). Gated
+      // on an actual map change — this loop runs every 30s.
+      if (
+        JSON.stringify(newSettings.discord.channelDirectories ?? {}) !==
+          JSON.stringify(currentSettings.discord.channelDirectories ?? {}) ||
+        JSON.stringify(newSettings.telegram.groupDirectories ?? {}) !==
+          JSON.stringify(currentSettings.telegram.groupDirectories ?? {})
+      ) {
+        try {
+          const { seedTrustedProjects } = await import("../broker/trust-seed");
+          await seedTrustedProjects(
+            [
+              ...Object.values(newSettings.discord.channelDirectories ?? {}),
+              ...Object.values(newSettings.telegram.groupDirectories ?? {}),
+            ],
+            { log: (m) => console.log(`[${ts()}] ${m}`) },
+          );
+        } catch (err) {
+          console.error(`[${ts()}] trust-seed (reload) failed (non-fatal): ${String(err)}`);
+        }
+      }
+
+      // Per-user lane ACL changed → log it on BOTH platforms. This is an access
+      // control edit, so "did it take effect?" must be answerable from the log
+      // rather than by testing with a real outsider. Both are live: Telegram via
+      // the liveUserLanes provider, Discord because handleMessageCreate /
+      // handleInteractionCreate re-read getSettings() per event.
+      if (
+        JSON.stringify(newSettings.telegram.userLanes ?? null) !==
+        JSON.stringify(currentSettings.telegram.userLanes ?? null)
+      ) {
+        const n = Object.keys(newSettings.telegram.userLanes ?? {}).length;
+        console.log(
+          `[${ts()}] Telegram userLanes changed → ${n} scoped user(s), effective immediately (no restart)`,
+        );
+      }
+      if (
+        JSON.stringify(newSettings.discord.userLanes ?? null) !==
+        JSON.stringify(currentSettings.discord.userLanes ?? null)
+      ) {
+        const n = Object.keys(newSettings.discord.userLanes ?? {}).length;
+        console.log(
+          `[${ts()}] Discord userLanes changed → ${n} scoped user(s), effective immediately (no restart)`,
+        );
+      }
+
       if (secChanged) {
         console.log(`[${ts()}] Security level changed → ${newSettings.security.level}`);
+      }
+
+      const newForwardCooldownMs = newSettings.forwarding?.errorCooldownMs ?? 30 * 60_000;
+      if (newForwardCooldownMs !== forwardCooldownMs) {
+        forwardCooldownMs = newForwardCooldownMs;
+        forwardGate = createForwardGate(forwardCooldownMs);
+        console.log(
+          `[${ts()}] Forward error cooldown → ${forwardCooldownMs === 0 ? "disabled (every failure forwards)" : `${Math.round(forwardCooldownMs / 60_000)}m`}`,
+        );
       }
 
       if (hbChanged) {
