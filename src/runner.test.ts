@@ -53,6 +53,7 @@ afterAll(async () => {
   delete process.env.HERMES_FAKE_SESSION_ID;
   delete process.env.HERMES_FAKE_RATE_LIMIT;
   delete process.env.HERMES_FAKE_EXIT;
+  delete process.env.HERMES_FAKE_STDERR;
   await rmWithRetry(tmpProj);
 });
 
@@ -64,6 +65,7 @@ afterEach(async () => {
   delete process.env.HERMES_FAKE_SESSION_ID;
   delete process.env.HERMES_FAKE_RATE_LIMIT;
   delete process.env.HERMES_FAKE_EXIT;
+  delete process.env.HERMES_FAKE_STDERR;
   // Force a fresh global session for the next test's "new session" assertions.
   await sessions.resetSession();
 });
@@ -204,6 +206,81 @@ describe("runner thread sessions", () => {
     expect(a?.sessionId).toBe("thread-session-A");
     expect(b?.sessionId).toBe("thread-session-B");
     expect(a?.sessionId).not.toBe(b?.sessionId);
+  });
+});
+
+/**
+ * Regression for the 2026-08-19 Discord alert flood.
+ *
+ * A `sessions` row and its transcript file have independent lifetimes — session
+ * ids do not sync across machines, and Claude Code prunes old transcripts — so a
+ * row can outlive its transcript. `--resume` then exits 1 forever and the
+ * forwarder reproduced one `error (exit 1): …` per heartbeat interval, on three
+ * servers at once. Clearing the row on claude's own verdict ends it after one.
+ */
+describe("stale-session self-heal", () => {
+  const STALE_MARKER = (id: string) => `No conversation found with session ID: ${id}`;
+
+  test("clears the session when claude cannot load the resumed transcript", async () => {
+    await sessions.createSession("orphaned-session-id");
+    process.env.HERMES_FAKE_EXIT = "1";
+    process.env.HERMES_FAKE_STDERR = STALE_MARKER("orphaned-session-id");
+
+    const result = await runner.run("job", "do the thing");
+    expect(result.exitCode).toBe(1);
+
+    // Cleared -> the next run cold-starts and succeeds, so the failure (and its
+    // alert) happens exactly once instead of on every interval.
+    expect(await sessions.getSession()).toBeNull();
+
+    delete process.env.HERMES_FAKE_EXIT;
+    delete process.env.HERMES_FAKE_STDERR;
+    process.env.HERMES_FAKE_SESSION_ID = "recovered-session-id";
+    const next = await runner.run("job", "do the thing");
+    expect(next.exitCode).toBe(0);
+    expect((await sessions.peekSession())?.sessionId).toBe("recovered-session-id");
+  });
+
+  test("does NOT clear the session for an unrelated failure", async () => {
+    // Scoping guard: a transient error (network, rate limit, a bad prompt) must
+    // not cost the user their conversation state.
+    await sessions.createSession("healthy-session-id");
+    process.env.HERMES_FAKE_EXIT = "1";
+    process.env.HERMES_FAKE_STDERR = "Error: connect ECONNREFUSED 127.0.0.1:443";
+
+    const result = await runner.run("job", "do the thing");
+    expect(result.exitCode).toBe(1);
+    expect((await sessions.peekSession())?.sessionId).toBe("healthy-session-id");
+  });
+
+  test("does NOT clear anything when the run was already a fresh session", async () => {
+    // No row to resume -> isNew, so there is nothing stale to blame. Guards
+    // against clearing the session a *failed first run* just created.
+    await sessions.resetSession();
+    process.env.HERMES_FAKE_EXIT = "1";
+    process.env.HERMES_FAKE_STDERR = STALE_MARKER("whatever-id");
+
+    const result = await runner.run("job", "do the thing");
+    expect(result.exitCode).toBe(1);
+  });
+
+  test("clears the THREAD session, not the workspace one, for a thread run", async () => {
+    const sessionMgr = await import("./sessionManager");
+    process.env.HERMES_FAKE_SESSION_ID = "thread-stale-session";
+    expect((await runner.run("t-stale", "hi", "thread-stale")).exitCode).toBe(0);
+    expect((await sessionMgr.peekThreadSession("cli", "thread-stale"))?.sessionId).toBe(
+      "thread-stale-session",
+    );
+
+    await sessions.createSession("workspace-session-must-survive");
+    delete process.env.HERMES_FAKE_SESSION_ID;
+    process.env.HERMES_FAKE_EXIT = "1";
+    process.env.HERMES_FAKE_STDERR = STALE_MARKER("thread-stale-session");
+
+    const result = await runner.run("t-stale", "hi", "thread-stale");
+    expect(result.exitCode).toBe(1);
+    expect(await sessionMgr.peekThreadSession("cli", "thread-stale")).toBeNull();
+    expect((await sessions.peekSession())?.sessionId).toBe("workspace-session-must-survive");
   });
 });
 

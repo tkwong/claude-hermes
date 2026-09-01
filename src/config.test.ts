@@ -575,3 +575,34 @@ describe("strictMcpConfig (context-floor item 1)", () => {
     expect((await config.reloadSettings()).strictMcpConfig).toEqual({});
   });
 });
+
+describe("fallback.chain (lane model fallback)", () => {
+  test("absent chain stays undefined — an unset chain must not become []", async () => {
+    // planLaneFallback() treats [] and undefined alike, but `undefined` is what
+    // says "never configured" when this is read back for a config dump.
+    await writeSettings(`{"fallback": {"model": "claude-sonnet-5", "api": ""}}`);
+    const s = await config.reloadSettings();
+    expect(s.fallback.chain).toBeUndefined();
+    expect(s.fallback.model).toBe("claude-sonnet-5");
+  });
+
+  test("real model ids survive in order, including non-Anthropic ones", async () => {
+    await writeSettings(`{"fallback": {"chain": ["claude-sonnet-5", "gpt-5.6-sol"]}}`);
+    expect((await config.reloadSettings()).fallback.chain).toEqual([
+      "claude-sonnet-5",
+      "gpt-5.6-sol",
+    ]);
+  });
+
+  test("non-strings and blanks are dropped, and entries are trimmed", async () => {
+    // This reaches the lane's --settings verbatim; a number in there makes claude
+    // refuse to start, muting the lane far from the typo that caused it.
+    await writeSettings(`{"fallback": {"chain": ["  claude-sonnet-5 ", 5, null, "", "  ", {}]}}`);
+    expect((await config.reloadSettings()).fallback.chain).toEqual(["claude-sonnet-5"]);
+  });
+
+  test("a non-array chain falls back to undefined rather than throwing", async () => {
+    await writeSettings(`{"fallback": {"chain": "claude-sonnet-5"}}`);
+    expect((await config.reloadSettings()).fallback.chain).toBeUndefined();
+  });
+});

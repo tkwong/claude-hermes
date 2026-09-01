@@ -62,6 +62,7 @@ const DEFAULT_SETTINGS: Settings = {
   memory: { dreamCron: false, dreamIntervalHours: 24, dreamAgeDays: 7 },
   learning: { captureCandidateSkills: true },
   contextRelief: { enabled: true, idleMs: 3 * 60 * 60_000, contextPct: 65, minGapMs: 24 * 60 * 60_000, thrashAlert: true, thrashResetMs: 10 * 60_000 },
+  forwarding: { errorCooldownMs: 30 * 60_000 },
   strictMcpConfig: {},
 };
 
@@ -172,6 +173,15 @@ export interface DiscordConfig {
    */
   connectTimeoutSeconds?: number;
   /**
+   * Gateway deaf-sweep (#40): every N minutes, ask the REST API whether a
+   * watched channel/DM holds an allowlisted message the gateway never
+   * dispatched. A one-way-deaf socket — heartbeating, ACKing, still able to
+   * POST — looks perfectly healthy to every local signal, so REST-vs-delivered
+   * is the only proof. A hit is recovered AND forces a fresh IDENTIFY.
+   * Default 10; 0 disables.
+   */
+  gatewaySweepMinutes?: number;
+  /**
    * Post-final ⏳ working indicator (spec 2026-07-19): when a broker lane replies
    * final and keeps working autonomously, post ONE edit-in-place ⏳ status to the
    * channel (cleared when the work stops or the next turn starts). Default true —
@@ -252,6 +262,12 @@ export interface Settings {
    */
   contextRelief?: ContextReliefConfig;
   /**
+   * Heartbeat / scheduled-job result forwarding to Discord + Telegram. Optional
+   * in the type so legacy fixtures stay typecheck-green; always populated at
+   * runtime by `parseSettings`.
+   */
+  forwarding?: ForwardingConfig;
+  /**
    * Per-lane MCP diet (context-floor item 1). Key = the lane's cwd (absolute
    * path, exactly as it appears in `channelDirectories` / `groupDirectories`);
    * value = opt this lane into `--strict-mcp-config`. Default {} — NOBODY is
@@ -269,6 +285,18 @@ export interface Settings {
    * the other ~50 tools stay out of the context floor.
    */
   strictMcpConfig?: Record<string, boolean>;
+}
+
+export interface ForwardingConfig {
+  /**
+   * Suppress an IDENTICAL forwarded failure (same label + first stderr line) for
+   * this long. The first failure of a streak always goes out immediately, and
+   * each time the window lapses one more alert goes out annotated with how many
+   * were swallowed — so a permanently-broken heartbeat costs 2 messages an hour
+   * instead of one per interval forever. Successful runs are never gated.
+   * 0 disables the gate (pre-2026-08-19 behaviour). Default 30min.
+   */
+  errorCooldownMs: number;
 }
 
 export interface ContextReliefConfig {
@@ -362,6 +390,16 @@ export interface AgenticConfig {
 export interface ModelConfig {
   model: string;
   api: string;
+  /**
+   * Lane-level fallback chain, tried in order when the primary model is
+   * overloaded or unavailable. Written with REAL model ids — including
+   * non-Anthropic ones served by `laneApi` (e.g. `["claude-sonnet-5",
+   * "gpt-5.6-sol"]`) — and translated at spawn time by `planLaneFallback()`
+   * into the `fallbackModel` / `modelOverrides` pair Claude Code understands.
+   * Only read from `settings.fallback`; unset = lanes hold on an upstream block
+   * exactly as before. Spawn-time config, so a recycle applies it.
+   */
+  chain?: string[];
 }
 
 export interface SttConfig {
@@ -515,6 +553,15 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
     fallback: {
       model: typeof raw.fallback?.model === "string" ? raw.fallback.model.trim() : "",
       api: typeof raw.fallback?.api === "string" ? raw.fallback.api.trim() : "",
+      // Coerce non-strings away rather than trusting hand-edited JSON: a stray
+      // number here would reach the lane's --settings and make claude refuse to
+      // start, muting the lane far from the typo that caused it.
+      chain: Array.isArray(raw.fallback?.chain)
+        ? raw.fallback.chain
+            .filter((m: unknown): m is string => typeof m === "string")
+            .map((m: string) => m.trim())
+            .filter(Boolean)
+        : undefined,
     },
     agentic: parseAgenticConfig(raw.agentic),
     timezone: parsedTimezone,
@@ -613,6 +660,10 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
         typeof raw.discord?.connectTimeoutSeconds === "number" && raw.discord.connectTimeoutSeconds >= 30
           ? raw.discord.connectTimeoutSeconds
           : undefined,
+      gatewaySweepMinutes:
+        typeof raw.discord?.gatewaySweepMinutes === "number" && raw.discord.gatewaySweepMinutes >= 0
+          ? raw.discord.gatewaySweepMinutes
+          : undefined,
       // Default-on (only an explicit false opts out) — see the telegram twin.
       workingIndicator: raw.discord?.workingIndicator !== false,
     },
@@ -639,6 +690,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
     memory: parseMemoryConfig(raw.memory),
     learning: parseLearningConfig(raw.learning),
     contextRelief: parseContextReliefConfig(raw.contextRelief),
+    forwarding: parseForwardingConfig(raw.forwarding),
     // Same shape as discord.channelDirectories, but boolean-valued: cwd -> strict.
     // Anything non-boolean is dropped rather than coerced — a typo'd value must
     // not silently opt a lane into losing its tools.
@@ -650,6 +702,20 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
               .map(([k, v]) => [String(k), v as boolean]),
           )
         : {},
+  };
+}
+
+function parseForwardingConfig(raw: any): ForwardingConfig {
+  const defaults: ForwardingConfig = { errorCooldownMs: 30 * 60_000 };
+  if (!raw || typeof raw !== "object") return { ...defaults };
+  const errorCooldownMs = Number(raw.errorCooldownMs);
+  return {
+    // 0 is a real setting here ("forward every failure, like before 2026-08-19"),
+    // so accept >= 0 rather than > 0.
+    errorCooldownMs:
+      Number.isFinite(errorCooldownMs) && errorCooldownMs >= 0
+        ? errorCooldownMs
+        : defaults.errorCooldownMs,
   };
 }
 

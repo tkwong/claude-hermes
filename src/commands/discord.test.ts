@@ -14,6 +14,7 @@ import {
   buildSelectorButtons,
   clearChatRedirect,
   COMMAND_NOTICES,
+  daemonOwnsGuildChannel,
   disableButtonRows,
   makeStatusPoster,
   maybeRedirectThreadedTurn,
@@ -22,8 +23,11 @@ import {
   registerTriggeredChannel,
   routeRelayButtonClick,
   sendMessage,
+  selectMissedMessages,
   sendReaction,
   snowflakeAt,
+  snowflakeTime,
+  sweepChannelIds,
   threadTaskFrameLine,
   trackKnownThread,
 } from "./discord";
@@ -815,6 +819,87 @@ describe("snowflakeAt — #18 backfill cursor", () => {
   });
 });
 
+// #40 gateway deaf-sweep: the two pure halves of "does Discord hold a message
+// this socket never delivered?" — the channel set to ask about, and the predicate
+// that turns a REST page into proof.
+describe("sweepChannelIds — #40 sweep coverage", () => {
+  const cfg = {
+    listenChannels: ["chan-a"],
+    channelDirectories: { "chan-b": "/tmp/b" },
+  };
+  const threads = [
+    ["thread-in-a", { parentId: "chan-a" }],
+    ["thread-elsewhere", { parentId: "chan-zzz" }],
+  ] as ReadonlyArray<readonly [string, { parentId: string }]>;
+
+  test("covers listen channels, directory channels and threads under watched parents", () => {
+    const ids = sweepChannelIds(cfg, threads);
+    expect([...ids].sort()).toEqual(["chan-a", "chan-b", "thread-in-a"]);
+  });
+
+  test("ignores threads whose parent isn't watched", () => {
+    expect(sweepChannelIds(cfg, threads).has("thread-elsewhere")).toBe(false);
+  });
+
+  test("includes verified DM channels — the gap that lost 2 DMs on 2026-09-01", () => {
+    expect(sweepChannelIds(cfg, threads, ["dm-1"]).has("dm-1")).toBe(true);
+  });
+
+  test("no config, no threads, no DMs → empty set (never sweeps blind)", () => {
+    expect(sweepChannelIds({ listenChannels: [] }, []).size).toBe(0);
+  });
+});
+
+describe("selectMissedMessages — #40 deaf-gateway predicate", () => {
+  type SweepMsg = Parameters<typeof selectMissedMessages>[0][number];
+  const NOW = 1781245321161;
+  const msg = (ageMs: number, authorId: string, bot = false): SweepMsg =>
+    ({
+      id: snowflakeAt(NOW - ageMs),
+      channel_id: "c",
+      author: { id: authorId, username: "u", bot },
+      content: "hi",
+      attachments: [],
+      mentions: [],
+      type: 0,
+    }) as SweepMsg;
+  const opts = { allowedUserIds: ["me"], now: NOW, minAgeMs: 60_000 };
+
+  test("keeps an old, undelivered, allowlisted message", () => {
+    expect(selectMissedMessages([msg(120_000, "me")], opts)).toHaveLength(1);
+  });
+
+  test("drops bots and non-allowlisted authors", () => {
+    const msgs = [msg(120_000, "me", true), msg(130_000, "someone-else")];
+    expect(selectMissedMessages(msgs, opts)).toHaveLength(0);
+  });
+
+  test("drops ids the gateway already delivered — no false 'deaf' verdict", () => {
+    const m = msg(120_000, "me");
+    expect(selectMissedMessages([m], { ...opts, delivered: new Set([m.id]) })).toHaveLength(0);
+  });
+
+  test("drops messages younger than minAgeMs — doesn't race a MESSAGE_CREATE in flight", () => {
+    expect(selectMissedMessages([msg(5_000, "me")], opts)).toHaveLength(0);
+  });
+
+  test("with no age floor (boot backfill) a fresh message still counts", () => {
+    expect(selectMissedMessages([msg(5_000, "me")], { ...opts, minAgeMs: 0 })).toHaveLength(1);
+  });
+
+  test("returns oldest first so replies keep the user's order", () => {
+    const [a, b, c] = [msg(300_000, "me"), msg(120_000, "me"), msg(200_000, "me")];
+    expect(selectMissedMessages([a, b, c], opts).map((m) => m.id)).toEqual([a.id, c.id, b.id]);
+  });
+});
+
+describe("snowflakeTime", () => {
+  test("inverts snowflakeAt", () => {
+    const ms = 1781245321161;
+    expect(snowflakeTime(snowflakeAt(ms))).toBe(ms);
+  });
+});
+
 // Task 3: buildSelectorButtons + disableButtonRows — pure helpers for the
 // button-based prompt relay (Discord component builder + disabler).
 describe("buildSelectorButtons", () => {
@@ -1033,12 +1118,32 @@ describe("threadTaskFrameLine — threads-as-tasks prompt frame", () => {
 // this, /reset, /recycle and /compact answered in bare English while the
 // context-relief notices right beside them spoke Cantonese.
 describe("COMMAND_NOTICES — bilingual house style", () => {
+  // One sample argument list per parameterised notice. Keyed by notice name so
+  // adding a notice without a sample fails the "every notice is covered" check
+  // below instead of silently escaping the house-style assertions.
+  const SAMPLE_ARGS: Record<string, unknown[]> = {
+    foreignChannel: ["mini"],
+    recycleNoLane: ["workspace:abcdef123456"],
+    laneTierReport: ["/tmp/proj", "`opus` (channel override)", "`max` (daemon default)"],
+    laneTierSet: ["model", "sonnet", true],
+    laneTierCleared: ["effort", "`max` (daemon default)", false],
+    laneTierBadValue: ["model", "gpt-9"],
+    laneTierWriteFailed: ["effort", "EACCES"],
+  };
   const rendered = (): string[] =>
-    Object.values(COMMAND_NOTICES).map((v) => (typeof v === "function" ? v("workspace:abcdef123456") : v));
+    Object.entries(COMMAND_NOTICES).map(([name, v]) =>
+      typeof v === "function" ? (v as (...a: any[]) => string)(...(SAMPLE_ARGS[name] ?? [])) : v,
+    );
+
+  test("every parameterised notice has a sample arg list", () => {
+    for (const [name, v] of Object.entries(COMMAND_NOTICES)) {
+      if (typeof v === "function") expect(SAMPLE_ARGS[name]).toBeDefined();
+    }
+  });
 
   test("every notice carries a Cantonese head and an English tail", () => {
     const notices = rendered();
-    expect(notices).toHaveLength(6);
+    expect(notices).toHaveLength(12);
     for (const notice of notices) {
       const sep = notice.indexOf(" / ");
       expect(sep).toBeGreaterThan(0);
@@ -1054,9 +1159,72 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(COMMAND_NOTICES.recycled.startsWith("♻️")).toBe(true);
     expect(COMMAND_NOTICES.recycleNonBroker.startsWith("ℹ️")).toBe(true);
     expect(COMMAND_NOTICES.compacting.startsWith("⏳")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierReport("/tmp/p", "a", "b").startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", true).startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierCleared("model", "x", true).startsWith("🎛️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierBadValue("model", "x").startsWith("⚠️")).toBe(true);
+    expect(COMMAND_NOTICES.laneTierWriteFailed("model", "x").startsWith("⚠️")).toBe(true);
+  });
+
+  // /model and /effort must say WHETHER the lane was recycled: the flags are
+  // spawn-time, so "set" without a recycle means nothing changed yet, and an
+  // operator who reads it as live would keep talking to the old-tier lane.
+  test("laneTierSet distinguishes recycled from applies-next-spawn", () => {
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", true)).toContain("recycle");
+    expect(COMMAND_NOTICES.laneTierSet("model", "opus", false)).toContain("next lane spawn");
   });
 
   test("recycleNoLane still surfaces the truncated session key", () => {
     expect(COMMAND_NOTICES.recycleNoLane("workspace:abcdef123456")).toContain("`workspace:ab`");
+  });
+});
+
+// Two hermes daemons (Air + mini) share one guild and both register the SAME
+// global slash commands — Discord cannot scope a command to a channel, so the
+// picker shows both and the operator can invoke the wrong machine's copy.
+// Ordinary messages are gated by guildTriggerReason; interactions are not, and
+// resolveChannelCwd's unmapped fallback would quietly point the command at THIS
+// daemon's own lane. /peek then reports the wrong lane, and /reset, /recycle,
+// /model would MUTATE a lane unrelated to the channel the operator typed in.
+describe("daemonOwnsGuildChannel — refuse another machine's channel", () => {
+  const MAP = { "111": "/Users/b/Projects/a", "222": "/Users/b/Projects/b" };
+
+  test("owns a channel present in channelDirectories", () => {
+    expect(daemonOwnsGuildChannel("guild", "111", MAP)).toBe(true);
+  });
+
+  test("disowns a guild channel this daemon has no mapping for", () => {
+    expect(daemonOwnsGuildChannel("guild", "999", MAP)).toBe(false);
+  });
+
+  // A DM has no guild and legitimately runs in the daemon cwd, so the same
+  // "no mapping" state must NOT be read as someone else's channel.
+  test("a DM is always owned", () => {
+    expect(daemonOwnsGuildChannel(undefined, "999", MAP)).toBe(true);
+  });
+
+  test("an interaction with no channel is always owned", () => {
+    expect(daemonOwnsGuildChannel("guild", undefined, MAP)).toBe(true);
+  });
+
+  // A daemon booted without channelDirectories owns nothing in a guild; it can
+  // still serve DMs. Silently claiming every channel is the failure this guard
+  // exists to stop.
+  test("no channelDirectories at all disowns every guild channel", () => {
+    expect(daemonOwnsGuildChannel("guild", "111", undefined)).toBe(false);
+    expect(daemonOwnsGuildChannel("guild", "111", {})).toBe(false);
+    expect(daemonOwnsGuildChannel(undefined, "111", undefined)).toBe(true);
+  });
+
+  // The caller passes the PARENT id for a known thread, matching how
+  // resolveChannelCwd resolves it — a thread inherits its parent's mapping.
+  test("a thread resolved to its mapped parent is owned", () => {
+    expect(daemonOwnsGuildChannel("guild", "222", MAP)).toBe(true);
+  });
+
+  test("the notice names the machine so the operator can pick the other bot", () => {
+    const notice = COMMAND_NOTICES.foreignChannel("Benjamins-Mac-mini");
+    expect(notice).toContain("Benjamins-Mac-mini");
+    expect(notice).toContain("/");
   });
 });
