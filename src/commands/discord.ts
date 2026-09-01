@@ -301,11 +301,77 @@ const THREAD_RECONCILE_INTERVAL_MS = 120_000;
 // /channels/{id}/messages?after=<snowflake(lastAlive)> per watched channel/thread,
 // feeding any allowlisted-author messages through the normal handleMessageCreate
 // path. The inbox's discord_msg_id dedup makes boundary overlaps a no-op.
-// DM channels can't be enumerated via REST, so DM messages during a gap stay
-// lost — acceptable for a personal single-server deployment.
+// DM channels aren't discoverable via REST, but a DM channel id we have already
+// verified IS queryable — so verified DM ids are persisted (sweepDmChannels) and
+// swept like any other channel.
 let needsGatewayBackfill = false;
 const BACKFILL_MAX_WINDOW_MS = 2 * 60 * 60_000; // don't reply to ancient messages
 const BACKFILL_SKEW_MS = 60_000; // heartbeat granularity overlap
+
+// --- Gateway deaf-sweep (#40) ---
+//
+// 2026-09-01: the gateway went ONE-WAY DEAF for ~5h — heartbeats ACKed, egress
+// posted fine, zero errors logged, but no MESSAGE_CREATE ever arrived again and
+// four user messages were dropped silently. Every local health signal read green,
+// so the only detector is asking Discord "do you hold a message this socket never
+// handed me?". A hit both recovers the message and PROVES the socket is dead,
+// which a plain silence timer can't — a quiet channel looks identical.
+const GATEWAY_SWEEP_DEFAULT_MINUTES = 10;
+// A message must be this old before its absence counts as proof, otherwise the
+// sweep races a MESSAGE_CREATE that is merely in flight.
+const GATEWAY_DEAF_MIN_AGE_MS = 60_000;
+let gatewaySweepTimer: ReturnType<typeof setInterval> | null = null;
+// Sweeps that still found undelivered messages after a forced re-IDENTIFY.
+let consecutiveDeafSweeps = 0;
+// When the current socket became usable (READY/RESUMED). A sweep never looks
+// further back than this: messages older than the socket were never its to
+// deliver, and the boot backfill already covers that stretch.
+let gatewayReadyAt = 0;
+
+// Message ids this socket actually delivered (bounded, insertion-ordered).
+// Swept ids are added too — once recovered a message is accounted for and must
+// not re-trigger on the next, overlapping, window.
+const gatewayDeliveredIds = new Set<string>();
+const GATEWAY_DELIVERED_MAX = 500;
+
+/** Record a message id as accounted for (gateway-delivered or swept). */
+function noteGatewayDelivered(id: string): void {
+  gatewayDeliveredIds.add(id);
+  while (gatewayDeliveredIds.size > GATEWAY_DELIVERED_MAX) {
+    const oldest = gatewayDeliveredIds.values().next().value as string | undefined;
+    if (oldest === undefined) break;
+    gatewayDeliveredIds.delete(oldest);
+  }
+}
+
+// DM channel ids already verified as real allowlisted DMs, persisted so a restart
+// can still sweep them. Deliberately SEPARATE from knownDMs: that set authorizes
+// lane egress and must never be seeded from disk, whereas reading a channel's
+// history grants nothing — every swept message still goes through the full
+// authorization path in handleMessageCreate.
+const sweepDmChannels = new Set<string>();
+
+function sweepDmPath(): string {
+  return join(hermesDir(), "sweep-dm-channels.json");
+}
+
+/** Remember a verified DM channel id for future sweeps (best-effort). */
+function rememberSweepDm(chatId: string): void {
+  if (sweepDmChannels.has(chatId)) return;
+  sweepDmChannels.add(chatId);
+  void writeFile(sweepDmPath(), JSON.stringify([...sweepDmChannels]), "utf8").catch(() => {});
+}
+
+async function loadSweepDmChannels(): Promise<void> {
+  try {
+    const ids = JSON.parse(await readFile(sweepDmPath(), "utf8")) as unknown;
+    if (Array.isArray(ids)) {
+      for (const id of ids) if (typeof id === "string") sweepDmChannels.add(id);
+    }
+  } catch {
+    // no file yet / unreadable — sweeps just start DM-less
+  }
+}
 
 function gatewayAlivePath(): string {
   return join(hermesDir(), "gateway-last-alive.json");
@@ -332,25 +398,78 @@ export function snowflakeAt(epochMs: number): string {
   return ((ms - DISCORD_EPOCH) << 22n).toString();
 }
 
-/**
- * One-shot REST sweep for messages missed during a gateway gap. Runs on the first
- * GUILD_CREATE after a fresh IDENTIFY (knownThreads is populated by then).
- */
-async function backfillMissedMessages(token: string): Promise<void> {
-  const lastAlive = await readGatewayAlive();
-  if (lastAlive === null) return; // first boot — nothing to recover
-  const from = Math.max(lastAlive - BACKFILL_SKEW_MS, Date.now() - BACKFILL_MAX_WINDOW_MS);
-  const after = snowflakeAt(from);
-  const cfg = getSettings().discord;
+/** Epoch ms encoded in a Discord snowflake (inverse of `snowflakeAt`). */
+export function snowflakeTime(id: string): number {
+  const DISCORD_EPOCH = 1420070400000n;
+  return Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
+}
 
-  // Watched channels + threads under watched parents (populated by GUILD_CREATE).
+/**
+ * Channels a REST sweep should query: watched channels, threads under a watched
+ * parent (populated by GUILD_CREATE), and DM channels verified at some point.
+ * Pure so the set-building is unit-testable.
+ */
+export function sweepChannelIds(
+  cfg: { listenChannels: string[]; channelDirectories?: Record<string, string> },
+  threads: Iterable<readonly [string, { parentId: string }]>,
+  dmChannelIds: Iterable<string> = [],
+): Set<string> {
   const channels = new Set<string>([
     ...cfg.listenChannels,
     ...Object.keys(cfg.channelDirectories ?? {}),
   ]);
-  for (const [id, info] of knownThreads) {
+  for (const [id, info] of threads) {
     if (channels.has(info.parentId)) channels.add(id);
   }
+  for (const id of dmChannelIds) channels.add(id);
+  return channels;
+}
+
+/**
+ * Messages in a REST page the gateway still owes us: an allowlisted human's, not
+ * already accounted for, and old enough that "not delivered yet" can't just mean
+ * "in flight". Oldest first. Pure — this is the deaf-gateway predicate.
+ */
+export function selectMissedMessages(
+  msgs: DiscordMessage[],
+  opts: {
+    allowedUserIds: string[];
+    delivered?: ReadonlySet<string>;
+    now?: number;
+    minAgeMs?: number;
+  },
+): DiscordMessage[] {
+  const now = opts.now ?? Date.now();
+  const minAgeMs = opts.minAgeMs ?? 0;
+  return msgs
+    .filter((m) => !m.author?.bot && opts.allowedUserIds.includes(m.author?.id ?? ""))
+    .filter((m) => !opts.delivered?.has(m.id))
+    .filter((m) => now - snowflakeTime(m.id) >= minAgeMs)
+    .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+}
+
+/**
+ * REST sweep for messages the gateway never delivered. Two callers:
+ *  - boot / fresh IDENTIFY (#18): window starts at the heartbeat-recorded "alive"
+ *    timestamp, no age floor — recover everything from the gap.
+ *  - the periodic deaf-sweep (#40): its own window (the sweep interval) plus an
+ *    age floor, so an in-flight message isn't mistaken for a dead socket.
+ * Returns how many messages were recovered.
+ */
+async function backfillMissedMessages(
+  token: string,
+  opts: { from?: number; minAgeMs?: number; label?: string } = {},
+): Promise<number> {
+  let from = opts.from;
+  if (from === undefined) {
+    const lastAlive = await readGatewayAlive();
+    if (lastAlive === null) return 0; // first boot — nothing to recover
+    from = lastAlive - BACKFILL_SKEW_MS;
+  }
+  from = Math.max(from, Date.now() - BACKFILL_MAX_WINDOW_MS);
+  const after = snowflakeAt(from);
+  const cfg = getSettings().discord;
+  const channels = sweepChannelIds(cfg, knownThreads, sweepDmChannels);
 
   let found = 0;
   for (const channelId of channels) {
@@ -364,11 +483,14 @@ async function backfillMissedMessages(token: string): Promise<void> {
     } catch {
       continue; // channel gone / no permission — skip quietly
     }
-    const missed = msgs
-      .filter((m) => !m.author?.bot && cfg.allowedUserIds.includes(m.author?.id ?? ""))
-      .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+    const missed = selectMissedMessages(msgs, {
+      allowedUserIds: cfg.allowedUserIds,
+      delivered: gatewayDeliveredIds,
+      minAgeMs: opts.minAgeMs,
+    });
     for (const m of missed) {
       found++;
+      noteGatewayDelivered(m.id); // accounted for — don't re-count next window
       // The normal inbound path; the inbox dedup makes already-seen ids a no-op.
       await handleMessageCreate(token, m).catch((err) =>
         console.error(
@@ -377,7 +499,78 @@ async function backfillMissedMessages(token: string): Promise<void> {
       );
     }
   }
-  if (found > 0) console.log(`[Discord] gateway-gap backfill: recovered ${found} missed message(s)`);
+  if (found > 0) {
+    console.log(
+      `[Discord] ${opts.label ?? "gateway-gap backfill"}: recovered ${found} missed message(s)`,
+    );
+  }
+  return found;
+}
+
+/**
+ * Drop the session so ws.onclose takes the full-IDENTIFY path (which re-arms the
+ * gap backfill) instead of resuming onto the same dead session.
+ */
+function forceGatewayReidentify(reason: string): void {
+  gatewaySessionId = null;
+  lastSequence = null;
+  try {
+    ws?.close(4000, reason);
+  } catch {
+    // best-effort — onclose arms the reconnect either way
+  }
+}
+
+/** One deaf-sweep tick: recover what the socket missed, then act on the proof. */
+async function runGatewaySweep(token: string, everyMs: number): Promise<void> {
+  if (!running || !ws) return;
+  let found = 0;
+  try {
+    found = await backfillMissedMessages(token, {
+      from: Math.max(Date.now() - (everyMs + BACKFILL_SKEW_MS), gatewayReadyAt),
+      minAgeMs: GATEWAY_DEAF_MIN_AGE_MS,
+      label: "gateway deaf-sweep",
+    });
+  } catch (err) {
+    console.error(`[Discord] deaf-sweep failed: ${err instanceof Error ? err.message : err}`);
+    return;
+  }
+  if (found === 0) {
+    consecutiveDeafSweeps = 0;
+    return;
+  }
+  consecutiveDeafSweeps += 1;
+  if (consecutiveDeafSweeps === 1) {
+    console.warn(
+      `[Discord] gateway is deaf — ${found} message(s) Discord had were never dispatched; forcing a fresh IDENTIFY`,
+    );
+    forceGatewayReidentify("Gateway deaf - forcing re-identify");
+    return;
+  }
+  // A re-IDENTIFY already failed to restore ingress, so the process itself is the
+  // problem. launchd KeepAlive restarts us clean — the same lever the FATAL close
+  // codes (#22) already use.
+  console.error(
+    `[Discord] gateway STILL deaf after a forced re-IDENTIFY (${found} more missed) — exiting for a supervisor restart`,
+  );
+  process.exit(1);
+}
+
+function startGatewaySweep(token: string): void {
+  stopGatewaySweep();
+  const minutes = getSettings().discord.gatewaySweepMinutes ?? GATEWAY_SWEEP_DEFAULT_MINUTES;
+  if (minutes <= 0) return;
+  const everyMs = minutes * 60_000;
+  gatewaySweepTimer = setInterval(() => {
+    void runGatewaySweep(token, everyMs);
+  }, everyMs);
+  if (typeof gatewaySweepTimer.unref === "function") gatewaySweepTimer.unref();
+}
+
+function stopGatewaySweep(): void {
+  if (gatewaySweepTimer) clearInterval(gatewaySweepTimer);
+  gatewaySweepTimer = null;
+  consecutiveDeafSweeps = 0;
 }
 
 // DM channels VERIFIED this boot. A DM channel id never appears in
@@ -961,6 +1154,7 @@ async function verifyDmChannel(
       (ch.recipients ?? []).some((r) => r.id !== undefined && allowedUserIds.includes(r.id));
     if (ok) {
       knownDMs.add(chatId);
+      rememberSweepDm(chatId); // sweep-only record; survives a restart (#40)
       rejectedDMs.delete(chatId);
     } else {
       rejectedDMs.set(chatId, Date.now() + REJECTED_DM_TTL_MS);
@@ -2872,6 +3066,8 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       // A completed handshake clears the reconnect backoff so the next outage
       // starts from the base delay, not wherever the last storm left off (#21).
       reconnectAttempts = 0;
+      // This socket is only answerable for messages from here on (#40).
+      gatewayReadyAt = Date.now();
       gatewaySessionId = data.session_id;
       resumeGatewayUrl = data.resume_gateway_url;
       botUserId = data.user.id;
@@ -2900,6 +3096,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
 
     case "RESUMED":
       reconnectAttempts = 0;
+      gatewayReadyAt = Date.now();
       console.log("[Discord] Session resumed — rejoining threads");
       rejoinThreads(token).catch((err) =>
         console.error(`[Discord] Failed to rejoin threads on RESUMED: ${err}`),
@@ -2908,6 +3105,9 @@ function handleDispatch(token: string, eventName: string, data: any): void {
 
     case "MESSAGE_CREATE":
       debugLog(`MESSAGE_CREATE ch=${data.channel_id} author=${data.author?.username} guild=${data.guild_id || 'DM'}`);
+      // Proof the socket delivered this one, so the deaf-sweep (#40) doesn't
+      // count it as missed. Recorded for EVERY message, including ones we ignore.
+      if (data.id) noteGatewayDelivered(data.id);
       handleMessageCreate(token, data).catch((err) =>
         console.error(`[Discord] MESSAGE_CREATE unhandled:`, err),
       );
@@ -3191,6 +3391,7 @@ export { sendMessage, sendMessageToUser };
 export function stopGateway(): void {
   running = false;
   stopHeartbeat();
+  stopGatewaySweep();
   // Cancel any pending reconnect / INVALID_SESSION / HELLO-deadline timer BEFORE
   // nulling ws, so a timer scheduled by a dying socket can't fire connectGateway
   // (with a now-stale token) after teardown — the zombie-revival bug (#23).
@@ -3230,7 +3431,9 @@ export function startGateway(debug = false): void {
 
   (async () => {
     await ensureProjectClaudeMd();
+    await loadSweepDmChannels();
     connectGateway(config.token);
+    startGatewaySweep(config.token);
   })().catch((err) => {
     console.error(`[Discord] Fatal: ${err}`);
   });
@@ -3251,7 +3454,9 @@ export async function discord() {
   console.log(`  Allowed users: ${config.allowedUserIds.length === 0 ? "none (fail-closed)" : config.allowedUserIds.join(", ")}`);
   if (discordDebug) console.log("  Debug: enabled");
 
+  await loadSweepDmChannels();
   connectGateway(config.token);
+  startGatewaySweep(config.token);
   // Keep process alive
   await new Promise(() => {});
 }

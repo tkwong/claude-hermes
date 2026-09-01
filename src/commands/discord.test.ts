@@ -23,8 +23,11 @@ import {
   registerTriggeredChannel,
   routeRelayButtonClick,
   sendMessage,
+  selectMissedMessages,
   sendReaction,
   snowflakeAt,
+  snowflakeTime,
+  sweepChannelIds,
   threadTaskFrameLine,
   trackKnownThread,
   discordLaneAcl,
@@ -814,6 +817,87 @@ describe("snowflakeAt — #18 backfill cursor", () => {
 
   test("orders correctly: a later timestamp yields a larger snowflake", () => {
     expect(BigInt(snowflakeAt(2_000_000_000_000)) > BigInt(snowflakeAt(1_999_999_999_999))).toBe(true);
+  });
+});
+
+// #40 gateway deaf-sweep: the two pure halves of "does Discord hold a message
+// this socket never delivered?" — the channel set to ask about, and the predicate
+// that turns a REST page into proof.
+describe("sweepChannelIds — #40 sweep coverage", () => {
+  const cfg = {
+    listenChannels: ["chan-a"],
+    channelDirectories: { "chan-b": "/tmp/b" },
+  };
+  const threads = [
+    ["thread-in-a", { parentId: "chan-a" }],
+    ["thread-elsewhere", { parentId: "chan-zzz" }],
+  ] as ReadonlyArray<readonly [string, { parentId: string }]>;
+
+  test("covers listen channels, directory channels and threads under watched parents", () => {
+    const ids = sweepChannelIds(cfg, threads);
+    expect([...ids].sort()).toEqual(["chan-a", "chan-b", "thread-in-a"]);
+  });
+
+  test("ignores threads whose parent isn't watched", () => {
+    expect(sweepChannelIds(cfg, threads).has("thread-elsewhere")).toBe(false);
+  });
+
+  test("includes verified DM channels — the gap that lost 2 DMs on 2026-09-01", () => {
+    expect(sweepChannelIds(cfg, threads, ["dm-1"]).has("dm-1")).toBe(true);
+  });
+
+  test("no config, no threads, no DMs → empty set (never sweeps blind)", () => {
+    expect(sweepChannelIds({ listenChannels: [] }, []).size).toBe(0);
+  });
+});
+
+describe("selectMissedMessages — #40 deaf-gateway predicate", () => {
+  type SweepMsg = Parameters<typeof selectMissedMessages>[0][number];
+  const NOW = 1781245321161;
+  const msg = (ageMs: number, authorId: string, bot = false): SweepMsg =>
+    ({
+      id: snowflakeAt(NOW - ageMs),
+      channel_id: "c",
+      author: { id: authorId, username: "u", discriminator: "0", bot },
+      content: "hi",
+      attachments: [],
+      mentions: [],
+      type: 0,
+    }) as SweepMsg;
+  const opts = { allowedUserIds: ["me"], now: NOW, minAgeMs: 60_000 };
+
+  test("keeps an old, undelivered, allowlisted message", () => {
+    expect(selectMissedMessages([msg(120_000, "me")], opts)).toHaveLength(1);
+  });
+
+  test("drops bots and non-allowlisted authors", () => {
+    const msgs = [msg(120_000, "me", true), msg(130_000, "someone-else")];
+    expect(selectMissedMessages(msgs, opts)).toHaveLength(0);
+  });
+
+  test("drops ids the gateway already delivered — no false 'deaf' verdict", () => {
+    const m = msg(120_000, "me");
+    expect(selectMissedMessages([m], { ...opts, delivered: new Set([m.id]) })).toHaveLength(0);
+  });
+
+  test("drops messages younger than minAgeMs — doesn't race a MESSAGE_CREATE in flight", () => {
+    expect(selectMissedMessages([msg(5_000, "me")], opts)).toHaveLength(0);
+  });
+
+  test("with no age floor (boot backfill) a fresh message still counts", () => {
+    expect(selectMissedMessages([msg(5_000, "me")], { ...opts, minAgeMs: 0 })).toHaveLength(1);
+  });
+
+  test("returns oldest first so replies keep the user's order", () => {
+    const [a, b, c] = [msg(300_000, "me"), msg(120_000, "me"), msg(200_000, "me")];
+    expect(selectMissedMessages([a, b, c], opts).map((m) => m.id)).toEqual([a.id, c.id, b.id]);
+  });
+});
+
+describe("snowflakeTime", () => {
+  test("inverts snowflakeAt", () => {
+    const ms = 1781245321161;
+    expect(snowflakeTime(snowflakeAt(ms))).toBe(ms);
   });
 });
 

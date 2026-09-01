@@ -189,6 +189,15 @@ export interface DiscordConfig {
    */
   connectTimeoutSeconds?: number;
   /**
+   * Gateway deaf-sweep (#40): every N minutes, ask the REST API whether a
+   * watched channel/DM holds an allowlisted message the gateway never
+   * dispatched. A one-way-deaf socket — heartbeating, ACKing, still able to
+   * POST — looks perfectly healthy to every local signal, so REST-vs-delivered
+   * is the only proof. A hit is recovered AND forces a fresh IDENTIFY.
+   * Default 10; 0 disables.
+   */
+  gatewaySweepMinutes?: number;
+  /**
    * Post-final ⏳ working indicator (spec 2026-07-19): when a broker lane replies
    * final and keeps working autonomously, post ONE edit-in-place ⏳ status to the
    * channel (cleared when the work stops or the next turn starts). Default true —
@@ -693,6 +702,10 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
       connectTimeoutSeconds:
         typeof raw.discord?.connectTimeoutSeconds === "number" && raw.discord.connectTimeoutSeconds >= 30
           ? raw.discord.connectTimeoutSeconds
+          : undefined,
+      gatewaySweepMinutes:
+        typeof raw.discord?.gatewaySweepMinutes === "number" && raw.discord.gatewaySweepMinutes >= 0
+          ? raw.discord.gatewaySweepMinutes
           : undefined,
       // Default-on (only an explicit false opts out) — see the telegram twin.
       workingIndicator: raw.discord?.workingIndicator !== false,
