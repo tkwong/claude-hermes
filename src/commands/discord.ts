@@ -789,32 +789,6 @@ function resolveChannelCwd(channelId: string): string {
 }
 
 /**
- * Does THIS daemon own the guild channel a slash command came from?
- *
- * Two daemons (Air + mini) live in the same guild and both register the SAME
- * global slash commands — Discord has no per-channel command scoping, so its
- * picker offers both and the operator can invoke the wrong one. Ordinary
- * messages are safe: the guild trigger gate drops anything not addressed to
- * this bot. Interactions skip that gate entirely and land in
- * resolveChannelCwd, whose unmapped-channel fallback to the daemon cwd is
- * right for a DM and wrong here — it silently retargets the command at THIS
- * machine's own lane, so /peek reports on the wrong lane and /reset,
- * /recycle, /model would mutate one that has nothing to do with the channel.
- *
- * Gated on the same channelDirectories map resolveChannelCwd consults, so the
- * check and the action never disagree about which lane is meant.
- */
-export function daemonOwnsGuildChannel(
-  guildId: string | undefined,
-  lookupId: string | undefined,
-  channelDirectories: Record<string, string> | undefined,
-): boolean {
-  // No guild (a DM) or no channel at all: the daemon cwd IS the right lane.
-  if (!guildId || !lookupId) return true;
-  return Boolean((channelDirectories ?? {})[lookupId]);
-}
-
-/**
  * Per-user lane ACL decision for Discord (spec: SPEC-per-user-lane-acl.md).
  *
  * Exported as one function — rather than two inline checks — so that the design
@@ -838,6 +812,32 @@ export function discordLaneAcl(
 ): { allowed: boolean; cwd: string } {
   const cwd = channelId ? resolveChannelCwd(channelId) : process.cwd();
   return { allowed: isLaneAllowedForUser(userId, cwd, userLanes), cwd };
+}
+
+/**
+ * Does THIS daemon own the guild channel a slash command came from?
+ *
+ * Two daemons (Air + mini) live in the same guild and both register the SAME
+ * global slash commands — Discord has no per-channel command scoping, so its
+ * picker offers both and the operator can invoke the wrong one. Ordinary
+ * messages are safe: the guild trigger gate drops anything not addressed to
+ * this bot. Interactions skip that gate entirely and land in
+ * resolveChannelCwd, whose unmapped-channel fallback to the daemon cwd is
+ * right for a DM and wrong here — it silently retargets the command at THIS
+ * machine's own lane, so /peek reports on the wrong lane and /reset,
+ * /recycle, /model would mutate one that has nothing to do with the channel.
+ *
+ * Gated on the same channelDirectories map resolveChannelCwd consults, so the
+ * check and the action never disagree about which lane is meant.
+ */
+export function daemonOwnsGuildChannel(
+  guildId: string | undefined,
+  lookupId: string | undefined,
+  channelDirectories: Record<string, string> | undefined,
+): boolean {
+  // No guild (a DM) or no channel at all: the daemon cwd IS the right lane.
+  if (!guildId || !lookupId) return true;
+  return Boolean((channelDirectories ?? {})[lookupId]);
 }
 
 // --- Debug ---
@@ -2360,6 +2360,8 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
  * then " / " and a short English tail.
  */
 export const COMMAND_NOTICES = {
+  foreignChannel: (host: string) =>
+    `🙅 呢個 channel 唔屬 **${host}** 呢部機,揀返另一隻 bot 個 command / this channel isn't mapped on ${host} — use the other daemon's copy of the command`,
   resetBroker: "🔄 條 lane reset 咗,下一個 turn 開新對話 / broker lane reset (fresh conversation next turn)",
   resetGlobal: "🔄 成個 session reset 咗,下一條 message 由頭開始 / global session reset",
   recycleNoLane: (sessionKey: string) =>
@@ -2385,8 +2387,6 @@ export const COMMAND_NOTICES = {
       : `🎛️ ${field} override 清咗,跌返落 ${fallback} / ${field} override cleared → ${fallback}`,
   laneTierBadValue: (field: string, value: string) =>
     `⚠️ \`${value}\` 唔係合法嘅 ${field} / not a valid ${field} value`,
-  foreignChannel: (host: string) =>
-    `🙅 呢個 channel 唔屬 **${host}** 呢部機,揀返另一隻 bot 個 command / this channel isn't mapped on ${host} — use the other daemon's copy of the command`,
   laneTierWriteFailed: (field: string, reason: string) =>
     `⚠️ 寫唔到 ${field} override (${reason}),乜都冇改 / failed to persist the ${field} override — nothing changed`,
 } as const;

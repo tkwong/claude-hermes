@@ -230,9 +230,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.ensureSession("workspace:tuned", "/tmp/tuned");
     await sup.ensureSession("workspace:plain", "/tmp/plain");
     const joined = (key: string) =>
-      (calls.find((c) => c.args[0] === "new-session" && c.args.join(" ").includes(key))?.args ?? []).join(
-        " "
-      );
+      (calls.find((c) => c.args[0] === "new-session" && c.args.join(" ").includes(key))?.args ?? []).join(" ");
     const tuned = joined("workspace:tuned");
     expect(tuned).toContain("--model sonnet");
     expect(tuned).toContain("--effort low");
@@ -1764,7 +1762,8 @@ describe("session supervisor (stubbed spawn)", () => {
       upstreamHoldRetryMaxMs: 240_000,
       transcriptMtimeMs: () => 9_000_000,
       oldestUnansweredAt: () => 1,
-      capturePaneText: () => "● API Error: Repeated 529 Overloaded errors. The API is at capacity\n❯ ",
+      capturePaneText: () =>
+        "● API Error: Repeated 529 Overloaded errors. The API is at capacity\n❯ ",
       sendKeys: (_n, keys) => {
         if (keys.includes("撞正上游封鎖")) pokeAt.push(clock);
       },
@@ -1826,6 +1825,7 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(0);
     await sup.shutdown();
   });
+
 
   test("reply-SLA upstream-block hold: once the block clears, the SAME owed row recycles as normal", async () => {
     // The hold must be self-clearing — otherwise a transient limit mutes the lane

@@ -671,4 +671,3 @@ describe("fallback.chain (lane model fallback)", () => {
     expect((await config.reloadSettings()).fallback.chain).toBeUndefined();
   });
 });
-

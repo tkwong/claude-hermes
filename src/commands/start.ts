@@ -5,6 +5,11 @@ import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
 import { claudeDir, gatewayLockFile, projectClaudeSettingsFile, restartGuardFile, statuslineFile } from "../paths";
 import { createRestartGuard } from "../broker/restart-guard";
+import {
+  clearDegradedSentinel,
+  clearDegradedSentinelIfReason,
+  emitDegradedAlert,
+} from "../broker/degraded-alert";
 import { claimGatewayLock, releaseGatewayLock } from "../broker/gateway-lock";
 import { readLaneOverride } from "../broker/lane-overrides";
 import { createForwardGate, type ForwardGate } from "./forward-cooldown";
@@ -193,6 +198,30 @@ interface ForwardDiscordResultOptions {
    * delivered), which is what the direct unit tests and the trigger path want.
    */
   gate?: ForwardGate | null;
+}
+
+/**
+ * Keep a Telegram transport outage isolated to that adapter. This deliberately
+ * has no process-exit path: restarting the daemon tears down otherwise healthy
+ * broker lanes and Discord service just to recover Telegram.
+ */
+export function handleTelegramPersistentFailure(opts: {
+  consecutive: number;
+  alertDegraded: (reason: string, text: string) => void;
+  rearm: () => void;
+  log?: (message: string) => void;
+  schedule?: (callback: () => void, delayMs: number) => { unref?: () => unknown };
+}): void {
+  const log = opts.log ?? console.error;
+  log(
+    `[DEGRADED] Telegram gateway wedged (${opts.consecutive} consecutive failures) — keeping the daemon and healthy broker lanes running; Telegram intake is backing off.`,
+  );
+  opts.alertDegraded(
+    "telegram-watchdog",
+    `🛑 Hermes Telegram watchdog: the getUpdates gateway has failed ${opts.consecutive} consecutive times with no response. Telegram intake is DOWN and backing off; the daemon, Discord, and broker lanes remain running. Please check Telegram network access.`,
+  );
+  const schedule = opts.schedule ?? ((callback, delayMs) => setTimeout(callback, delayMs));
+  schedule(() => opts.rearm(), 11 * 60_000).unref?.();
 }
 
 /**
@@ -682,6 +711,10 @@ export async function start(args: string[] = []) {
   // the next watchdog trigger alerts the operator and stays up instead of looping. See
   // docs/superpowers/plans/2026-06-22-watchdog-misjudgment-review.md.
   const restartGuard = createRestartGuard({ path: restartGuardFile() });
+  // A fresh process means the previous degraded episode is over (launchd
+  // respawned us, or the operator restarted). Drop a stale sentinel so its
+  // presence always means "degraded RIGHT NOW", never "was degraded once".
+  clearDegradedSentinel();
 
   // --- Telegram ---
   // Outbound-only handle for the metered/forward path (heartbeat + job result
@@ -709,6 +742,60 @@ export async function start(args: string[] = []) {
 
   await initTelegram(currentSettings.telegram.token);
   if (!telegramToken) console.log("  Telegram: not configured");
+
+  // --- Degraded-state escalation (transport-independent) ---
+  // A watchdog that decides to stay up DEGRADED must reach the operator over a
+  // channel the failure itself cannot silence. Before 2026-08-30 both suppressed
+  // branches alerted via Discord REST — the very pool that was wedged — inside a
+  // `.catch(() => {})`, so the alert vanished without a trace and the daemon sat
+  // mute for ~7 h until a third party complained. emitDegradedAlert always writes
+  // a sentinel file first (no network), then tries Telegram (a different host)
+  // before Discord, and logs every outcome instead of swallowing it.
+  function alertDegraded(reason: string, text: string): void {
+    const tgSend = telegramSend;
+    const tgUser = currentSettings.telegram.allowedUserIds[0];
+    const dcToken = currentSettings.discord.token;
+    const dcUser = currentSettings.discord.allowedUserIds[0];
+    void emitDegradedAlert({
+      reason,
+      text,
+      log: (line) => console.error(`[${ts()}] ${line}`),
+      channels: {
+        telegram: tgSend && tgUser ? (t: string) => tgSend(tgUser, t) : null,
+        discord:
+          dcToken && dcUser
+            ? async (t: string) => {
+                const { sendMessageToUser } = await import("./discord");
+                await sendMessageToUser(dcToken, dcUser, t);
+              }
+            : null,
+      },
+    });
+  }
+
+  // Persistent getUpdates failures degrade Telegram only. Do not restart this
+  // process: a daemon restart makes broker reconciliation kill healthy lanes.
+  if (telegramToken) {
+    const { configureTelegramWatchdog, rearmTelegramWatchdog } = await import("./telegram");
+    configureTelegramWatchdog({
+      // The suppressed branch below stays up degraded and leaves a sentinel. The
+      // boot clear only covers a daemon that actually died, so recovery in place
+      // needs its own edge: mini sat on a stale telegram-watchdog sentinel for
+      // ~6 h on 2026-08-31 while the gateway had long since resumed polling.
+      onRecovered: () => {
+        if (clearDegradedSentinelIfReason("telegram-watchdog")) {
+          console.log(`[${ts()}] [degraded] telegram-watchdog sentinel cleared: gateway polling again`);
+        }
+      },
+      onPersistentFailure: (n) => {
+        handleTelegramPersistentFailure({
+          consecutive: n,
+          alertDegraded,
+          rearm: rearmTelegramWatchdog,
+        });
+      },
+    });
+  }
 
   // --- Discord ---
   let discordSendToChannel: ((channelId: string, text: string) => Promise<void>) | null = null;
@@ -759,21 +846,23 @@ export async function start(args: string[] = []) {
       // launchd's KeepAlive respawns a clean daemon; boot reconcile re-joins
       // threads + re-verifies DMs. Guarded against a brief blip by the
       // reset-on-any-response counter.
-      const { configureRestWatchdog } = await import("./discord-api");
+      const { configureRestWatchdog, rearmRestWatchdog } = await import("./discord-api");
       configureRestWatchdog({
         onPersistentFailure: (n) => {
           if (!restartGuard.requestSelfExit()) {
             console.error(
               `[${ts()}] [FATAL-SUPPRESSED] Discord REST wedged (${n} consecutive failures) but the restart-storm brake tripped — NOT exiting; staying up degraded. Manual intervention needed.`,
             );
-            const op = currentSettings.discord.allowedUserIds[0];
-            if (token && op) {
-              void sendMessageToUser(
-                token,
-                op,
-                `🛑 Hermes restart-storm brake tripped (REST watchdog): the daemon has self-restarted too many times recently, so it stopped auto-restarting and is staying up degraded. Please check.`,
-              ).catch(() => {});
-            }
+            // NOT over Discord REST — that is the wedged subsystem. Sentinel file
+            // first (no network), then Telegram, then Discord as a long shot.
+            alertDegraded(
+              "rest-watchdog",
+              `🛑 Hermes restart-storm brake tripped (REST watchdog): Discord REST has been wedged for ${n} consecutive calls and the daemon has self-restarted too many times recently, so it stopped auto-restarting and is staying up degraded. Please check.`,
+            );
+            // The brake's rolling window (10 min) decays on its own, but the watchdog
+            // latch does not — re-arm just past the window so a STILL-wedged daemon
+            // gets another clean self-exit instead of staying degraded forever.
+            setTimeout(() => rearmRestWatchdog(), 11 * 60_000).unref();
             return;
           }
           console.error(
@@ -1148,15 +1237,12 @@ export async function start(args: string[] = []) {
           console.error(
             `[${ts()}] [FATAL-SUPPRESSED] broker fleet-wide silence but the restart-storm brake tripped — NOT exiting; staying up degraded. Manual intervention needed.`,
           );
-          const op = currentSettings.discord.allowedUserIds[0];
-          const tok = currentSettings.discord.token;
-          if (tok && op) {
-            void sendMessageToUser(
-              tok,
-              op,
-              `🛑 Hermes restart-storm brake tripped (fleet-IPC watchdog): the daemon has self-restarted too many times recently, so it stopped auto-restarting and is staying up degraded. Please check.`,
-            ).catch(() => {});
-          }
+          // NOT over Discord REST — a fleet-wide silence usually means the whole
+          // box is sick, so the alert must not ride the subsystem under suspicion.
+          alertDegraded(
+            "fleet-ipc-watchdog",
+            `🛑 Hermes restart-storm brake tripped (fleet-IPC watchdog): no lane has ponged in minutes and the daemon has self-restarted too many times recently, so it stopped auto-restarting and is staying up degraded. Please check.`,
+          );
           return;
         }
         console.error(

@@ -615,6 +615,7 @@ test("paneUpstreamBlock: 529 mentioned on a NON-error line is still ignored", ()
   expect(paneUpstreamBlock(pane)).toBeNull();
 });
 
+
 // ── paneUpstreamBlock tier 3: the unknown catch-all (2026-08-24) ─────────────
 // The two tiers above are a WHITELIST of wordings we have personally met, and
 // the 529 outage proved a whitelist is always one outage behind: an error nobody

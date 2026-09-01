@@ -1153,8 +1153,8 @@ const DEFAULT_THRASH_RESET_MS = 10 * 60_000; // continuous thrashing this long �
  */
 export function distillFrame(pct: number): string {
   return [
-    `[Context relief] This session is at ${pct}% context. Flush everything worth keeping (decisions, work in progress, open todos, lessons learned) into memory — write the files the auto-memory way and update the MEMORY.md index.`,
-    "[Automated broker context relief. When the flush is done send EXACTLY ONE final reply through the reply tool, and make it this single line and nothing else: `[context relief] flushed N notes to memory` (N = how many memory files you wrote or updated). No summary, no list, no other language — that line is visible in the channel, which may include people this session has nothing to do with. Plain text is never delivered, so the reply tool is mandatory. A fresh session starts afterwards; memory carries over.]",
+    `[Context relief] This session is at ${pct}% context. Flush everything worth keeping (decisions, work in progress, open todos, lessons learned) into memory \u2014 write the files the auto-memory way and update the MEMORY.md index.`,
+    "[Automated broker context relief. When the flush is done send EXACTLY ONE final reply through the reply tool, and make it this single line and nothing else: `[context relief] flushed N notes to memory` (N = how many memory files you wrote or updated). No summary, no list, no other language \u2014 that line is visible in the channel, which may include people this session has nothing to do with. Plain text is never delivered, so the reply tool is mandatory. A fresh session starts afterwards; memory carries over.]",
   ].join("\n");
 }
 

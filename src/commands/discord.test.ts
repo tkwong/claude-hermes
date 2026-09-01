@@ -1123,13 +1123,13 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
   // adding a notice without a sample fails the "every notice is covered" check
   // below instead of silently escaping the house-style assertions.
   const SAMPLE_ARGS: Record<string, unknown[]> = {
+    foreignChannel: ["mini"],
     recycleNoLane: ["workspace:abcdef123456"],
     laneTierReport: ["/tmp/proj", "`opus` (channel override)", "`max` (daemon default)"],
     laneTierSet: ["model", "sonnet", true],
     laneTierCleared: ["effort", "`max` (daemon default)", false],
     laneTierBadValue: ["model", "gpt-9"],
     laneTierWriteFailed: ["effort", "EACCES"],
-    foreignChannel: ["mini"],
   };
   const rendered = (): string[] =>
     Object.entries(COMMAND_NOTICES).map(([name, v]) =>
