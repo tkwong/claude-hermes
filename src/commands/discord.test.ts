@@ -141,12 +141,34 @@ describe("sendMessage — reply to a system message (50035)", () => {
       );
     }) as unknown as typeof globalThis.fetch;
 
-    await sendMessage("tok", "chan1", "hello", undefined, "system-msg-id");
+    await sendMessage("tok", "chan1", "hello", undefined, "1500000000000000002");
 
     expect(bodies.length).toBe(2); // first quotes, retry drops the reference
     expect("message_reference" in bodies[0]).toBe(true);
     expect("message_reference" in bodies[1]).toBe(false);
     expect(bodies[1].content).toBe("hello");
+  });
+
+  // Regression (2026/09/02): a scheduled fire is delivered under the synthetic id
+  // `sched:<id>:<slot>`. Passing it as message_reference.message_id 400s the whole
+  // POST (50035 / NUMBER_TYPE_COERCE "is not snowflake") and the reply is LOST.
+  test("drops a non-snowflake reply id (sched:<id>:<slot>) instead of 400ing", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {});
+      return Promise.resolve(
+        new Response(JSON.stringify({ id: "m1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    await sendMessage("tok", "chan1", "scheduled answer", undefined, "sched:44:1788295440000");
+
+    expect(bodies.length).toBe(1); // sent once, no 400, no retry
+    expect("message_reference" in bodies[0]).toBe(false);
+    expect(bodies[0].content).toBe("scheduled answer");
   });
 
   test("does NOT retry on an unrelated 400 (re-throws once)", async () => {
@@ -657,21 +679,21 @@ describe("thread redirect — channel message threaded mid-turn", () => {
   }
 
   test("maybeRedirectThreadedTurn redirects ONLY on the exact in-flight message", () => {
-    noteChannelTurn(PARENT, "ROOT-MSG");
+    noteChannelTurn(PARENT, "1500000000000000001");
     // Threading a DIFFERENT (old) message must not hijack the current turn.
     expect(maybeRedirectThreadedTurn(PARENT, "SOME-OTHER-ID")).toBe(false);
     // The message the lane is actually answering → redirect installed.
-    expect(maybeRedirectThreadedTurn(PARENT, "ROOT-MSG")).toBe(true);
+    expect(maybeRedirectThreadedTurn(PARENT, "1500000000000000001")).toBe(true);
   });
 
   test("brokerReply redirects the answer into the thread and drops the reply reference", async () => {
-    noteChannelTurn(PARENT, "ROOT-MSG");
-    maybeRedirectThreadedTurn(PARENT, "ROOT-MSG"); // thread id === ROOT-MSG
+    noteChannelTurn(PARENT, "1500000000000000001");
+    maybeRedirectThreadedTurn(PARENT, "1500000000000000001"); // thread id === 1500000000000000001
     const calls = captureFetch();
-    await brokerReply(sessionKey, PARENT, "the answer", "ROOT-MSG");
+    await brokerReply(sessionKey, PARENT, "the answer", "1500000000000000001");
     const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
     expect(post).toBeDefined();
-    expect(post!.url).toContain("/channels/ROOT-MSG/messages"); // the thread, not PARENT
+    expect(post!.url).toContain("/channels/1500000000000000001/messages"); // the thread, not PARENT
     expect("message_reference" in post!.body).toBe(false); // cross-channel ref dropped
     expect(String(post!.body.content)).toContain("the answer");
   });
@@ -679,18 +701,18 @@ describe("thread redirect — channel message threaded mid-turn", () => {
   test("without a redirect, brokerReply posts to the channel and keeps the reply reference", async () => {
     clearChatRedirect(PARENT);
     const calls = captureFetch();
-    await brokerReply(sessionKey, PARENT, "channel answer", "ROOT-MSG");
+    await brokerReply(sessionKey, PARENT, "channel answer", "1500000000000000001");
     const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
     expect(post!.url).toContain(`/channels/${PARENT}/messages`);
-    expect((post!.body.message_reference as { message_id?: string })?.message_id).toBe("ROOT-MSG");
+    expect((post!.body.message_reference as { message_id?: string })?.message_id).toBe("1500000000000000001");
   });
 
   test("clearChatRedirect restores normal channel routing for the next turn", async () => {
-    noteChannelTurn(PARENT, "ROOT-MSG");
-    maybeRedirectThreadedTurn(PARENT, "ROOT-MSG");
+    noteChannelTurn(PARENT, "1500000000000000001");
+    maybeRedirectThreadedTurn(PARENT, "1500000000000000001");
     clearChatRedirect(PARENT);
     const calls = captureFetch();
-    await brokerReply(sessionKey, PARENT, "after clear", "ROOT-MSG");
+    await brokerReply(sessionKey, PARENT, "after clear", "1500000000000000001");
     const post = calls.find((c) => c.method === "POST" && c.url.includes("/messages"));
     expect(post!.url).toContain(`/channels/${PARENT}/messages`);
   });

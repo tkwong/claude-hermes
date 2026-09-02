@@ -918,6 +918,18 @@ function safeSplitPos(str: string, start: number, maxLen: number): number {
 }
 
 /**
+ * A Discord `message_reference.message_id` must be a snowflake (decimal, 17-20
+ * digits). Synthetic ids never are — a scheduled fire is delivered under
+ * `sched:<id>:<slot>` (see SCHED_MSG_PREFIX), and passing that through 400s the
+ * whole POST with code 50035 / NUMBER_TYPE_COERCE, so the reply is LOST rather
+ * than merely un-quoted (live 2026/09/02: `sched:44:1788295440000`). Drop the
+ * reference instead: the text still lands, just not as a native quote-reply.
+ */
+function isSnowflake(id: string | undefined): id is string {
+  return typeof id === "string" && /^\d{17,20}$/.test(id);
+}
+
+/**
  * Discord rejects a reply `message_reference` that points at a SYSTEM message
  * (e.g. the "X started a thread" notice) with 400 / code 50035 /
  * REPLIES_CANNOT_REPLY_TO_SYSTEM_MESSAGE. Unlike a DELETED target (handled by
@@ -954,7 +966,7 @@ async function sendMessage(
     // A native reply reference belongs only on the FIRST chunk. fail_if_not_exists
     // false → if the referenced message was deleted, send a normal message rather
     // than erroring.
-    if (replyToMessageId && i === 0) {
+    if (isSnowflake(replyToMessageId) && i === 0) {
       body.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
     }
     try {
@@ -1032,7 +1044,7 @@ async function sendFilesToChannel(
     if (firstBatch) {
       // Only the first 2000 chars go in the multipart caption.
       if (content) payload.content = content.slice(0, MAX_LEN);
-      if (replyToMessageId) {
+      if (isSnowflake(replyToMessageId)) {
         payload.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
       }
     }
