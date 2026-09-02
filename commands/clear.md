@@ -13,4 +13,11 @@ This will:
 1. Rename `session.json` → `session_<index>.backup` (preserving the old session)
 2. Leave any running daemon alone — it will create a brand new session on its next turn
 
-Report the output to the user.
+**Broker lanes are not affected.** `session.json` is the shared session used by
+the metered `claude -p` path (heartbeat, cron jobs, and channels running with
+`useBrokerSessions: false`). A broker lane owns its own long-lived Claude
+process and its own session, so clearing this file does nothing to it — to
+reset a lane, clear its context from inside the channel it serves, or have the
+operator recycle that lane.
+
+Report the output to the user, and say which of the two applies to their setup.

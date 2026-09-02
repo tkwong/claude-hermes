@@ -1,40 +1,54 @@
-# Hermes Broker — Operations & As-Built (Phase 1)
+# Hermes Broker — Operations & As-Built
 
-Companion to `broker-design.md` (the design rationale). This doc describes how
-the broker **actually runs today** on the author's Mac and how to operate it.
-If you only want the architecture, read the design doc; if you need to start,
-stop, debug, or recover the live bot, read this.
+**This is the canonical description of the running system.** It covers how the
+broker actually behaves today and how to start, stop, debug, and recover it.
+The pre-build design rationale is archived at
+[archive/2026-06-10-broker-design-phase0.md](archive/2026-06-10-broker-design-phase0.md)
+— read that only for *why* the architecture is shaped this way, never for what
+the code does now.
 
 ---
 
 ## 1. What's deployed
 
-The Hermes daemon routes Discord messages to long-running, **subscription-billed**
-interactive `claude --channels` sessions ("lanes") in tmux, via an AF_UNIX
-broker + a per-lane MCP channel-shim. This is Approach B from the design doc,
-gated behind `discord.useBrokerSessions`.
+The Hermes daemon routes Discord and Telegram messages to long-running,
+**subscription-billed** interactive `claude --channels` sessions ("lanes") in
+tmux, via an AF_UNIX broker + a per-lane MCP channel-shim. Gated behind
+`discord.useBrokerSessions` / `telegram.useBrokerSessions`.
 
 | | |
 |---|---|
 | **Code** | `~/Projects/claude-hermes` (this repo) |
-| **Run dir (cwd)** | `~/Projects/claudehermes` — a plain workspace dir, **not** a checkout |
-| **Runtime state** | `~/Projects/claudehermes/.claude/hermes/` |
+| **Run dir (cwd)** | `~/Projects/claude-hermes/runtime` — a gitignored dir *inside* the checkout |
+| **Runtime state** | `~/Projects/claude-hermes/runtime/.claude/hermes/` |
 | **Process manager** | launchd user agent `com.benjaminwong.claude-hermes` |
-| **Discord app** | `claude_hermes#2653` (single allowlisted user) |
+| **Fleet** | the same checkout + the same layout on the Air, the Mac mini, and the iMac; each machine runs its own daemon with its own `runtime/` |
 
-> Why two dirs: the daemon reads its settings/state from `<cwd>/.claude/hermes`.
-> Running it from a dedicated workspace dir keeps the daemon's own state out of
-> the source tree (the repo's `.claude/hermes/` is used only by e2e tests).
+> Why a separate cwd: the daemon reads its settings/state from
+> `<cwd>/.claude/hermes`. Running it from `runtime/` keeps daemon state out of
+> the tracked tree (the repo's own `.claude/hermes/` is used only by e2e tests)
+> while keeping it on the same disk as the code.
 
-### Runtime state files (`~/Projects/claudehermes/.claude/hermes/`)
+> ⚠️ **The daemon's real config is `runtime/.claude/hermes/settings.json`, not
+> `~/.claude/`.** Editing the wrong one is the most common way to "change a
+> setting" and see nothing happen.
+
+### Runtime state files (`runtime/.claude/hermes/`)
 
 | file | purpose |
 |---|---|
-| `settings.json` | daemon config (token, allowlist, channel→cwd map, `useBrokerSessions`, `idleReapMinutes`) |
+| `settings.json` | daemon config — tokens, allowlists, channel→cwd map, `useBrokerSessions`, `laneApi`, `fallback` |
 | `logs/daemon.log` | combined stdout/stderr (launchd appends here) |
-| `inbox.db` | durable SQLite inbox — every inbound row, `pending`→`delivered`→`answered` |
+| `inbox.db` | durable SQLite inbox — every inbound row, `pending`→`delivered`→`answered`, plus `message_log` |
 | `broker-sessions.json` | persisted lane registry (sessionKey, tmux name, token, state) |
-| `state.db`, `state.json` | heartbeat schedule, message history |
+| `broker-status-msgs.json` | the edit-in-place status/working-indicator message per channel |
+| `daemons.json`, `daemon.pid` | crash-safe daemon registry (atomic tmp-write + rename) |
+| `restart-guard.json` | persisted exit timestamps for the restart-storm brake |
+| `degraded.json` | sentinel written when the brake holds a degraded daemon up |
+| `gateway-last-alive.json` | last-known-good gateway timestamp for the deaf-sweep |
+| `sweep-dm-channels.json` | DM channels the REST sweep is allowed to inspect |
+| `telegram-offset.json` | Telegram getUpdates offset (per-bot: `telegram-offset-<label>.json`) |
+| `state.db`, `state.json` | heartbeat schedule, message history, FTS index |
 
 ---
 
@@ -47,8 +61,10 @@ The daemon runs under `~/Library/LaunchAgents/com.benjaminwong.claude-hermes.pli
   stays down after a clean `exit(0)` (so `bootout` actually stops it).
 - **`ThrottleInterval 15`** — a boot-time crash can't hot-loop.
 - **Hardcoded `PATH`** — launchd agents get a bare environment; the daemon
-  spawns `claude` (`~/.local/bin`) and `tmux` (`/opt/homebrew/bin`) for lanes,
-  so both dirs are in the plist's `EnvironmentVariables.PATH`.
+  spawns `claude` (`~/.local/bin`) and `tmux` (`/opt/homebrew/bin`, or
+  `/usr/local/bin` on the Intel iMac) for lanes, so those dirs are in the
+  plist's `EnvironmentVariables.PATH`. launchd does **not** read `~/.zshrc`, so
+  anything a lane needs must be in the plist.
 
 > ⚠️ A GUI launchd agent starts at **login**, not at boot. If the Mac reboots to
 > the login window and nobody logs in, the bot stays down. (Acceptable on an
@@ -72,20 +88,38 @@ launchctl list | grep claude-hermes
 ```
 
 Do **not** start it by hand with `nohup bun … start` anymore — two managers
-fighting over one daemon (and one pidfile) is avoidable confusion.
+fighting over one daemon (and one pidfile) is avoidable confusion. The
+token-scoped gateway lock (`src/broker/gateway-lock.ts`) now catches the
+two-daemon case even across different cwds, but the operational rule stands.
+
+> **Deploy ≠ git.** The daemon reads `src/` only at boot, so a `git pull` (or an
+> edit) changes nothing until the process restarts. "Deployed" means *restarted*
+> — verify by checking the boot banner in `logs/daemon.log`, not by looking at
+> the working tree. On the shared fleet, land code first and restart in the
+> nightly window.
 
 > **Restart hygiene:** a restart runs `reconcileOnBoot`, which **kills surviving
 > tmux lanes** (their broker tokens are unrecoverable across a restart). A lane
 > that was mid-turn loses its in-flight work; the durable inbox replays the
 > unanswered row when the user next messages that channel. So prefer to restart
-> when lanes are idle, and never restart in the middle of a lane doing real work.
+> when lanes are idle. On this fleet, non-urgent restarts are queued for the
+> **04:35 HKT maintenance window** rather than taken during the day.
+
+> **Restart-storm brake:** both watchdogs recover by `process.exit(1)` and let
+> launchd respawn. launchd has no give-up-after-N, so a root cause that survives
+> a restart would loop forever. `restart-guard.json` persists exit timestamps
+> across restarts (an in-memory counter always reads zero on a fresh process);
+> past a cap in a rolling window the daemon **refuses to exit** and instead
+> escalates via `degraded-alert.ts` — sentinel file first (no network), then
+> Telegram, then Discord. If you see `degraded.json`, the daemon is deliberately
+> up-but-broken and waiting for you.
 
 ---
 
 ## 3. Observability & recovery
 
 ```bash
-RUN=~/Projects/claudehermes/.claude/hermes
+RUN=~/Projects/claude-hermes/runtime/.claude/hermes
 
 # Live daemon log
 tail -f $RUN/logs/daemon.log
@@ -103,11 +137,16 @@ sqlite3 $RUN/inbox.db \
    FROM inbox WHERE state != 'answered' ORDER BY seq"
 ```
 
+**Reading a lane's tmux pane.** A spinner that is not moving means the lane is
+dead, not busy — compare two captures a few seconds apart before concluding
+anything from a single screenshot.
+
 **Stranded inbox rows.** A row stays `delivered` (never `answered`) when a lane
-read the message but the turn didn't produce a final reply to that chat — e.g.
-the DM-egress bug, or a create_thread turn (see follow-up #1 below). On the next
-restart/cold-start these replay into a fresh lane. To clear them deliberately
-(back up first):
+read the message but the turn didn't produce a final reply to that chat. Most of
+the historical causes are fixed (`markAnsweredThrough` closes every row ≤ the
+answered seq for that lane, and replay is capped at
+`REPLAY_MAX_DELIVERED_AGE_MS` = 48h so an old backlog can't jam a cold start).
+To clear them deliberately anyway (back up first):
 
 ```bash
 cd $RUN && cp inbox.db inbox.db.bak-$(date +%F)
@@ -133,24 +172,46 @@ The gate is two checks:
    channel id never appears in the config maps, so `verifyDmChannel` does a
    `GET /channels/{id}` and admits only a **type-1** (1:1) DM whose recipient is
    an allowlisted user — group DMs (type 3) and guild channels are barred. The
-   result is cached per boot (pre-warmed on authorized inbound DMs).
+   result is cached per boot (pre-warmed on authorized inbound DMs) and dropped
+   by `clearDiscordAuthCaches()` when `allowedUserIds` changes on hot-reload, so
+   a revocation takes effect without a restart.
 2. **Ownership** — the replying `sessionKey` must own that `chat_id` (a thread
    accepts its own lane or its parent channel's lane; a plain channel/DM is owned
    only by its workspace lane). Stops lane A replying into lane B's channel.
 
 The worst a gated lane can reach is a DM with an already-allowlisted user.
 
+> ⚠️ **This gate controls where a lane can *speak*, not what it can *do*.** Lanes
+> spawn with `--dangerously-skip-permissions` and never consult
+> `settings.security`, whose four tiers apply only to the metered `claude -p`
+> path. Treat every lane as full shell access on the host — see the README's
+> *Access control* section before exposing one to anyone else.
+
 ---
 
 ## 5. Key settings (`discord` block)
 
+Values below are this machine's; the shape is what matters.
+
 | key | current | meaning |
 |---|---|---|
-| `useBrokerSessions` | `true` | route Discord runs through the broker (vs. metered `claude -p`). One-flip rollback to `false`. |
-| `idleReapMinutes` | `0` (disabled) | reap a lane after N idle minutes. **Held at 0** — the POC idle-reap has confirmed bugs (see follow-ups); re-enable only after they're fixed. |
-| `channelDirectories` | 4 entries | channel id → project cwd for that channel's lane |
-| `listenChannels` | 4 ids | channels the bot answers without an @-mention |
-| `allowedUserIds` | 1 id | fail-closed allowlist (snowflakes kept as strings) |
+| `useBrokerSessions` | `true` | route runs through the broker (vs. metered `claude -p`). One-flip rollback to `false`. |
+| `idleReapMinutes` | `0` (disabled) | reap a lane after N idle minutes; it cold-starts on the next message. Default 60. Held at 0 here — see §6. |
+| `connectTimeoutSeconds` | `300` | how long a freshly-spawned lane has to say hello. Must cover resuming a multi-MB transcript while a compact runs; too tight kills booting lanes. |
+| `gatewaySweepMinutes` | default `10` | REST cross-check for a one-way-deaf gateway; a hit is recovered *and* forces a fresh IDENTIFY. |
+| `channelDirectories` | 11 entries | channel id → project cwd for that channel's lane. A channel with no entry shares the daemon-cwd lane. |
+| `listenChannels` | 11 ids | channels the bot answers without an @-mention |
+| `streamChannels` | 7 ids | channels that get the live `⏳ <tool>` activity feed. Read live from settings — no restart needed. Threads inherit from the parent. |
+| `statusChannelId` | 1 id | where daemon-level status/degraded notices go |
+| `allowedUserIds` | 1 id | fail-closed allowlist. Snowflakes are read from the raw settings **text**, not `JSON.parse` (which silently rounds ids past `Number.MAX_SAFE_INTEGER`). |
+| `userLanes` | unset | user id → the lane cwds they may reach. Unset = unscoped; set = fail-closed, checked against the *resolved* cwd. |
+| `workingIndicator` | default `true` | post-final ⏳ indicator while a lane keeps working after replying |
+
+Top-level blocks that affect lanes: `laneApi` (`baseUrl` + `keychainService`;
+the token is read from the macOS keychain at spawn and never stored in
+settings), `fallback.chain` (real model ids tried in order, translated at spawn
+into `fallbackModel` / `modelOverrides`), and `contextRelief`. Per-lane model /
+effort overrides live in `.claude/hermes/lane-overrides.json`, not here.
 
 ### legacyBots (temporary)
 
@@ -167,32 +228,40 @@ references it.
 
 ---
 
-## 6. Known follow-ups (deferred, tracked)
+## 6. Known follow-ups
 
-From the 2026-06-10 adversarial review of the Phase-1 branch. Not blockers for
-the current single-user deployment, but fix before scaling:
+The 2026-06-10 adversarial review of the Phase-1 branch raised six items. Four
+have shipped; the state of each is recorded here so the list isn't re-litigated.
 
-1. **create_thread leaves the parent inbox row unanswered** — a lane that
-   answers by creating a thread + replying into it never marks the triggering
-   row answered, so the stale prompt replays on every restart/cold-start.
-2. **Idle-reap bugs (3)** — reaps `breaker-open` lanes (voids the manual-recycle
-   invariant), kills lanes mid-turn (`lastActivityAt` is only bumped on inbound,
-   never on egress), and races the per-lane serialization chain. Mitigated by
-   `idleReapMinutes: 0`.
-3. **No per-user DM isolation** — all DM lanes collapse to
-   `workspaceKey(daemon cwd)`; harden before adding a second allowlisted user.
-4. **`knownDMs` survives allowlist revocation** until restart (egress-only).
-5. **Shim RPC acks have no deadline** — `discordApi` now has a 30s per-attempt
-   timeout, but the shim still waits for an ack forever, and `replyChains`
-   entries are never reset on recycle.
-6. **Two-daemon / stale-registry wedge** (observed live 2026-06-10) — if two
-   daemons overlap (e.g. a manual start racing the launchd copy, or a crash +
-   respawn before the old pid is reaped), the second one `unlink`s + rebinds the
-   broker socket out from under the first, orphaning its shims. The orphaned
-   lane keeps `state: "live"` in `broker-sessions.json` with a stale
-   `lastPongAt` and is never recycled, so its `reply`/`progress` tool calls loop
-   on `broker socket not connected`. Recovery: cold-start the lane (next message
-   after a clean single-daemon restart). Root fixes to consider: a single-flight
-   daemon lock, don't `unlink` a socket whose owner is still alive, and reconcile
-   `broker-sessions.json` on boot (recycle lanes whose token the new broker can't
-   verify). Operational rule: only ever run one daemon — see §2.
+**Still open:**
+
+1. **No per-user DM isolation.** All DM lanes collapse to
+   `workspaceKey(daemon cwd)`, so a second allowlisted user would share one lane
+   — and a channel with no `channelDirectories` entry lands in that same lane.
+   `userLanes` (`src/user-lanes.ts`) scopes *which* lane a person can reach, but
+   not what that lane can do, and `security.allowedTools` is global. Harden
+   before adding a second user.
+2. **Idle-reap is deployed but held at `0` here.** The three POC bugs are fixed
+   and covered by tests in `src/broker/sessions.test.ts` — `breaker-open` lanes
+   are excluded, the idle clock is bumped by egress and transcript activity (not
+   just inbound) so a lane can't be killed mid-turn, and the sweep no longer
+   races the per-lane serialization chain. The setting stays at `0` on this
+   machine by preference, not because of a known defect.
+
+**Shipped:**
+
+3. **create_thread leaving the parent inbox row unanswered** — replaced by
+   `markAnsweredThrough`, which closes every row ≤ the answered seq for that
+   lane instead of assuming 1 inbound → 1 reply. The 48h replay cap bounds any
+   row that still slips through.
+4. **`knownDMs` surviving allowlist revocation** — `clearDiscordAuthCaches()` is
+   called from the settings hot-reload when `allowedUserIds` changes.
+5. **Shim RPC acks with no deadline** — `RPC_ACK_TIMEOUT_MS` (default 90s,
+   overridable via `HERMES_RPC_ACK_TIMEOUT_MS`) bounds the wait, and
+   `replyChains` entries are deleted on disconnect and recycle.
+6. **Two-daemon / stale-registry wedge** — `src/broker/gateway-lock.ts` keys the
+   single-flight lock by hashed bot **token** in a cwd-independent location, so
+   two daemons in different directories resolve the same lock file instead of
+   silently stealing each other's socket; a stale lock from a dead pid is
+   reclaimed. `reconcileOnBoot` additionally kills unadoptable tmux lanes left
+   by a previous broker, and a later sweep mops up orphans that never re-hello.

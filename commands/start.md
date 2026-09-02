@@ -159,6 +159,12 @@ To get `<DISCORD_BOT_ID>`: read the daemon log for the bot's user ID (shown in t
 **To talk to your agent directly on Claude Code**
 `cd <WORKING_DIR> && claude --resume <SESSION_ID>`
 
+**Broker lanes (optional)**
+Set `discord.useBrokerSessions: true` in settings and restart the daemon to
+give each Discord channel its own long-lived Claude process — context survives
+between messages and runs are billed against your subscription rather than per
+token. See `docs/broker-operations.md`.
+
 ---
 
 ## Reference: File Formats
@@ -238,6 +244,11 @@ To get `<DISCORD_BOT_ID>`: read the daemon log for the bot's user ID (shown in t
 
 ### Security Levels
 All levels run without permission prompts (headless). Security is enforced via tool restrictions and project-directory scoping.
+
+⚠️ **These levels apply to the metered `claude -p` path only.** Broker lanes
+(`discord.useBrokerSessions: true`) are spawned with permissions bypassed and
+never read `security.*`, so `locked` constrains nothing there. Gate lanes with
+`allowedUserIds` and `listenChannels` instead.
 
 | Level | Tools available | Directory scoped |
 |-------|----------------|-----------------|

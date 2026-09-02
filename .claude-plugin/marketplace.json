@@ -1,16 +1,18 @@
 {
   "name": "claude-hermes",
   "owner": {
-    "name": "sypsyp97"
+    "name": "tkwong"
   },
   "plugins": [
     {
       "name": "claude-hermes",
       "source": "./",
-      "description": "Self-evolving Claude Code daemon — Telegram + Discord bridges, cron jobs, learned skills, SQLite state",
-      "version": "1.0.2",
+      "description": "Always-on Claude Code daemon with a persistent-lane broker — Discord + Telegram bridges, durable inbox, cron jobs, learned skills, SQLite state",
+      "version": "1.1.0",
       "keywords": [
         "daemon",
+        "broker",
+        "lanes",
         "telegram",
         "discord",
         "cron",

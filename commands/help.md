@@ -15,6 +15,7 @@ Display this help information to the user:
 - `/claude-hermes:jobs` — Create, list, edit, or delete cron jobs
 - `/claude-hermes:logs` — Show recent execution logs (accepts count or job name filter)
 - `/claude-hermes:telegram` — Show Telegram bot status and sessions (use `clear` to reset sessions)
+- `/claude-hermes:discord` — Show Discord bot status and sessions (use `clear` to reset sessions)
 - `/claude-hermes:help` — Show this help message
 
 **Start command options (CLI):**
@@ -30,6 +31,16 @@ Display this help information to the user:
 - `bun run src/index.ts send "text" --telegram` — send and forward output to Telegram
 - If daemon is already running, use `send`; `start` will abort.
 
+**Two ways a message gets answered:**
+- **Metered runs** (the default) — each inbound spawns a one-shot `claude -p`
+  subprocess that reads the shared session and exits. Billed per token.
+- **Broker lanes** (`discord.useBrokerSessions: true`) — the daemon holds a
+  long-lived interactive Claude process per channel, in its own tmux window,
+  with a durable SQLite inbox in front of it. Lanes keep their context between
+  messages and are billed against your Claude subscription rather than per
+  token. Each channel gets its own lane and its own session; the shared
+  `session.json` below does not apply to them.
+
 **How it works:**
 - The daemon runs in the background checking your schedule every 60 seconds
 - A **heartbeat** prompt runs at a fixed interval (default: every 15 minutes)
@@ -37,8 +48,10 @@ Display this help information to the user:
 - The statusline shows a live countdown to the next run
 
 **Configuration:**
-- `.claude/hermes/settings.json` — Main config (model, heartbeat, telegram, discord, security)
+- `.claude/hermes/settings.json` — Main config (model, heartbeat, telegram, discord, security, broker)
 - `.claude/hermes/jobs/*.md` — Cron jobs with schedule frontmatter and a prompt body
+- `.claude/hermes/broker.sock` + `hermes.db` — broker socket and durable inbox
+  (present only when broker lanes are enabled)
 
 **Job file format:**
 ```markdown

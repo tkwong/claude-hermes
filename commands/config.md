@@ -273,5 +273,15 @@ Location: `.claude/hermes/settings.json`
 | `security.level`           | string     | `locked` \| `strict` \| `moderate` \| `unrestricted` |
 | `security.allowedTools`    | string[]   | Extra tools to allow                           |
 | `security.disallowedTools` | string[]   | Tools to block                                 |
+| `discord.useBrokerSessions` | boolean   | Serve Discord channels with long-lived broker lanes instead of metered `claude -p` runs |
+| `discord.listenChannels`   | string[]   | Channel IDs the bot answers in                 |
+| `discord.statusChannelId`  | string     | Channel the daemon posts its own status to     |
 
-The daemon hot-reloads this file every 30 seconds. No restart needed after changes.
+⚠️ **`security.*` applies to the metered `claude -p` path only.** Broker lanes
+are spawned with permissions bypassed and never consult these keys. If you are
+running `useBrokerSessions: true`, treat a lane as full shell access on the
+host and control it with `allowedUserIds` / `listenChannels` instead.
+
+The daemon hot-reloads this file every 30 seconds — but hot-reload covers
+values, not structure. Turning broker lanes on or off, or changing which
+channels get a lane, takes effect on the next daemon restart.

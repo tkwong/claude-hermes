@@ -12,4 +12,14 @@ Show the current status of the heartbeat daemon. Check all of the following:
 
 4. **Jobs**: List all `.md` files in `.claude/hermes/jobs/` and show their name and schedule.
 
-Format the output clearly for the user.
+5. **Broker lanes** (only if `discord.useBrokerSessions` is true in settings):
+   - Check whether `.claude/hermes/broker.sock` exists — that socket is the
+     broker's front door.
+   - List the live lanes with `tmux list-windows -t hermes` (each window is one
+     channel's lane); report the count and any window that is missing.
+   - Report unanswered inbound rows from the durable inbox:
+     `sqlite3 .claude/hermes/hermes.db "select status, count(*) from inbox group by status"`.
+     Rows stuck in `delivered` mean a lane took a message and never replied.
+
+Format the output clearly for the user. If broker lanes are off, say so rather
+than reporting the lane section as empty.

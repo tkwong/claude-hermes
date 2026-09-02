@@ -1,4 +1,9 @@
-I have everything verified against live source. Producing the deliverable doc.
+> **HISTORICAL — archived 2026-09-02.** This is the *pre-build* design + Phase-0 POC
+> proposal (written 2026-06-10), not a description of the running system. Its "Draft
+> code" and "Open decisions" sections were carried out three months ago. Kept for the
+> architecture rationale. For how the deployed broker actually behaves, read
+> [broker-operations.md](../broker-operations.md).
+
 
 # Hermes Subscription Broker + Per-Session Channel Shim — Design & Phase-0 POC
 
@@ -9,7 +14,7 @@ I have everything verified against live source. Producing the deliverable doc.
 > path works via shim masquerade). **Phase 0 + Phase 1 are built and running
 > live** under launchd on this machine, with `useBrokerSessions: true`. For how
 > the deployed system runs (process management, logs, inbox recovery, the egress
-> security model) and the open follow-ups, see **[`broker-operations.md`](broker-operations.md)**.
+> security model) and the open follow-ups, see **[`broker-operations.md`](../broker-operations.md)**.
 > This document remains the design rationale; several §8 open decisions are now
 > settled (session granularity = `workspaceKey` per channel; idle-reap
 > implemented but currently disabled pending fixes).

@@ -1,3 +1,9 @@
+> **HISTORICAL — archived 2026-09-02.** Describes the *upstream* claude-hermes
+> per-thread routing model (a global queue plus `session.json` / `sessions.json`).
+> hermes-broker replaced it wholesale with tmux lanes + an AF_UNIX broker + a durable
+> SQLite inbox. Nothing here describes this fork's runtime. See
+> [broker-operations.md](../broker-operations.md) for the lane model.
+
 # Multi-Session Thread Support
 
 Technical documentation for Claude Hermes's multi-session thread feature.

@@ -5,12 +5,50 @@ SDK agents) working in this repo. Humans should read README.md instead.
 
 ## Quickstart
 
-1. Read `CLAUDE.md` for project identity, persona, and behavioural rules.
-2. Make your changes.
-3. Run `bun run verify` — must exit 0 before you commit.
-4. Commit with a meaningful message; push to a branch or main.
-5. CI re-runs verify across (ubuntu, macos) × (bun 1.3.4, latest). All four
+1. Read `CLAUDE.md` for project identity, persona, and behavioural rules,
+   then `docs/broker-operations.md` for how the running daemon is actually
+   wired.
+2. Run `git status --porcelain` — this checkout is shared by more than one
+   live session and by three machines. If HEAD moved between two of your own
+   reads, stop and reconcile before you write anything.
+3. Make your changes.
+4. Run `bun run verify` — must exit 0 before you commit.
+5. Commit with a meaningful message; push to a branch. This fork's working
+   branch is `feat/broker-poc`; `main` tracks upstream-shaped releases.
+6. CI re-runs verify across (ubuntu, macos) × (bun 1.3.4, latest). All four
    legs must stay green.
+
+## This fork runs a broker
+
+Upstream hermes answers each message by spawning a metered `claude -p`
+subprocess. This fork adds a second, default path: a long-lived **broker**
+(`src/broker/`) that owns an AF_UNIX socket, a durable SQLite inbox, and one
+persistent interactive `claude --channels` process per channel — a **lane** —
+living in its own tmux window. Lanes are billed against the subscription, not
+per-token, and they keep their context between messages.
+
+- `src/broker/ipc.ts` — the socket protocol and reply plumbing
+- `src/broker/inbox.ts` — durable `pending` → `delivered` → `answered` queue,
+  de-duped and replayed in order after a restart
+- `src/broker/sessions.ts` — lane lifecycle: spawn, health, recycle, reap
+- `src/broker/schedules.ts` — persistent recurring tasks that re-arm on boot
+- `src/shim/channel-shim.ts` — the per-lane MCP server that gives a lane its
+  `reply` / `progress` / `create_thread` tools
+- `src/policy/channel.ts` — where a lane is allowed to speak
+- `src/user-lanes.ts` — per-user lane ACL
+
+Two consequences you must internalise before changing anything:
+
+**Deploy ≠ git.** The daemon reads its code once, at boot. A commit, a push or
+a pull changes nothing about the process that is running — only a restart does.
+Never restart to "deploy" on your own initiative: this repo is shared across
+three machines and restarts are queued for a maintenance window.
+
+**A lane's only egress is its `reply` tool.** Plain assistant text produced
+inside a lane never reaches the user, and an inbound with no `reply` is never
+marked answered — which is exactly what the reply-SLA watchdog recycles lanes
+over. If you touch the shim or the inbox, that invariant is the thing you are
+protecting.
 
 ## The verify pipeline
 
@@ -67,19 +105,34 @@ bumps.
 4. **Never serialise concurrent writes to a shared file via
    read-modify-write.** Use the in-process mutex pattern from
    `src/evolve/journal.ts:journalLocks`.
+5. **Never restart the daemon to ship your change.** Landing code on a branch
+   is not deploying it, and an unscheduled restart drops every live lane on
+   the host. Land the commit; let the operator schedule the restart.
+6. **Never widen a lane's egress to make a test pass.** `src/policy/channel.ts`
+   decides where a lane may speak. If a message is not going out, fix the
+   caller, not the gate.
 
 ## Where things live
 
 - `src/index.ts` — CLI dispatcher (start / status / send / --stop / --clear)
 - `src/commands/` — one file per CLI subcommand
-- `src/runner.ts` — the per-thread queue + Claude CLI wrapper
-- `src/state/` — SQLite schema + migrations + repos
+- `src/runner.ts` — the per-thread queue + Claude CLI wrapper (metered path)
+- `src/broker/` — the broker: IPC, inbox, lane sessions, schedules, guards
+- `src/shim/channel-shim.ts` — per-lane MCP server (`reply`, `progress`, …)
+- `src/router/` — inbound envelope, auth, routing, session keys
+- `src/policy/channel.ts` — channel egress policy
+- `src/adapters/discord/` — Discord gateway + REST adapter
+- `src/state/` — SQLite schema + migrations + repos (incl. the FTS message
+  mirror behind `recall_memory`)
 - `src/skills/` — discovery + registry + (in `learning/`) auto-promotion
 - `src/evolve/` — the self-evolution loop
 - `src/migrate/legacy.ts` — one-shot migrator from `.claude/claudeclaw/`
 - `tests/fixtures/fake-claude.ts` — drop-in replacement for the real CLI
 - `scripts/verify.ts` — the harness; emits structured JSON
 - `commands/*.md` — Claude Code slash command definitions for end users
+- `docs/broker-operations.md` — canonical as-built description of the daemon
+- `docs/archive/` — superseded design docs, kept for rationale only; never
+  read one as current behaviour
 
 ## Maintenance discipline (the "evolve" framework)
 
@@ -101,7 +154,9 @@ agent at your direction — invoke it when you want a task moved forward.
 If you ARE that agent, the contract is the same as the framework's:
 - One task per iteration. Don't bundle.
 - Don't suppress verify. Don't `--no-verify`. Don't disable a failing test.
-- The journal at `.claude/hermes/memory/journal/<date>.md` is your audit
+- The journal at `<auto-memory>/journal/<date>.md` — that is
+  `~/.claude/projects/<encoded-cwd>/memory/journal/`, see `memoryDir()` in
+  `src/paths.ts` — is your audit
   trail — readers (humans or future you) reconstruct what happened from it.
 - If three consecutive iterations on the same task revert, escalate to a
   human before retrying.
@@ -111,7 +166,7 @@ If you ARE that agent, the contract is the same as the framework's:
 - `bun run verify --json | jq .results[]` shows you which step failed and
   the last 20 lines of stdout/stderr.
 - `bun test path/to/specific.test.ts` runs one file in isolation.
-- `cat .claude/hermes/memory/journal/*.md` shows what past evolve runs
+- `cat ~/.claude/projects/*/memory/journal/*.md` shows what past evolve runs
   attempted and why they reverted.
 - Read the SKILL.md files in `~/.claude/skills/` for reusable agent-side
   skills the project expects.
