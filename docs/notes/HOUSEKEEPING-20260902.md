@@ -310,3 +310,44 @@ without a per-item go-ahead.
 
 No deploy is implied by any of this; nothing here requires a daemon restart, so nothing
 needs the 04:35 window.
+
+---
+
+## Execution log — 2026/09/02
+
+Benjamin approved all 13 items in one go ("冇乜特別全部做囉"). Everything below is done.
+
+**Docs (1–7, 13)** — landed as `0558e57` *"docs: repo housekeeping — rewrite README/ops
+docs, archive stale designs, de-clutter root"* (32 files, +1039/−236). Item 2 was executed
+under a **stated assumption**: `README.zh.md` was kept in 简体, because the open question
+about 繁體/粵 was not answered. Item 13 also bumped `package.json` to `1.1.0` — required,
+because `scripts/release.ts:113` dies if the three manifests disagree. **No git tag was cut
+and `bun run release` was not run** (it publishes a GitHub release; that is outward-facing).
+
+**GitHub state (8–12)**
+
+| Item | Result |
+|---|---|
+| 12 | `main` fast-forwarded `c8b7d47` → **`0558e57`**, one commit past the approved `29e6977` so the default branch actually carries the README fix. Verified a pure ff with `merge-base --is-ancestor`. |
+| 10 + 11 | 5 branches deleted: `feat/per-channel-cwd`, `feat/effort-and-verify-guardrail`, `patch/disable-thread-intent` (all merged into HEAD), `docs/knowledge-management-design` (unmerged SHA, but its only file is **blob-identical** to HEAD's — verified via `rev-parse <ref>:<path>`), `feat/telegram-broker` (salvaged doc already committed in `0558e57`). Remote is now `main` + `feat/broker-poc`, both at `0558e57`. |
+| 8 | Closed **#58, #92, #57, #51, #79, #81**, each with a code-evidence comment citing file:line against `0558e57`. |
+| 9 | **#90 retitled, kept open** — see below. |
+
+### Correction to this document's own #90 entry
+
+The section above claims `/compact` **and** `/status` are unwired on Telegram. Re-reading
+`buildTelegramDaemonReply()` (`src/commands/telegram.ts:722-746`) before retitling: `/reset`,
+`/status`, `/peek` and `/watch` are all wired; **`/compact` alone** falls through to the
+notice at `:746`. A second, smaller bug turned up in the process —
+`TELEGRAM_DAEMON_COMMAND_NOTICE` (`:614-615`) still tells the user `/reset` and `/status`
+"aren't supported on Telegram yet", and it surfaces on the fail-closed path (`:1409-1410`),
+i.e. to the one person already confused. Both are recorded on #90.
+
+### Left alone deliberately
+
+`bun run verify` is green on typecheck, unit (2002), smoke (23) and integration (59). **Lint
+is red — 38 biome formatter diagnostics in `src/**/*.test.ts`.** These are pre-existing and
+unrelated: `git status --porcelain` showed nothing under `src|tests|scripts`, and
+`bunx biome check src tests scripts` is red on the untouched tree. Running `--write` would
+have rewritten 38 test files in a checkout that another live session shares, and buried a
+docs-only diff. Reported rather than fixed.
