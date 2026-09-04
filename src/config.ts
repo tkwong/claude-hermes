@@ -56,7 +56,7 @@ const DEFAULT_SETTINGS: Settings = {
   telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, groupRespondToAll: {}, streamChannels: [], workingIndicator: true },
   discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
-  stt: { baseUrl: "", model: "" },
+  stt: { baseUrl: "", model: "", language: "", prompt: "" },
   plugins: { preflightOnStart: false },
   logging: { includeBodies: false },
   memory: { dreamCron: false, dreamIntervalHours: 24, dreamAgeDays: 7 },
@@ -423,8 +423,22 @@ export interface SttConfig {
    *  When set, the daemon routes voice transcription through this API instead
    *  of the bundled whisper.cpp binary. */
   baseUrl: string;
-  /** Model name passed to the API (default: "Systran/faster-whisper-large-v3") */
+  /** Model name passed to the API (default: "Systran/faster-whisper-large-v3").
+   *  With no baseUrl this names the local GGML model instead, e.g. "large-v3"
+   *  loads models/ggml-large-v3.bin (default: "base.en"). */
   model: string;
+  /** Spoken language hint for the local whisper.cpp binary, e.g. "yue" for
+   *  Cantonese. Empty means auto-detect, which mis-detects Cantonese badly.
+   *  Ignored by the English-only default model and by the remote API.
+   *  Optional in the type so existing fixtures stay typecheck-green; always
+   *  populated at runtime by `parseSettings`. */
+  language?: string;
+  /** Initial prompt for the local whisper.cpp binary. Whisper normalises spoken
+   *  Cantonese into standard written Chinese ("你現在試一下行不行") unless it is
+   *  primed with colloquial text, which flips the output to written Cantonese
+   *  ("你而家試下得唔得"). Carried across audio windows so long clips keep the
+   *  register. Optional for the same fixture reason as `language`. */
+  prompt?: string;
 }
 
 let cached: Settings | null = null;
@@ -723,6 +737,8 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
     stt: {
       baseUrl: typeof raw.stt?.baseUrl === "string" ? raw.stt.baseUrl.trim() : "",
       model: typeof raw.stt?.model === "string" ? raw.stt.model.trim() : "",
+      language: typeof raw.stt?.language === "string" ? raw.stt.language.trim() : "",
+      prompt: typeof raw.stt?.prompt === "string" ? raw.stt.prompt.trim() : "",
     },
     plugins: {
       preflightOnStart: raw.plugins?.preflightOnStart === true,

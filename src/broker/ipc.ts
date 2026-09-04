@@ -27,8 +27,8 @@
  */
 
 import { createServer, type Server, Socket } from "node:net";
-import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -37,6 +37,15 @@ import type { InboxMeta, InboxRow } from "./inbox";
 import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markDeliveredAnsweredThrough, maxDeliveredSeq, metaSource, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 import { mirrorMessage } from "../state/message-mirror";
 import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
+
+/**
+ * Credential file for inbound producers that are not lanes — currently the voice
+ * gateway, which turns speech into lane messages. Kept beside the socket so it
+ * inherits that directory's 0700 owner-only access.
+ */
+export function producerTokenFile(sockPath: string): string {
+  return join(dirname(sockPath), "producer.token");
+}
 
 /** Broker pings each shim on this cadence (epoch-ms `ts` echoed by `pong`). */
 export const PING_INTERVAL_MS = 10_000;
@@ -1463,6 +1472,48 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     }
   }
 
+  /**
+   * Secret presented by non-lane inbound producers. Regenerated per boot and
+   * never leaves this process except through the 0600 file written at listen.
+   */
+  const producerToken = randomBytes(24).toString("hex");
+
+  function verifyProducerToken(candidate: string): boolean {
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(producerToken);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  /**
+   * Inbound from a producer that is NOT a lane (the voice gateway). Deliberately
+   * does not go through `handleHello`: binding this socket to the target
+   * sessionKey would supersede — and disconnect — the lane it is delivering to.
+   * The connection stays unbound and is reaped by the hello deadline, so a
+   * producer connects, sends, reads its ack, and goes away.
+   */
+  async function handleInbound(c: Conn, msg: Record<string, unknown>): Promise<void> {
+    const token = asString(msg.token);
+    const sessionKey = asString(msg.sessionKey);
+    const content = asString(msg.content);
+    const meta = msg.meta as InboxMeta | undefined;
+    if (token === null || !verifyProducerToken(token)) {
+      logErr("inbound rejected: bad producer token");
+      safeWrite(c, { type: "inbound_result", ok: false, error: "unauthorized" });
+      return;
+    }
+    if (!sessionKey || !content || !meta?.message_id || !meta?.chat_id) {
+      safeWrite(c, { type: "inbound_result", ok: false, error: "missing sessionKey/content/meta" });
+      return;
+    }
+    try {
+      const rec = await sendInboundImpl(sessionKey, content, meta);
+      safeWrite(c, { type: "inbound_result", ok: true, seq: rec.seq, inserted: rec.inserted });
+    } catch (e) {
+      logErr(`inbound failed for ${sessionKey}: ${String(e)}`);
+      safeWrite(c, { type: "inbound_result", ok: false, error: String(e) });
+    }
+  }
+
   // ---- per-connection wiring ----
   const server: Server = createServer((socket: Socket) => {
     const conn: Conn = {
@@ -1505,6 +1556,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
               break;
             case "inbound_ack":
               handleInboundAck(conn, msg);
+              break;
+            case "inbound":
+              // Producer-authenticated injection from a non-lane source.
+              void handleInbound(conn, msg);
               break;
             case "reply":
               // fire-and-forget: a slow egress never blocks the read loop, and a
@@ -1625,6 +1680,13 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       resolve();
     });
   });
+
+  // Producer credential for non-lane inbound sources (the voice gateway). Lane
+  // tokens are minted per session and held only in memory, so an outside process
+  // has no way to present one; this file is the equivalent for producers. It
+  // lives beside the socket, in a directory that is already 0700, and is written
+  // fresh on every boot so a stale copy cannot authenticate against a new daemon.
+  writeFileSync(producerTokenFile(sockPath), producerToken, { mode: 0o600 });
 
   // ---- heartbeat loop: ping all bound lanes; recycle wedged ones ----
   // Liveness is judged by ELAPSED TIME since the last pong, not a counter that
