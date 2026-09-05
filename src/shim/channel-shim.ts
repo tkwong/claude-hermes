@@ -293,7 +293,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         "e.g. daily:09:00). Optional `expires_at` (ISO date or epoch ms) auto-cancels it. If the " +
         "daemon was down past a fire time it fires ONCE on boot (catch-up), never a burst. " +
         "Returns the schedule id + first fire time. Check list_schedules first to avoid " +
-        "registering a duplicate.",
+        "registering a duplicate. ALWAYS pass creation_key — it identifies the intended duty in this " +
+        "lane and is what stops a timeout, reconnect or replay from registering the same duty twice: " +
+        "use a stable descriptive key (e.g. monitoring-hourly), and reuse it unchanged after timeout, " +
+        "reconnect or replay. Never use a random retry id. Use a NEW key only for an intentionally " +
+        "distinct schedule (including recreating a cancelled duty). Changed payload under the same key " +
+        "is rejected. Omitting it still registers the schedule, but unguarded — a retry can then duplicate it.",
       inputSchema: {
         type: "object",
         required: ["spec", "prompt"],
@@ -311,6 +316,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           expires_at: {
             type: "string",
             description: "Optional: stop firing after this time (ISO date string or epoch ms)",
+          },
+          creation_key: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+            description: "Stable lane-scoped duty identity; reuse across retries/replay, new key for intentional distinct creation. Optional for now — omitting it leaves the creation unguarded against duplicates.",
           },
         },
       },
@@ -366,7 +377,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     return { content: [{ type: "text", text: renderLanes(ack.lanes ?? []) }] };
   }
   if (req.params.name === "schedule_task") {
-    const a = req.params.arguments as { spec: string; prompt: string; expires_at?: string | number };
+    const a = req.params.arguments as { spec: string; prompt: string; expires_at?: string | number; creation_key?: string };
     if (!BROKER_MODE) {
       return { isError: true, content: [{ type: "text", text: "schedule_task requires broker mode" }] };
     }
@@ -375,7 +386,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (!spec || !prompt) {
       return { isError: true, content: [{ type: "text", text: "spec and prompt are required" }] };
     }
-    const ack = await rpcScheduleTask({ spec, prompt, expires_at: a.expires_at });
+    // A key that was SUPPLIED must be well-formed — a blank or oversized one would
+    // silently degrade to the unguarded path. A key that was never supplied is
+    // accepted and warned about: rejecting it would cost a lane its schedule
+    // outright during a shim/broker version skew, which is the worse failure.
+    if (a.creation_key !== undefined && (typeof a.creation_key !== "string" || !a.creation_key.trim() || a.creation_key.length > 256)) {
+      return { isError: true, content: [{ type: "text", text: "creation_key must be a stable nonblank string of at most 256 characters; reuse it on retries and replay" }] };
+    }
+    if (a.creation_key === undefined) {
+      process.stderr.write(`[shim ${SESSION_KEY}] schedule_task called without creation_key; creation is UNGUARDED against retry/replay duplicates\n`);
+    }
+    const ack = await rpcScheduleTask({ spec, prompt, expires_at: a.expires_at, creation_key: a.creation_key });
     if (!ack.ok || ack.id === undefined) {
       return { isError: true, content: [{ type: "text", text: ack.error ?? "schedule_task failed" }] };
     }
@@ -1147,11 +1168,20 @@ function rpcListLanes(): Promise<ListLanesAck> {
   });
 }
 
+let scheduleCreationVersion: unknown;
+
 function rpcScheduleTask(args: {
   spec: string;
   prompt: string;
   expires_at?: string | number;
+  creation_key?: string;
 }): Promise<ScheduleTaskAck> {
+  // Version skew is not a reason to refuse the duty. A broker that predates
+  // creation receipts ignores the extra field and registers the schedule as it
+  // always did; we only lose the dedupe guarantee, and we say so.
+  if (scheduleCreationVersion !== 1 && args.creation_key !== undefined) {
+    process.stderr.write(`[shim ${SESSION_KEY}] broker does not advertise schedule creation receipts; creation is UNGUARDED against retry/replay duplicates\n`);
+  }
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<ScheduleTaskAck>((resolve) => {
     if (!sock || sock.destroyed) {
@@ -1169,6 +1199,7 @@ function rpcScheduleTask(args: {
       spec: args.spec,
       prompt: args.prompt,
       expires_at: args.expires_at,
+      creation_key: args.creation_key,
     });
   });
 }
@@ -1209,6 +1240,7 @@ function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
       exactCompletionSupported = msg.completionScope === "exact-v1";
+      scheduleCreationVersion = msg.scheduleCreationVersion;
       // Reset backoff ONLY after the broker has VERIFIED our token (hello_ack),
       // not on bare TCP connect. A shim holding a rotated/stale token connects
       // fine but is rejected at hello (socket destroyed); resetting on connect
@@ -1527,6 +1559,7 @@ function connectBroker(): void {
     process.stderr.write(`[shim ${SESSION_KEY}] socket closed; scheduling reconnect\n`);
     sock = null;
     exactCompletionSupported = false;
+    scheduleCreationVersion = undefined;
     failAllPending("broker socket closed");
     scheduleReconnect();
   });

@@ -143,6 +143,19 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  test("schedule tool carries stable identity across separate MCP calls", async () => {
+    await ipc.sendInbound(SESSION_KEY, "schedule duty", { chat_id: "schedule-chat", message_id: "schedule-request", user: "test", user_id: "test-user", ts: new Date().toISOString(), cwd: "/tmp/test" });
+    const args = { spec: "every:60", prompt: "check", creation_key: "stable-duty" };
+    const first = await request(80, "tools/call", { name: "schedule_task", arguments: args });
+    const retry = await request(81, "tools/call", { name: "schedule_task", arguments: args });
+    expect((first.result as { isError?: boolean }).isError).not.toBe(true);
+    expect(retry.result).toEqual(first.result);
+    // A shim/broker version skew must never cost a lane its schedule: no key is
+    // accepted (unguarded, so a retry can duplicate) rather than rejected.
+    const missing = await request(82, "tools/call", { name: "schedule_task", arguments: { spec: "every:60", prompt: "check" } });
+    expect((missing.result as { isError?: boolean }).isError).not.toBe(true);
+  });
+
   test("silent reply with no scope fails without posting or guessing", async () => {
     // No inbound was routed here: neither post the reason nor guess another row.
     const res = await request(2, "tools/call", {

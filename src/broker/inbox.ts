@@ -141,6 +141,15 @@ CREATE TABLE IF NOT EXISTS schedules (
   expires_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules (enabled, next_fire_at);
+-- Durable creation receipts deliberately outlive cancellation/expiry. No FK:
+-- replay must never resurrect a deleted schedule.
+CREATE TABLE IF NOT EXISTS schedule_creations (
+  session_key TEXT NOT NULL,
+  creation_key TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  result TEXT NOT NULL,
+  PRIMARY KEY (session_key, creation_key)
+);
 `;
 
 /**

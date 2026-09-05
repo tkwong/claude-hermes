@@ -723,7 +723,13 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     } catch (e) {
       logErr(`replay query failed for ${sessionKey}: ${String(e)}`);
     }
-    safeWrite(conn, { type: "hello_ack", sessionKey, replayCount: rows.length, completionScope: "exact-v1" });
+    safeWrite(conn, {
+      type: "hello_ack",
+      sessionKey,
+      replayCount: rows.length,
+      completionScope: "exact-v1",
+      scheduleCreationVersion: 1,
+    });
     for (const row of rows) {
       deliverRow(conn, sessionKey, row, { replayed: true });
     }
@@ -1338,6 +1344,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           spec,
           prompt,
           expiresAt,
+          creationKey: msg.creation_key as string | undefined,
         },
         now(),
       );

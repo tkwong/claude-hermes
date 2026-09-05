@@ -1459,6 +1459,37 @@ describe("broker ipc (fake shim)", () => {
   // creation route (chat_id + cwd + source) comes from the caller's OWN latest
   // inbox row, so a lane can only ever schedule into its own chat.
   describe("persistent schedules — shim tool handlers", () => {
+    test("creation key survives new RPC and replay connection, rejects mismatches and invalid keys", async () => {
+      const sk = "lane-creation";
+      const shim = new FakeShim(sockPath);
+      await shim.hello(sk, token, 1);
+      const hello = await shim.waitFor((m) => m.type === "hello_ack");
+      expect(hello.scheduleCreationVersion).toBe(1);
+      await ipc.sendInbound(sk, "create duty", metaFor(sk, "creation-inbound"));
+      const payload = { type: "schedule_task", sessionKey: "forged", creation_key: "monitor-hourly", spec: "every:3600", prompt: "check" };
+      shim.send({ ...payload, rpcId: "first" });
+      const first = await shim.waitFor((m) => m.rpcId === "first");
+      expect(first.ok).toBe(true);
+      shim.close(); // ACK can be lost to the caller; no in-memory RPC identity survives.
+      const replay = new FakeShim(sockPath);
+      await replay.hello(sk, token, 2);
+      await replay.waitFor((m) => m.type === "hello_ack");
+      replay.send({ ...payload, rpcId: "retry" });
+      const retry = await replay.waitFor((m) => m.rpcId === "retry");
+      expect(retry.id).toBe(first.id);
+      expect(retry.nextFireAt).toBe(first.nextFireAt);
+      replay.send({ ...payload, rpcId: "mismatch", prompt: "changed" });
+      expect((await replay.waitFor((m) => m.rpcId === "mismatch")).ok).toBe(false);
+      for (const key of [null, 42, "", " ", "x".repeat(257)]) {
+        replay.send({ ...payload, rpcId: `invalid-${String(key)}`, creation_key: key });
+        expect((await replay.waitFor((m) => m.rpcId === `invalid-${String(key)}`)).ok).toBe(false);
+      }
+      replay.send({ ...payload, rpcId: "distinct", creation_key: "intentional-second" });
+      expect((await replay.waitFor((m) => m.rpcId === "distinct")).id).not.toBe(first.id);
+      expect(listSchedules(db, sk)).toHaveLength(2);
+      expect(listSchedules(db, "forged")).toHaveLength(0);
+      replay.close();
+    });
     test("schedule_task creates a row for the AUTHED lane from its own inbox route (forged frame key ignored)", async () => {
       const sk = "lane-sched-1";
       const shim = new FakeShim(sockPath);
