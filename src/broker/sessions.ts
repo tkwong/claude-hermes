@@ -949,6 +949,10 @@ const SIGNATURE_TAIL_LINES = 12;
  *  dialog and glue unrelated chat output onto the prompt. */
 const PROMPT_LOOKBACK_LINES = 12;
 
+/** Cap on the surfaced prompt text. Sized well under postSelectorButtons' own
+ *  1900-char Discord cap so the question always fits alongside the buttons. */
+const PROMPT_MAX_CHARS = 700;
+
 /**
  * Parse a captured tmux pane showing a Claude Code selector into a structured
  * option list for rendering as Discord buttons.
@@ -1077,7 +1081,17 @@ export function parseSelectorOptions(
     promptParts.unshift(line);
   }
 
-  const prompt = promptParts.join(" ").trim().slice(0, 300) || "Choose an option";
+  // Truncate from the HEAD, not the tail. The walk collects top-down, so the
+  // decision-relevant text — a tool description and the question itself ("Do
+  // you want to proceed?") — sits at the END, while a long command sits at the
+  // start. slice(0, 300) therefore kept the least useful half and threw the
+  // question away: 2026-09-05 a bash permission prompt reached Discord as 300
+  // chars of raw ffmpeg, truncated mid-path, with no question on it at all,
+  // and Benjamin could not tell what he was being asked ("無頭無尾我唔知問乜").
+  const joined = promptParts.join(" ").trim();
+  const prompt =
+    (joined.length > PROMPT_MAX_CHARS ? `… ${joined.slice(-PROMPT_MAX_CHARS)}` : joined) ||
+    "Choose an option";
 
   return { prompt, options };
 }

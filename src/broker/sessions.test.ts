@@ -4009,6 +4009,49 @@ test("parseSelectorOptions: a 2+ blank run stops the prompt walk (no unrelated p
   expect(result!.prompt).toBe("Do you want to proceed?");
 });
 
+test("parseSelectorOptions: a long command does not push the question out of the prompt (regression 2026-09-05)", () => {
+  // A bash permission dialog puts the command ABOVE the question, so a
+  // head-first cap spent the whole budget on the command and surfaced 300
+  // chars of raw ffmpeg with no question attached — the user saw an
+  // unanswerable wall of paths. The tail is what has to survive.
+  const cmd =
+    'ffmpeg -y -loglevel error -i /tmp/azure-tts/sinji_1.wav -b:a 96k "/tmp/ab2/1-sinji-now.mp3" ' +
+    'ffmpeg -y -loglevel error -i /tmp/azure-tts/zh-HK-HiuMaanNeural_1.wav -b:a 96k "/tmp/ab2/2-azure-HiuMaan-female.mp3" ' +
+    'ffmpeg -y -loglevel error -i /tmp/azure-tts/zh-HK-WanLungNeural_1.wav -b:a 96k "/tmp/ab2/3-azure-WanLung-male.mp3" ' +
+    'ffmpeg -y -loglevel error -i /tmp/azure-tts/zh-HK-HiuGaaiNeural_1.wav -b:a 96k "/tmp/ab2/4-azure-HiuGaai-female.mp3"';
+  const pane = [
+    "  Bash command",
+    "",
+    `  ${cmd}`,
+    "  Convert the Azure TTS samples to mp3 for A/B comparison",
+    "",
+    "  Do you want to proceed?",
+    "",
+    "  \u276f 1. Yes",
+    "    2. Yes, and don't ask again for similar commands in /Users/x",
+    "    3. No",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result).not.toBeNull();
+  expect(result!.prompt).toContain("Do you want to proceed?");
+  expect(result!.prompt).toContain("Convert the Azure TTS samples");
+  expect(result!.options.map((o) => o.keys)).toEqual(["1", "2", "3"]);
+});
+
+test("parseSelectorOptions: over-long prompt elides the HEAD and keeps the question", () => {
+  const pane = [
+    `  ${"x".repeat(1200)}`,
+    "  Do you want to proceed?",
+    "",
+    "  \u276f 1. Yes",
+    "    2. No",
+  ].join("\n");
+  const result = parseSelectorOptions(pane);
+  expect(result!.prompt.startsWith("… ")).toBe(true);
+  expect(result!.prompt).toContain("Do you want to proceed?");
+  expect(result!.prompt.length).toBeLessThanOrEqual(702);
+});
+
 test("parseSelectorOptions: (y/n) line → Yes/No with enter:true", () => {
   const pane = "Are you sure you want to proceed with building the project (y/n)";
   const result = parseSelectorOptions(pane);
