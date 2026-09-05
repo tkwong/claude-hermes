@@ -70,6 +70,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         "replay. So if you intend to keep typing, you MUST pass `final:false`, otherwise the row is " +
         "closed and a crash before your real answer loses it. (For short progress notes prefer the " +
         "`progress` tool, which edits one status line in place.) " +
+        "Completion defaults to ONE oldest unanswered message in this chat, NOT everything delivered. " +
+        "For a combined answer or out-of-order work, pass completed_seqs with the exact inbound_seq " +
+        "values from channel metadata that this reply fully resolves (max 128). Include every covered " +
+        "message in a replayed batch so it does not replay again; never include unfinished work. " +
+        "For cross-chat answers, explicitly select the source inbound_seq(s). reply_to is quoting only. " +
         "To REACT to a message with an emoji, include `[react:👍]` anywhere in `text` AND set " +
         "`reply_to` to that message's id (the message_id attribute in the <channel> frame) — the " +
         "reaction lands on that message; remaining text is sent as a normal message (omit text " +
@@ -87,6 +92,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           chat_id: { type: "string", description: "Discord channel/thread id from meta.chat_id" },
           text: { type: "string" },
+          completed_seqs: {
+            type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 128, uniqueItems: true,
+            description: "Exact inbound_seq values fully answered by this final reply; omit for one oldest message in this chat. Required for batches or cross-chat completion.",
+          },
           final: {
             type: "boolean",
             description:
@@ -496,6 +505,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     text: string;
     final?: boolean;
     silent?: boolean;
+    completed_seqs?: number[];
     reply_to?: string;
     files?: string[];
   };
@@ -517,17 +527,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     // 'delivered' forever (it then replayed as a spurious duplicate after the
     // next recycle). Consume only on a successful FINAL reply.
     const seq = isFinal ? peekInboundSeqFor(a.chat_id) : undefined;
+    const completedSeqs = a.completed_seqs ?? (seq === undefined ? undefined : [seq]);
+    if (a.completed_seqs !== undefined && (!isFinal || !Array.isArray(a.completed_seqs) ||
+        a.completed_seqs.length === 0 || a.completed_seqs.length > 128 ||
+        a.completed_seqs.some((s) => !Number.isSafeInteger(s) || s <= 0) ||
+        new Set(a.completed_seqs).size !== a.completed_seqs.length)) {
+      return { isError: true, content: [{ type: "text", text: "completed_seqs requires a final reply and 1..128 unique positive integers" }] };
+    }
+    if ((completedSeqs || silent) && !exactCompletionSupported) {
+      return { isError: true, content: [{ type: "text", text: "broker does not support exact completion scope; upgrade broker before completing obligations" }] };
+    }
+    if (silent && !completedSeqs) {
+      return { isError: true, content: [{ type: "text", text: "silent completion requires an inbound scope; pass completed_seqs" }] };
+    }
     const ack = await rpcReply({
       chat_id: a.chat_id,
       text: a.text,
       reply_to: a.reply_to,
       files: a.files,
-      seq,
-      // Normally final only when a seq resolved. A silent ack must be final even
-      // with NO seq: the broker honours `silent` on final frames only, so
-      // downgrading here would post the text instead of suppressing it. Its
-      // no-seq branch still closes the lane's oldest open row.
-      final: silent || seq !== undefined,
+      completed_seqs: completedSeqs,
+      final: completedSeqs !== undefined,
       silent,
     });
     if (!ack.ok) {
@@ -536,7 +555,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         content: [{ type: "text", text: ack.error ?? "reply failed" }],
       };
     }
-    if (seq !== undefined) clearInboundSeqFor(a.chat_id);
+    if (completedSeqs) {
+      for (const [chat, queue] of unansweredSeqsByChat) {
+        const remaining = queue.filter((s) => !completedSeqs.includes(s));
+        if (remaining.length) unansweredSeqsByChat.set(chat, remaining);
+        else unansweredSeqsByChat.delete(chat);
+      }
+    }
     // Don't echo the broker's "sent" for a reply that was deliberately not sent.
     return { content: [{ type: "text", text: silent ? "silent-ack (nothing posted)" : ack.id }] };
   }
@@ -659,6 +684,7 @@ function createFrameDecoder(
 }
 
 let sock: Socket | null = null;
+let exactCompletionSupported = false;
 const pending = new Map<string, (ack: ReplyAck) => void>();
 // Per-chat FIFO of UNANSWERED inbound seqs so the reply tool can correlate each
 // reply to the right inbound. A single slot was wrong: two user messages for one
@@ -916,6 +942,7 @@ function rpcReply(args: {
   seq?: number;
   final?: boolean;
   silent?: boolean;
+  completed_seqs?: number[];
 }): Promise<ReplyAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<ReplyAck>((resolve) => {
@@ -939,6 +966,7 @@ function rpcReply(args: {
       seq: args.seq,
       final: args.final,
       silent: args.silent,
+      completed_seqs: args.completed_seqs,
     });
   });
 }
@@ -1143,6 +1171,7 @@ function rpcCancelSchedule(args: { id: number }): Promise<CancelScheduleAck> {
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
+      exactCompletionSupported = msg.completionScope === "exact-v1";
       // Reset backoff ONLY after the broker has VERIFIED our token (hello_ack),
       // not on bare TCP connect. A shim holding a rotated/stale token connects
       // fine but is rejected at hello (socket destroyed); resetting on connect
@@ -1166,6 +1195,7 @@ function handleFrame(msg: Record<string, unknown>): void {
       // and then replayed (e.g. shim dropped before acking, reconnected) must
       // NOT be shown to Claude twice.
       const alreadyEmitted = seq !== undefined && seq <= maxEmittedSeq;
+      if (seq !== undefined) meta.inbound_seq = seq;
       if (!alreadyEmitted) {
         if (chatId !== undefined && seq !== undefined) trackInboundSeqFor(chatId, seq);
         if (seq !== undefined) maxEmittedSeq = seq;
@@ -1430,6 +1460,7 @@ function failAllPending(reason: string): void {
 }
 
 function connectBroker(): void {
+  exactCompletionSupported = false;
   const decode = createFrameDecoder(handleFrame, () => {
     // Oversized frame from the broker: destroy + let 'close' schedule reconnect.
     try {
@@ -1458,6 +1489,7 @@ function connectBroker(): void {
   s.on("close", () => {
     process.stderr.write(`[shim ${SESSION_KEY}] socket closed; scheduling reconnect\n`);
     sock = null;
+    exactCompletionSupported = false;
     failAllPending("broker socket closed");
     scheduleReconnect();
   });

@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, InboxRow } from "./inbox";
-import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markDeliveredAnsweredThrough, maxDeliveredSeq, metaSource, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markCompleted, validateCompletionScope, metaSource, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 import { mirrorMessage } from "../state/message-mirror";
 import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
 
@@ -208,7 +208,7 @@ export interface BrokerIpcOptions {
      *
      * Suppression lives at the platform layer rather than being an early return
      * in this module so a silent ack rides the IDENTICAL row-closing path as a
-     * real one (reply-chain serialization, markAnsweredThrough, the widen call)
+     * real one (reply-chain serialization and exact completion scope)
      * and cannot drift from it. A platform impl that ignores the flag posts an
      * extra message — noisy, but it never strands an unanswered row.
      */
@@ -714,7 +714,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     } catch (e) {
       logErr(`replay query failed for ${sessionKey}: ${String(e)}`);
     }
-    safeWrite(conn, { type: "hello_ack", sessionKey, replayCount: rows.length });
+    safeWrite(conn, { type: "hello_ack", sessionKey, replayCount: rows.length, completionScope: "exact-v1" });
     for (const row of rows) {
       deliverRow(conn, sessionKey, row, { replayed: true });
     }
@@ -777,7 +777,6 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const files = Array.isArray(msg.files)
       ? msg.files.filter((f): f is string => typeof f === "string")
       : undefined;
-    const seq = asNumber(msg.seq);
     // The FINAL reply of a turn closes the inbox row. Progress replies set
     // final=false (or omit it) so a long turn's intermediate replies never mark
     // the row answered prematurely — the row stays replayable until the final
@@ -810,51 +809,22 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const prev = replyChains.get(sessionKey) ?? Promise.resolve();
     const run = prev.then(async () => {
       try {
+        // Validate inside the serialization chain, BEFORE any platform side effect.
+        // Legacy seq means exactly one row, never a prefix. No-seq finals fail closed.
+        if (msg.completed_seqs !== undefined && (!isFinal || msg.seq !== undefined)) {
+          throw new Error("completed_seqs requires final:true and must not be combined with seq");
+        }
+        const completedSeqs = isFinal
+          ? validateCompletionScope(db, sessionKey, msg.completed_seqs ?? (msg.seq === undefined ? undefined : [msg.seq]))
+          : undefined;
         await withTimeout(
           opts.onReply({ sessionKey, chatId, text, replyTo, files, final: isFinal, silent }),
           egressTimeoutMs,
           `onReply(${sessionKey})`,
         );
-        // Mark answered ONLY on the final reply (idempotent on an already-
-        // answered row). Progress replies leave the row open + replayable.
-        if (isFinal && seq !== null) {
-          try {
-            // Close the WHOLE replayed batch ≤ seq, not just this one row (#57):
-            // a lane that answers a multi-row replay with one final reply otherwise
-            // leaves the earlier rows delivered-not-answered → they replay forever.
-            markAnsweredThrough(db, sessionKey, seq);
-            // 2026-07-18 又答兩次: the shim's FIFO correlates a final reply to the
-            // OLDEST open row, so one reply covering several delivered rows left
-            // the newer ones owed — the nudge then chased an already-sent answer
-            // and the lane "answered twice". A FINAL reply closes everything the
-            // lane has SEEN (delivered); pending (unseen) rows stay replayable.
-            const widen = maxDeliveredSeq(db, sessionKey);
-            if (widen !== null && widen > seq) markDeliveredAnsweredThrough(db, sessionKey, widen);
-          } catch (e) {
-            logErr(`markAnsweredThrough(${sessionKey}, ${seq}) failed: ${String(e)}`);
-          }
-          // Row is closed — its delivery cache entry (if any survived) is dead.
-          seqToMsgId.delete(seq);
-        } else if (isFinal) {
-          // Final reply with NO resolvable seq: the reply targeted a different
-          // chat than the inbound (redirect into an existing thread, cross-chat
-          // answer), so the shim's per-chat FIFO couldn't supply one. The lane
-          // has still declared its turn DONE — close its oldest open row, else
-          // it replays on every reconnect for 48h and trips the reply-SLA into
-          // recycling a lane that did answer (#77).
-          try {
-            const open = unansweredSince(db, sessionKey);
-            if (open) {
-              markAnsweredThrough(db, sessionKey, open.seq);
-              seqToMsgId.delete(open.seq);
-            }
-            // Same widen as the resolvable-seq path: final = the lane is done
-            // with everything it has seen.
-            const widen = maxDeliveredSeq(db, sessionKey);
-            if (widen !== null) markDeliveredAnsweredThrough(db, sessionKey, widen);
-          } catch (e) {
-            logErr(`final-no-seq close for ${sessionKey} failed: ${String(e)}`);
-          }
+        if (completedSeqs) {
+          markCompleted(db, sessionKey, completedSeqs);
+          for (const completed of completedSeqs) seqToMsgId.delete(completed);
         }
         safeWrite(c, { type: "reply_ack", sessionKey, rpcId, ok: true, id: "sent" });
       } catch (e) {
