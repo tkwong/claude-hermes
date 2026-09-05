@@ -14,20 +14,58 @@ import { whisperDir } from "./paths";
 
 const CFG = (() => {
   const root = whisperDir();
-  const modelName = "base.en";
   return {
     root,
     bin: join(root, "bin"),
     lib: join(root, "lib"),
     models: join(root, "models"),
     scratch: join(root, "tmp"),
-    modelName,
-    modelFileName: `ggml-${modelName}.bin`,
-    modelUrl: `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${modelName}.bin`,
+    defaultModelName: "base.en",
     oggBridge: fileURLToPath(new URL("./ogg.mjs", import.meta.url)),
     pluginRoot: fileURLToPath(new URL("..", import.meta.url)),
   } as const;
 })();
+
+// The local model is settings-driven so a multilingual one ("large-v3") can
+// replace the English-only default without a code change. Resolved per call
+// rather than at import time because settings load after this module does.
+function modelName(): string {
+  try {
+    const stt = getSettings().stt;
+    // stt.model names the REMOTE model whenever baseUrl is set, so only read it
+    // as a local GGML name when there is no remote backend to send audio to.
+    if (!stt?.baseUrl && stt?.model) return stt.model;
+  } catch {
+    // Settings not loaded yet (early warmup) — fall through to the default.
+  }
+  return CFG.defaultModelName;
+}
+
+function modelFileName(): string {
+  return `ggml-${modelName()}.bin`;
+}
+
+function modelUrl(): string {
+  return `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${modelFileName()}`;
+}
+
+/** Spoken-language hint for the binary; "" means let whisper auto-detect. */
+function modelLanguage(): string {
+  try {
+    return getSettings().stt?.language ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** Initial prompt that primes the transcript's register; "" means none. */
+function modelPrompt(): string {
+  try {
+    return getSettings().stt?.prompt ?? "";
+  } catch {
+    return "";
+  }
+}
 
 interface ArchiveSource {
   url: string;
@@ -92,7 +130,7 @@ function binaryPath(): string {
 }
 
 function modelPath(): string {
-  return join(CFG.models, CFG.modelFileName);
+  return join(CFG.models, modelFileName());
 }
 
 async function pathExists(p: string): Promise<boolean> {
@@ -287,14 +325,14 @@ async function installModel(): Promise<void> {
   const dest = modelPath();
   if (await pathExists(dest)) return;
   await mkdir(CFG.models, { recursive: true });
-  console.log(`whisper: downloading model ${CFG.modelName}...`);
-  await fetchWithResume({ url: CFG.modelUrl, target: dest });
+  console.log(`whisper: downloading model ${modelName()}...`);
+  await fetchWithResume({ url: modelUrl(), target: dest });
   console.log("whisper: model ready");
 }
 
 async function provisionAssets(): Promise<void> {
   const t0 = Date.now();
-  console.log(`whisper warmup: start root=${CFG.root} model=${CFG.modelName}`);
+  console.log(`whisper warmup: start root=${CFG.root} model=${modelName()}`);
   await mkdir(CFG.root, { recursive: true });
   await mkdir(CFG.scratch, { recursive: true });
 
@@ -418,8 +456,19 @@ function runWhisper(wav: string): string {
   const libPathJoin = (existing: string | undefined) =>
     [CFG.lib, existing].filter(Boolean).join(":");
 
+  const language = modelLanguage();
+  const prompt = modelPrompt();
+  const args = [binaryPath(), "-m", modelPath(), "-f", wav, "--no-timestamps"];
+  // Auto-detect reads Cantonese as English partway through a sentence, so pass
+  // the hint through when one is configured.
+  if (language) args.push("-l", language);
+  // Whisper writes spoken Cantonese back as standard written Chinese unless an
+  // initial prompt primes it otherwise; carry it so windows past the first 30s
+  // keep the same register.
+  if (prompt) args.push("--prompt", prompt, "--carry-initial-prompt");
+
   const proc = Bun.spawnSync(
-    [binaryPath(), "-m", modelPath(), "-f", wav, "--no-timestamps"],
+    args,
     {
       stdout: "pipe",
       stderr: "pipe",
