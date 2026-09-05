@@ -142,10 +142,12 @@ dead, not busy — compare two captures a few seconds apart before concluding
 anything from a single screenshot.
 
 **Stranded inbox rows.** A row stays `delivered` (never `answered`) when a lane
-read the message but the turn didn't produce a final reply to that chat. Most of
-the historical causes are fixed (`markAnsweredThrough` closes every row ≤ the
-answered seq for that lane, and replay is capped at
-`REPLAY_MAX_DELIVERED_AGE_MS` = 48h so an old backlog can't jam a cold start).
+read the message but no successful final reply explicitly completed it. Final
+replies now close only their exact scope (#94), never a prefix or all delivered
+rows. The shim defaults to one oldest unanswered message in the destination chat;
+combined, out-of-order, and cross-chat answers must pass `completed_seqs` from
+channel `meta.inbound_seq`. Progress closes nothing; silent completion uses the
+same exact scope. Replay is capped at `REPLAY_MAX_DELIVERED_AGE_MS` = 48h.
 To clear them deliberately anyway (back up first):
 
 ```bash
@@ -250,10 +252,10 @@ have shipped; the state of each is recorded here so the list isn't re-litigated.
 
 **Shipped:**
 
-3. **create_thread leaving the parent inbox row unanswered** — replaced by
-   `markAnsweredThrough`, which closes every row ≤ the answered seq for that
-   lane instead of assuming 1 inbound → 1 reply. The 48h replay cap bounds any
-   row that still slips through.
+3. **create_thread leaving the parent inbox row unanswered** — thread creation
+   retains its existing parent-row handoff path. Reply completion is separate:
+   #94 replaces implicit prefix/backlog closure with validated `completed_seqs`.
+   A combined reply must name every covered row; unfinished rows remain owed.
 4. **`knownDMs` surviving allowlist revocation** — `clearDiscordAuthCaches()` is
    called from the settings hot-reload when `allowedUserIds` changes.
 5. **Shim RPC acks with no deadline** — `RPC_ACK_TIMEOUT_MS` (default 90s,

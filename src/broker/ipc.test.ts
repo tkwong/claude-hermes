@@ -107,6 +107,7 @@ describe("broker ipc (fake shim)", () => {
   let sockPath: string;
   let replies: Recorded[];
   let token: string;
+  let replyHook: (() => Promise<void>) | undefined;
   const ensured: string[] = [];
   const recycled: string[] = [];
   const disconnected: string[] = [];
@@ -116,6 +117,7 @@ describe("broker ipc (fake shim)", () => {
     db = openInbox(":memory:");
     sockPath = join(dir, "broker.sock");
     replies = [];
+    replyHook = undefined;
     ensured.length = 0;
     recycled.length = 0;
     disconnected.length = 0;
@@ -124,6 +126,7 @@ describe("broker ipc (fake shim)", () => {
       sockPath,
       inboxDb: db,
       onReply: async (r) => {
+        await replyHook?.();
         replies.push({
           sessionKey: r.sessionKey,
           chatId: r.chatId,
@@ -295,7 +298,7 @@ describe("broker ipc (fake shim)", () => {
     shim2.close();
   });
 
-  test("#57: one final reply closes the WHOLE replayed backlog (≤ seq), not just the triggering row", async () => {
+  test("#57: explicit final batch closes the whole replayed backlog", async () => {
     const shim = new FakeShim(sockPath);
     await shim.hello("s-batch", token, 7);
     await shim.waitFor((m) => m.type === "hello_ack");
@@ -308,15 +311,14 @@ describe("broker ipc (fake shim)", () => {
       shim.send({ type: "inbound_ack", sessionKey: "s-batch", seq });
     }
 
-    // The lane reads the whole batch and emits ONE final reply, tagged with the
-    // latest seq (what the shim attaches for the turn).
+    // The lane explicitly declares all three covered obligations in ONE reply.
     shim.send({
       type: "reply",
       sessionKey: "s-batch",
       rpcId: "rb",
       chat_id: "chan-A",
       text: "answered the batch",
-      seq: r3.seq,
+      completed_seqs: [r1.seq, r2.seq, r3.seq],
       final: true,
     });
     await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "rb");
@@ -331,7 +333,7 @@ describe("broker ipc (fake shim)", () => {
     shim2.close();
   });
 
-  test("final reply closes ALL delivered rows, not just ≤ the FIFO-correlated seq; pending rows stay open (2026-07-18 又答兩次)", async () => {
+  test("explicit batch closes A+B but leaves unseen C replayable (2026-07-18 regression)", async () => {
     const shim = new FakeShim(sockPath);
     await shim.hello("s-widen", token, 8);
     await shim.waitFor((m) => m.type === "hello_ack");
@@ -343,15 +345,14 @@ describe("broker ipc (fake shim)", () => {
     shim.send({ type: "inbound_ack", sessionKey: "s-widen", seq: rB.seq });
     const rC = await ipc.sendInbound("s-widen", "qC", metaFor("s-widen", "wC")); // no ack → unseen
 
-    // One final reply covering A+B, FIFO-correlated to the OLDEST seq (A) — the
-    // exact shape that left B owed and sent the nudge chasing a sent answer.
+    // A combined answer declares A+B rather than guessing from a FIFO head.
     shim.send({
       type: "reply",
       sessionKey: "s-widen",
       rpcId: "rw",
       chat_id: "chan-A",
       text: "covers A and B",
-      seq: rA.seq,
+      completed_seqs: [rA.seq, rB.seq],
       final: true,
     });
     await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "rw");
@@ -364,6 +365,85 @@ describe("broker ipc (fake shim)", () => {
     expect(ack2.replayCount).toBe(1); // only C
     shim.close();
     shim2.close();
+  });
+
+  test("#94 legacy final closes exactly its seq, neither earlier nor later delivered rows", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("scope", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const rows = [];
+    for (const id of ["A", "B", "C"]) {
+      const row = await ipc.sendInbound("scope", id, metaFor("scope", id));
+      rows.push(row.seq);
+      shim.send({ type: "inbound_ack", seq: row.seq });
+    }
+    shim.send({ type: "reply", rpcId: "exact", chat_id: "chan-A", text: "B done", final: true, seq: rows[1] });
+    expect((await shim.waitFor((m) => m.rpcId === "exact")).ok).toBe(true);
+    expect(["A", "B", "C"].map((id) => getRowByMsgId(db, id)?.state)).toEqual(["delivered", "answered", "delivered"]);
+    shim.close();
+    const replay = new FakeShim(sockPath);
+    await replay.hello("scope", token, 2);
+    expect((await replay.waitFor((m) => m.type === "hello_ack")).replayCount).toBe(2);
+    replay.close();
+  });
+
+  test("#94 in-flight egress never widens to a newly delivered obligation; failed batch remains owed", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("race", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const a = await ipc.sendInbound("race", "A", metaFor("race", "race-A"));
+    shim.send({ type: "inbound_ack", seq: a.seq });
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    replyHook = async () => { entered(); await gate; };
+    shim.send({ type: "reply", rpcId: "race-final", chat_id: "chan-A", text: "A done", final: true, completed_seqs: [a.seq] });
+    await started;
+    const b = await ipc.sendInbound("race", "B", metaFor("race", "race-B"));
+    shim.send({ type: "inbound_ack", seq: b.seq });
+    await ipc.awaitDelivered("race", "race-B", 1000);
+    release();
+    expect((await shim.waitFor((m) => m.rpcId === "race-final")).ok).toBe(true);
+    expect(getRowByMsgId(db, "race-B")?.state).toBe("delivered");
+    replyHook = async () => { throw new Error("fake egress failure"); };
+    shim.send({ type: "reply", rpcId: "failed", chat_id: "chan-A", text: "B done", final: true, completed_seqs: [a.seq, b.seq] });
+    expect((await shim.waitFor((m) => m.rpcId === "failed")).ok).toBe(false);
+    expect(getRowByMsgId(db, "race-B")?.state).toBe("delivered");
+    replyHook = undefined;
+    shim.send({ type: "reply", rpcId: "retry", chat_id: "chan-A", text: "B done", final: true, completed_seqs: [a.seq, b.seq] });
+    expect((await shim.waitFor((m) => m.rpcId === "retry")).ok).toBe(true);
+    expect(getRowByMsgId(db, "race-B")?.state).toBe("answered");
+    shim.close();
+  });
+
+  test("#94 invalid scopes fail before egress and never guess an obligation", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("scope", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const a = await ipc.sendInbound("scope", "A", metaFor("scope", "A"));
+    shim.send({ type: "inbound_ack", seq: a.seq });
+    const pending = await ipc.sendInbound("scope", "P", metaFor("scope", "P"));
+    const foreign = await ipc.sendInbound("other", "X", metaFor("other", "X"));
+    const invalid = [
+      {}, { silent: true }, { seq: 999999 }, { seq: -1 }, { seq: 1.5 }, { seq: "1" },
+      { seq: foreign.seq }, { seq: pending.seq }, { completed_seqs: [] },
+      { completed_seqs: "all" }, { completed_seqs: null }, { completed_seqs: [a.seq, a.seq] },
+      { completed_seqs: [Number.MAX_SAFE_INTEGER + 1] },
+      { completed_seqs: Array.from({ length: 129 }, (_, i) => i + 1) },
+      { completed_seqs: [a.seq], final: false },
+      { completed_seqs: [a.seq, pending.seq] }, { completed_seqs: [a.seq, foreign.seq] },
+      { completed_seqs: [a.seq], seq: a.seq },
+    ];
+    for (const [i, scope] of invalid.entries()) {
+      const rpcId = `invalid-${i}`;
+      shim.send({ type: "reply", rpcId, chat_id: "chan-A", text: "no", final: true, ...scope });
+      expect((await shim.waitFor((m) => m.rpcId === rpcId)).ok).toBe(false);
+      expect(getRowByMsgId(db, "A")?.state).toBe("delivered");
+      expect(getRowByMsgId(db, "P")?.state).toBe("pending");
+    }
+    expect(replies).toHaveLength(0);
+    shim.close();
   });
 
   test("progress reply (no seq / final:false) does NOT mark answered → row still replays", async () => {
@@ -1090,11 +1170,8 @@ describe("broker ipc (fake shim)", () => {
     rmSync(dir2, { recursive: true, force: true });
   });
 
-  // #77: a FINAL reply that carries no seq (the reply targeted a different chat
-  // than the inbound, so the shim's per-chat FIFO couldn't resolve one) must still
-  // close the lane's oldest open row — otherwise it replays for 48h and the
-  // reply-SLA recycles a lane that did answer.
-  test("final reply with no seq closes the lane's oldest open row", async () => {
+  // #77 cross-chat completion stays supported, but must identify its source row.
+  test("cross-chat final explicitly closes the source obligation", async () => {
     const shim = new FakeShim(sockPath);
     await shim.hello("xchat", token, 8);
     await shim.waitFor((m) => m.type === "hello_ack");
@@ -1104,17 +1181,18 @@ describe("broker ipc (fake shim)", () => {
     await ipc.awaitDelivered("xchat", "xc1");
     expect(getRowByMsgId(db, "xc1")?.state).toBe("delivered");
 
-    // Lane answers INTO A DIFFERENT CHAT → shim sends final reply with NO seq.
+    // Destination routing and completion scope are independent.
     shim.send({
       type: "reply",
       sessionKey: "xchat",
       rpcId: "r-x",
       chat_id: "chan-B",
       text: "answered elsewhere",
+      completed_seqs: [rec.seq],
       final: true,
     });
     await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "r-x");
-    expect(getRowByMsgId(db, "xc1")?.state).toBe("answered"); // closed despite seq-less final
+    expect(getRowByMsgId(db, "xc1")?.state).toBe("answered");
     void rec;
     shim.close();
   });

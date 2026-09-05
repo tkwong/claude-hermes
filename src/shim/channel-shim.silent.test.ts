@@ -4,17 +4,9 @@
  *
  * ipc.test.ts already pins what the broker does with a `silent` frame. What it
  * cannot see is how the shim BUILDS that frame — and that is where the one
- * genuinely subtle line lives:
- *
- *     final: silent || seq !== undefined
- *
- * A reply normally becomes final only when the shim resolved the inbound seq it
- * answers. But the broker honours `silent` on FINAL frames only (a non-final
- * frame carrying it is treated as a progress note), so the obvious
- * `final: seq !== undefined` silently POSTS the text whenever no seq resolved —
- * exactly the "nothing to report" case the flag exists for. Nothing short of
- * running the real shim catches that: it is a mistake in the wire frame, not in
- * either side's logic.
+ * subtle contract lives: silent replies require an exact obligation scope.
+ * A missing scope must error, never downgrade to visible progress or guess a row.
+ * Explicit batches must also remove all and only their selected shim FIFO entries.
  *
  * The shim writes nothing to stdout except JSON-RPC (its logging is stderr /
  * appendFileSync), so stdio stays a clean transport here.
@@ -24,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openInbox } from "../broker/inbox";
+import { openInbox, getRow } from "../broker/inbox";
 import { startBrokerIpc, type BrokerIpc } from "../broker/ipc";
 import type { Database } from "bun:sqlite";
 
@@ -46,6 +38,8 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
   // FileSink and stdout a ReadableStream rather than the number|… union.
   let proc: Bun.Subprocess<"pipe", "pipe", "ignore">;
   const replies: RecordedReply[] = [];
+  const inboundSeqs: number[] = [];
+  let failReply = false;
   /** Resolves once the real shim has authenticated — before that, rpcReply has no socket. */
   let helloSeen: () => void;
   const helloed = new Promise<void>((r) => {
@@ -79,6 +73,7 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
       sockPath: join(dir, "broker.sock"),
       inboxDb: db,
       onReply: async (r) => {
+        if (failReply) throw new Error("fake send failure");
         replies.push({ chatId: r.chatId, text: r.text, final: r.final, silent: r.silent });
       },
       ensureSession: async () => {},
@@ -102,6 +97,7 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
         HERMES_BROKER_SOCK: ipc.sockPath,
         HERMES_SESSION_KEY: SESSION_KEY,
         HERMES_TOKEN: TOKEN,
+        HERMES_CHANNEL_READY_GRACE_MS: "0",
       },
     });
 
@@ -117,6 +113,9 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
           buf = buf.slice(nl + 1);
           if (line) {
             const msg = JSON.parse(line) as Record<string, unknown>;
+            if (msg.method === "notifications/claude/channel") {
+              inboundSeqs.push((msg.params as { meta: { inbound_seq: number } }).meta.inbound_seq);
+            }
             const w = typeof msg.id === "number" ? rpcWaiters.get(msg.id) : undefined;
             if (w) {
               rpcWaiters.delete(msg.id as number);
@@ -144,31 +143,30 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  test("silent reply is sent as FINAL even when no inbound seq resolved", async () => {
-    // No inbound was ever routed to this chat, so the shim's per-chat FIFO has no
-    // seq — the case a naive `final: seq !== undefined` gets wrong. The broker's
-    // no-seq final branch still closes the lane's oldest open row, so the row is
-    // answered and the reply-SLA watchdog stays away.
+  test("silent reply with no scope fails without posting or guessing", async () => {
+    // No inbound was routed here: neither post the reason nor guess another row.
     const res = await request(2, "tools/call", {
       name: "reply",
       arguments: { chat_id: "chan-A", text: "no change since last check", silent: true },
     });
 
-    expect((res.result as { isError?: boolean } | undefined)?.isError).toBeUndefined();
-    expect(replies).toHaveLength(1);
-    expect(replies[0].silent).toBe(true);
-    expect(replies[0].final).toBe(true);
-    // The reason rides in `text` for the daemon log — it is not a chat message.
-    expect(replies[0].text).toBe("no change since last check");
+    expect((res.result as { isError?: boolean } | undefined)?.isError).toBe(true);
+    expect(replies).toHaveLength(0);
   });
 
   test("silent tool result says nothing was posted, so the lane never claims it replied", async () => {
+    await ipc.sendInbound(SESSION_KEY, "scheduled check", {
+      chat_id: "chan-A", message_id: "silent-duty", user: "test", user_id: "u",
+      ts: new Date().toISOString(), cwd: dir,
+    });
+    await ipc.awaitDelivered(SESSION_KEY, "silent-duty", 2000);
     const res = await request(3, "tools/call", {
       name: "reply",
       arguments: { chat_id: "chan-A", text: "still nothing", silent: true },
     });
     const content = (res.result as { content: Array<{ text: string }> }).content;
     expect(content[0].text).toBe("silent-ack (nothing posted)");
+    expect(replies[0].silent).toBe(true);
   });
 
   test("an ordinary reply with no seq stays NON-final — silent did not widen the rule", async () => {
@@ -181,5 +179,62 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     expect(last.chatId).toBe("chan-B");
     expect(last.final).toBe(false);
     expect(last.silent).toBeFalsy();
+  });
+
+  test("#94 progress closes nothing; default final and silent close only one oldest row", async () => {
+    const rows: number[] = [];
+    for (const id of ["scope-A", "scope-B", "scope-C"]) {
+      const row = await ipc.sendInbound(SESSION_KEY, id, {
+        chat_id: "scope-chat", message_id: id, user: "test", user_id: "u",
+        ts: new Date().toISOString(), cwd: dir,
+      });
+      rows.push(row.seq);
+      await ipc.awaitDelivered(SESSION_KEY, id, 2000);
+    }
+    const states = () => rows.map((seq) => getRow(db, seq)?.state);
+    await request(60, "tools/call", { name: "reply", arguments: { chat_id: "scope-chat", text: "working", final: false } });
+    expect(states()).toEqual(["delivered", "delivered", "delivered"]);
+    const invalid = [[], null, [rows[0], rows[0]], [rows[0]]];
+    for (const [i, scope] of invalid.entries()) {
+      const res = await request(61 + i, "tools/call", { name: "reply", arguments: {
+        chat_id: "scope-chat", text: "invalid", completed_seqs: scope, ...(i === 3 ? { final: false } : {}),
+      } });
+      expect((res.result as { isError?: boolean }).isError).toBe(true);
+    }
+    expect(states()).toEqual(["delivered", "delivered", "delivered"]);
+    await request(65, "tools/call", { name: "reply", arguments: { chat_id: "scope-chat", text: "A done", reply_to: "scope-C" } });
+    expect(states()).toEqual(["answered", "delivered", "delivered"]);
+    await request(66, "tools/call", { name: "reply", arguments: { chat_id: "scope-chat", text: "B quiet", silent: true } });
+    expect(states()).toEqual(["answered", "answered", "delivered"]);
+    await request(67, "tools/call", { name: "reply", arguments: { chat_id: "elsewhere", text: "C done", completed_seqs: [rows[2]] } });
+    expect(states()).toEqual(["answered", "answered", "answered"]);
+  });
+
+  test("#94 explicit out-of-order batch consumes only selected seqs; next default answers the remainder", async () => {
+    const rows: number[] = [];
+    for (const id of ["A", "B", "C"]) {
+      const row = await ipc.sendInbound(SESSION_KEY, id, {
+        chat_id: "chan-A", message_id: id, user: "test", user_id: "u",
+        ts: new Date().toISOString(), cwd: dir,
+      });
+      rows.push(row.seq);
+      await ipc.awaitDelivered(SESSION_KEY, id, 2000);
+    }
+    // Failed egress must retain the whole selection so a retry can close it.
+    failReply = true;
+    const failed = await request(50, "tools/call", {
+      name: "reply", arguments: { chat_id: "chan-A", text: "B+C done", completed_seqs: rows.slice(1) },
+    });
+    expect((failed.result as { isError?: boolean }).isError).toBe(true);
+    expect(rows.map((seq) => getRow(db, seq)?.state)).toEqual(["delivered", "delivered", "delivered"]);
+    failReply = false;
+    const result = await request(5, "tools/call", {
+      name: "reply", arguments: { chat_id: "chan-A", text: "B+C done", completed_seqs: rows.slice(1) },
+    });
+    expect((result.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(rows.map((seq) => getRow(db, seq)?.state)).toEqual(["delivered", "answered", "answered"]);
+    await request(6, "tools/call", { name: "reply", arguments: { chat_id: "chan-A", text: "A done" } });
+    expect(rows.map((seq) => getRow(db, seq)?.state)).toEqual(["answered", "answered", "answered"]);
+    expect(inboundSeqs).toEqual(expect.arrayContaining(rows));
   });
 });

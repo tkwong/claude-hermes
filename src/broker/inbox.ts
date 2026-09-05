@@ -241,6 +241,35 @@ export function markAnswered(db: Database, seq: number): void {
   );
 }
 
+/** Validate an exact completion scope before egress. Never infer a prefix/batch.
+ * Answered rows with delivery evidence are accepted for retry after a lost ack.
+ */
+export function validateCompletionScope(db: Database, sessionKey: string, scope: unknown): number[] {
+  if (!Array.isArray(scope) || scope.length === 0 || scope.length > 128 ||
+      scope.some((seq) => !Number.isSafeInteger(seq) || seq <= 0) ||
+      new Set(scope).size !== scope.length) {
+    throw new Error("completed_seqs must contain 1..128 unique positive safe integers");
+  }
+  for (const seq of scope) {
+    const row = getRow(db, seq);
+    if (!row || row.sessionKey !== sessionKey || row.state === "pending" || row.deliveredAt === null) {
+      throw new Error(`completion seq ${seq} is not delivered in this session`);
+    }
+  }
+  return [...scope];
+}
+
+/** Atomically close only validated delivered rows; no implicit workflow/prefix widening. */
+export function markCompleted(db: Database, sessionKey: string, seqs: number[]): void {
+  db.transaction(() => {
+    validateCompletionScope(db, sessionKey, seqs);
+    for (const seq of seqs) {
+      db.run("UPDATE inbox SET state = 'answered', answered_at = ? WHERE session_key = ? AND seq = ? AND state = 'delivered'",
+        [Date.now(), sessionKey, seq]);
+    }
+  })();
+}
+
 /**
  * Close EVERY pending/delivered row for `sessionKey` with seq ≤ `seq` (idempotent).
  *
