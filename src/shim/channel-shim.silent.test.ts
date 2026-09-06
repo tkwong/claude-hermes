@@ -38,7 +38,7 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
   // FileSink and stdout a ReadableStream rather than the number|… union.
   let proc: Bun.Subprocess<"pipe", "pipe", "ignore">;
   const replies: RecordedReply[] = [];
-  const inboundSeqs: number[] = [];
+  const inboundSeqs: string[] = [];
   let failReply = false;
   /** Resolves once the real shim has authenticated — before that, rpcReply has no socket. */
   let helloSeen: () => void;
@@ -114,7 +114,7 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
           if (line) {
             const msg = JSON.parse(line) as Record<string, unknown>;
             if (msg.method === "notifications/claude/channel") {
-              inboundSeqs.push((msg.params as { meta: { inbound_seq: number } }).meta.inbound_seq);
+              inboundSeqs.push((msg.params as { meta: { inbound_seq: string } }).meta.inbound_seq);
             }
             const w = typeof msg.id === "number" ? rpcWaiters.get(msg.id) : undefined;
             if (w) {
@@ -235,6 +235,6 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     expect(rows.map((seq) => getRow(db, seq)?.state)).toEqual(["delivered", "answered", "answered"]);
     await request(6, "tools/call", { name: "reply", arguments: { chat_id: "chan-A", text: "A done" } });
     expect(rows.map((seq) => getRow(db, seq)?.state)).toEqual(["answered", "answered", "answered"]);
-    expect(inboundSeqs).toEqual(expect.arrayContaining(rows));
+    expect(inboundSeqs).toEqual(expect.arrayContaining(rows.map(String)));
   });
 });
