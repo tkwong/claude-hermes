@@ -1565,6 +1565,67 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-SLA cold-lane grace: a lane with NO transcript yet is not judged infinitely silent (2026-09-06 iMac respawn loop)", async () => {
+    // Live incident: `txStale = slaTx === null ? Infinity : …` made a lane that had
+    // not yet written its first transcript row ALWAYS past the SLA. The sweep
+    // recycled it; the respawn came back with no transcript either; 30s later it
+    // breached again — 5 recycles → breaker OPEN → both lanes on the host held →
+    // fleet-wide silence → daemon exit → 65 boots in one morning off a single
+    // stuck row. Silence is now measured from the lane's own bootAt, so a fresh
+    // spawn gets a full SLA to write something, and a boot-hung lane still trips.
+    let clock = 5_000_000;
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => null, // cold lane: nothing written yet
+      oldestUnansweredAt: () => 1, // an ancient owed row (the scheduled prompt)
+      capturePaneText: () => "", // no selector, no busy status → the recycle branch
+    });
+    await sup.ensureSession("workspace:cold", "/tmp/p");
+    sup.markPong("workspace:cold");
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    clock += 30_000; // younger than the SLA — still booting, must be left alone
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+
+    clock += 40_000; // 70s since boot with nothing written — genuinely hung
+    await sup.sweep();
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore + 1);
+    await sup.shutdown();
+  });
+
+  test("fleet-wide silence is NOT declared when no lane is even running — exiting cannot clear a breaker (2026-09-06)", async () => {
+    // Same incident, second half. A breaker-held (or backing-off) lane is
+    // deliberately not running, so it cannot pong; counting it as fleet-wide IPC
+    // death made the daemon exit, respawn, re-hold the same lane and exit again.
+    // Only lanes that are supposed to be talking arm the watchdog.
+    let clock = 6_000_000;
+    let fleetSilence = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      fleetSilenceMs: 60_000,
+      replySlaMs: 0, // keep the reply-SLA watchdog out of this test
+      failNewSession: () => true, // every spawn fails → backoff, then breaker
+      onFleetSilence: () => {
+        fleetSilence += 1;
+      },
+    });
+    await sup.ensureSession("workspace:held", "/tmp/p");
+    sup.markPong("workspace:held"); // arms everPonged; a non-live entry stays non-live
+    for (let i = 0; i < 4; i++) {
+      clock += 40_000; // < 3× sweepIntervalMs, so no suspend-gap grace
+      await sup.sweep();
+    }
+    expect(clock - 6_000_000).toBeGreaterThan(60_000); // well past fleetSilenceMs
+    expect(fleetSilence).toBe(0);
+    await sup.shutdown();
+  });
+
   test("reply-SLA upstream-block hold: a rate-limited lane is NEVER recycled and alerts once (2026-08-09 lane-level failover)", async () => {
     // A lane blocked upstream renders no spinner, so before this branch it read
     // as wedged: the SLA recycled it, the respawn re-hit the same 429/expired
