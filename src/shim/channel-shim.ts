@@ -600,10 +600,47 @@ let channelReady = false;
 // broker's hello replay redelivers it to the next shim instead of stranding.
 const pendingEmissions: Array<{ content: string; meta: Record<string, unknown>; seq?: number }> = [];
 
+/**
+ * Claude Code validates `meta` as STRING-valued. One non-string kills the whole
+ * notification: the client throws inside its notification handler, Claude never
+ * sees the message, and nothing comes back here — a notification is one-way, so
+ * the shim acks anyway and the broker marks the row `delivered`. The result is a
+ * mute lane with zero alerts (2026/09/06: `meta.inbound_seq = seq` as a number,
+ * 65 iMac recycles; the rejection existed ONLY in the client's own MCP log).
+ *
+ * So coerce at the ONE choke point every emission passes through, rather than
+ * trusting each call site to remember — the per-field fix (`String(seq)`) is
+ * correct but does nothing for the next field someone adds.
+ *
+ * null/undefined are DROPPED, not stringified: an absent key reads as absent,
+ * whereas the literal "null" would be indistinguishable from real data. Both are
+ * rejected by the client today, so dropping can only widen what gets through.
+ */
+function stringifyMeta(meta: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (v === null || v === undefined) continue;
+    if (typeof v === "string") {
+      out[k] = v;
+      continue;
+    }
+    try {
+      out[k] = typeof v === "object" ? JSON.stringify(v) : String(v);
+    } catch {
+      // Circular / unserialisable — a lossy value still beats a dropped message.
+      out[k] = String(v);
+    }
+  }
+  return out;
+}
+
 function doEmit(content: string, meta: Record<string, unknown>): void {
   // Inbound -> the ONE parent Claude session. Fire-and-forget per channels-reference.
   server
-    .notification({ method: "notifications/claude/channel", params: { content, meta } })
+    .notification({
+      method: "notifications/claude/channel",
+      params: { content, meta: stringifyMeta(meta) },
+    })
     .catch((e) => process.stderr.write(`inbound emit failed: ${e}\n`));
 }
 
