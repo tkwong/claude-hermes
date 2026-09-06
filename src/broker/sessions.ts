@@ -2616,17 +2616,24 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // (mirrors the REST watchdog). Only armed once the fleet has ponged at least once
     // so a cold boot still warming up isn't nuked. Checked BEFORE the per-lane loop so
     // we don't kick off a futile recycle storm first.
+    // Count only lanes that are SUPPOSED to be talking. A breaker-held or
+    // backing-off lane is deliberately not running, so its silence is the breaker
+    // working, not dead IPC — and exiting cannot clear it. On a small host where
+    // every lane is held that made an unbreakable respawn loop (2026-09-06 iMac,
+    // 2 lanes, 65 boots in one morning).
+    let pongExpected = 0;
+    for (const e of registry.values()) if (relayable(e)) pongExpected += 1;
     if (
       onFleetSilence &&
       fleetSilenceMs > 0 &&
       everPonged &&
-      registry.size > 0 &&
+      pongExpected > 0 &&
       now() - lastAnyPongAt > fleetSilenceMs
     ) {
       log(
         `sweep: FLEET-WIDE silence ${Math.round(
           (now() - lastAnyPongAt) / 1000,
-        )}s (no pong from any of ${registry.size} lane(s)); exiting for a clean respawn`,
+        )}s (no pong from any of ${pongExpected} running lane(s)); exiting for a clean respawn`,
       );
       onFleetSilence();
       return;
@@ -2774,7 +2781,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         ) {
           const owedAt = oldestUnansweredAt(entry.sessionKey);
           const slaTx = laneTranscriptMtime(entry);
-          const txStale = slaTx === null ? Infinity : now() - slaTx;
+          // No transcript yet is NOT infinite silence — it is a lane that has not
+          // written its first turn. Measure the silence from this lane's own boot
+          // instead. `Infinity` here was self-perpetuating: a lane recycled by this
+          // very watchdog comes back with no transcript, is judged infinitely
+          // silent, and is recycled again 30s later before it can ever write one
+          // (2026-09-06: 65 daemon boots on the iMac from a single stuck row).
+          // A genuinely boot-hung lane still breaches once bootAt ages past the SLA.
+          const txStale = slaTx === null ? now() - entry.bootAt : now() - slaTx;
           // An explicit progress/non-final reply is stronger evidence than a
           // transcript mtime: it was successfully delivered to the user-facing
           // status surface. Give that heartbeat a wider grace than the base SLA
