@@ -1195,7 +1195,7 @@ function handleFrame(msg: Record<string, unknown>): void {
       // and then replayed (e.g. shim dropped before acking, reconnected) must
       // NOT be shown to Claude twice.
       const alreadyEmitted = seq !== undefined && seq <= maxEmittedSeq;
-      if (seq !== undefined) meta.inbound_seq = seq;
+      if (seq !== undefined) meta.inbound_seq = String(seq);
       if (!alreadyEmitted) {
         if (chatId !== undefined && seq !== undefined) trackInboundSeqFor(chatId, seq);
         if (seq !== undefined) maxEmittedSeq = seq;
