@@ -34,6 +34,20 @@ export interface InboxRow {
   state: "pending" | "delivered" | "answered";
   createdAt: number;
   deliveredAt: number | null;
+  /**
+   * When the MODEL actually saw the frame — not when the shim acked it.
+   *
+   * `delivered_at` is written the moment the channel notification is handed to
+   * the MCP client, and the client acks a notification it then discards (a
+   * schema rejection, a dropped STDIO connection). On 2026-09-06 that gap made
+   * a lane look fed while it was mute, and the reply-SLA recycled it 65 times.
+   *
+   * This is a POSITIVE record only: non-null means "definitely seen, at T".
+   * NULL means UNKNOWN — the frame may have been dropped, or the evidence may
+   * simply not exist on this machine. Proving a drop needs the log-window
+   * guard in `delivery-observed.ts`, never the NULL on its own.
+   */
+  observedAt: number | null;
   answeredAt: number | null;
 }
 
@@ -90,6 +104,7 @@ CREATE TABLE IF NOT EXISTS inbox (
                  CHECK (state IN ('pending','delivered','answered')),
   created_at     INTEGER NOT NULL,
   delivered_at   INTEGER,
+  observed_at    INTEGER,
   answered_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_replay ON inbox (session_key, state, seq);
@@ -142,7 +157,17 @@ export function openInbox(path?: string): Database {
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  // SCHEMA is CREATE TABLE IF NOT EXISTS, so it is a no-op against a DB that
+  // already has the table — a column added later never lands without this.
+  addColumnIfMissing(db, "inbox", "observed_at", "INTEGER");
   return db;
+}
+
+/** Add a column to an existing table, once. Safe to run on every open. */
+function addColumnIfMissing(db: Database, table: string, column: string, decl: string): void {
+  const cols = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (cols.some((c) => c.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
 }
 
 interface RawInboxRow {
@@ -156,6 +181,7 @@ interface RawInboxRow {
   state: string;
   created_at: number;
   delivered_at: number | null;
+  observed_at: number | null;
   answered_at: number | null;
 }
 
@@ -171,6 +197,7 @@ function toRow(r: RawInboxRow): InboxRow {
     state: r.state as InboxRow["state"],
     createdAt: r.created_at,
     deliveredAt: r.delivered_at,
+    observedAt: r.observed_at,
     answeredAt: r.answered_at,
   };
 }
@@ -229,6 +256,15 @@ export function markDelivered(db: Database, seq: number): void {
      WHERE seq = ? AND state = 'pending'`,
     [Date.now(), seq],
   );
+}
+
+/**
+ * Record that the model actually saw a frame. First observation wins: the same
+ * payload can be logged twice (a replay), and the earlier sighting is the true
+ * one. Never clears an existing value.
+ */
+export function markObserved(db: Database, seq: number, atMs: number): void {
+  db.run(`UPDATE inbox SET observed_at = ? WHERE seq = ? AND observed_at IS NULL`, [atMs, seq]);
 }
 
 /** Transition pending/delivered → answered (idempotent). */

@@ -587,6 +587,26 @@ export interface SessionSupervisorOptions {
    *  Default = the real read of the client's MCP log. Tests stub it because the
    *  real one resolves an absolute path under the operator's own cache dir. */
   laneProtocolError?: (cwd: string, sinceMs: number) => UpstreamBlock | null;
+
+  /**
+   * Why is a stuck owed row stuck — did the model ever SEE it?
+   *
+   * `delivered_at` only records that the MCP client acked the frame, and a
+   * client acks a notification it then discards. So "delivered but never
+   * answered" has two completely different causes, and until now the give-up
+   * alert could not tell an operator which one they were looking at:
+   *
+   *   - the frame never reached the model  → a recycle DOES fix it (replayFor
+   *     re-sends `delivered` rows on spawn), so the recycles were right
+   *   - the model saw it and stayed silent → a recycle will not help; the lane
+   *     is wedged somewhere the transport cannot explain
+   *
+   * Returns a short clause appended to the alert, or null for "no verdict" —
+   * which is the honest answer whenever this machine has no logs covering the
+   * row. Consulted ONLY on the give-up alert (once per stuck row), never on the
+   * 30s sweep, because it reads the client's log directory.
+   */
+  deliveryVerdict?: (cwd: string) => string | null;
 }
 
 export interface SessionSupervisor {
@@ -3109,9 +3129,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 }
                 if (entry.slaRecycles > slaMaxRecycles) {
                   if (entry.slaRecycles === slaMaxRecycles + 1) {
-                    log(`sweep: lane ${entry.sessionKey} reply-SLA gave up after ${slaMaxRecycles} recycles on a stuck owed row (owed ${owedS}s); holding — needs /recycle or a re-send`);
+                    let verdict = "";
                     try {
-                      onAlert?.(entry.sessionKey, `reply-SLA gave up after ${slaMaxRecycles} recycles — a row is stuck unanswerable (owed ${owedS}s); /recycle or re-send`);
+                      const v = opts.deliveryVerdict?.(entry.cwd);
+                      if (v) verdict = ` — ${v}`;
+                    } catch {
+                      /* a diagnosis is never worth losing the alert over */
+                    }
+                    log(`sweep: lane ${entry.sessionKey} reply-SLA gave up after ${slaMaxRecycles} recycles on a stuck owed row (owed ${owedS}s)${verdict}; holding — needs /recycle or a re-send`);
+                    try {
+                      onAlert?.(entry.sessionKey, `reply-SLA gave up after ${slaMaxRecycles} recycles — a row is stuck unanswerable (owed ${owedS}s)${verdict}; /recycle or re-send`);
                     } catch {
                       /* never crash the sweep */
                     }
