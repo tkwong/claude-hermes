@@ -51,7 +51,17 @@ import {
   paneUpstreamBlock,
   parseContextPct,
   parsePaneStatus,
+  type UpstreamBlock,
 } from "./transcript-activity";
+import { laneProtocolError } from "./lane-protocol-error";
+
+/**
+ * How far before the owed row to look for a client-side rejection. The reject
+ * is logged within milliseconds of the send, but the broker's owedAt and the
+ * client's log clock are different clocks — a minute of slack costs nothing and
+ * stops an off-by-a-few-ms miss from reading as "no evidence".
+ */
+const PROTOCOL_LOOKBACK_MS = 60_000;
 import { planLaneFallback } from "./lane-fallback";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
@@ -573,6 +583,10 @@ export interface SessionSupervisorOptions {
    *  mtime above, to decide whether an owed row was already answered — an
    *  autocompact write bumps the mtime but produces no assistant text. */
   transcriptAssistantTextMs?: (cwd: string, uuid: string) => number | null;
+  /** Injectable "did the lane's MCP client reject our notification?" probe.
+   *  Default = the real read of the client's MCP log. Tests stub it because the
+   *  real one resolves an absolute path under the operator's own cache dir. */
+  laneProtocolError?: (cwd: string, sinceMs: number) => UpstreamBlock | null;
 }
 
 export interface SessionSupervisor {
@@ -766,6 +780,26 @@ export function installChannelShim(
   if (!existsSync(backup)) copyFileSync(target, backup);
   copyFileSync(shimPath, target);
   return target;
+}
+
+/**
+ * Short content hash of the channel shim a lane on THIS machine actually loads.
+ *
+ * Not a git sha on purpose. `installChannelShim()` copies the repo's shim into
+ * the plugin cache at broker bring-up and every lane re-reads that copy at
+ * spawn, so the cache can be ahead of a boot (a hot-patch) or behind the repo
+ * (a checkout that never restarted). The installed bytes are the only thing
+ * that answers "is this machine running the fix?", which is the single question
+ * a schema-mismatch alert has to answer.
+ */
+export function installedShimSha(home: string = pluginHome()): string {
+  try {
+    const dir = channelPluginDir("discord@claude-plugins-official", home);
+    if (!dir) return "none";
+    return createHash("sha256").update(readFileSync(join(dir, "server.ts"))).digest("hex").slice(0, 8);
+  } catch {
+    return "unknown";
+  }
 }
 
 /**
@@ -1235,6 +1269,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const upstreamHoldRetryMs = opts.upstreamHoldRetryMs ?? 180_000;
   const upstreamHoldRetryMaxMs = opts.upstreamHoldRetryMaxMs ?? 600_000;
   const unknownHoldMaxPokes = opts.unknownHoldMaxPokes ?? 3;
+  const laneProtocolErrorFn = opts.laneProtocolError ?? laneProtocolError;
   const nudgeBootGraceMs = opts.nudgeBootGraceMs ?? 180_000;
   const relayVerifyDelayMs = opts.relayVerifyDelayMs ?? 600;
   const onStatus = opts.onStatus;
@@ -2816,7 +2851,15 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               const busyStatus = parsePaneStatus(pane);
               // Only consulted when the pane is otherwise idle — a live spinner
               // always wins (the lane is working, whatever else is on screen).
-              const upstreamBlock = busyStatus === null ? paneUpstreamBlock(pane) : null;
+              // The pane is the first witness, but it cannot see a notification
+              // the CLIENT threw away: that never reaches the model, so it never
+              // renders. laneProtocolError reads the client's own MCP log, which
+              // is the only place that rejection is recorded (2026/09/06 mute).
+              const upstreamBlock =
+                busyStatus === null
+                  ? (paneUpstreamBlock(pane) ??
+                    laneProtocolErrorFn(entry.cwd, owedAt - PROTOCOL_LOOKBACK_MS))
+                  : null;
               // NOT gated on an idle pane, unlike the block above: a thrashing
               // lane renders "✳ Compacting conversation…" nearly all the time, so
               // an idle-gated check here would be dead code (2026-08-14).
@@ -2918,7 +2961,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 if (entry.blockNotedOwedAt !== owedAt) {
                   entry.blockNotedOwedAt = owedAt;
                   const human =
-                    upstreamBlock.kind === "unknown"
+                    upstreamBlock.kind === "protocol"
+                      ? `🧩 Shim 同 client 個 schema 對唔上 — 重啟冇用,要 patch (shim sha ${installedShimSha()}) / shim-client schema mismatch — a restart won't help, this needs a patch`
+                      : upstreamBlock.kind === "unknown"
                       ? "⚠️ 條 lane 停咗喺一個我唔認得嘅 error，我當上游問題 hold 住 + 自動重試 / unknown error — holding + retrying:\n" +
                         upstreamBlock.line
                       : upstreamBlock.kind === "auth"
@@ -2928,7 +2973,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                         : "🚦 撞正上游 limit / 429，唔重啟住，等佢回氣 / upstream rate-limited — holding";
                   try { onStatus?.(entry.sessionKey, human); } catch { /* never crash the sweep */ }
                   try {
-                    onAlert?.(entry.sessionKey, `lane blocked upstream (${upstreamBlock.kind}) — SLA holding, no recycle: ${upstreamBlock.line}`);
+                    onAlert?.(
+                      entry.sessionKey,
+                      upstreamBlock.kind === "protocol"
+                        ? `lane MUTED by a channel-protocol rejection — SLA holding, no recycle (a respawn re-sends the same shape); patch the shim, installed sha ${installedShimSha()}: ${upstreamBlock.line}`
+                        : `lane blocked upstream (${upstreamBlock.kind}) — SLA holding, no recycle: ${upstreamBlock.line}`,
+                    );
                   } catch {
                     /* never crash the sweep */
                   }
@@ -2944,7 +2994,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // never consumes the nudge budget and never falls through to a
                 // recycle: if upstream is still down the poke just re-renders the
                 // same error and we hold again.
-                if (upstreamHoldRetryMs > 0) {
+                if (upstreamHoldRetryMs > 0 && upstreamBlock.kind !== "protocol") {
                   if (entry.upstreamHold?.owedAt !== owedAt) {
                     entry.upstreamHold = { owedAt, lastRetryAt: now(), count: 0 };
                   } else if (
