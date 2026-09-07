@@ -1565,6 +1565,82 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-SLA give-up alert names the CAUSE: did the model ever see the frame? (2026-09-07)", async () => {
+    // The give-up alert used to say only "a row is stuck unanswerable", which
+    // reads identically whether the transport dropped the frame or the model
+    // read it and went quiet — opposite problems with opposite fixes. The
+    // verdict comes from observed_at, so the operator is told which one it is.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const alerts: string[] = [];
+    const seen: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      onAlert: (_sk, msg) => alerts.push(msg),
+      capturePaneText: () => "",
+      deliveryVerdict: (cwd) => {
+        seen.push(cwd);
+        return "2 frame(s) never reached the model (seq 2487, 2488)";
+      },
+    });
+    await sup.ensureSession("workspace:stuck", "/tmp/p");
+    sup.markPong("workspace:stuck");
+    await sup.sweep();
+    for (let i = 0; i < 8; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:stuck");
+    }
+
+    const giveUp = alerts.filter((m) => m.includes("gave up"));
+    expect(giveUp.length).toBe(1); // still exactly once, not once per sweep
+    expect(giveUp[0]).toContain("never reached the model");
+    expect(seen).toEqual(["/tmp/p"]); // the lane's cwd, and consulted only once
+    await sup.shutdown();
+  });
+
+  test("reply-SLA give-up alert survives a verdict that throws or has nothing to say", async () => {
+    // No logs on this machine is the common case (a lane that ran on the mini).
+    // A missing diagnosis must never cost the alert itself.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const alerts: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      onAlert: (_sk, msg) => alerts.push(msg),
+      capturePaneText: () => "",
+      deliveryVerdict: () => {
+        throw new Error("log dir vanished mid-scan");
+      },
+    });
+    await sup.ensureSession("workspace:stuck", "/tmp/p");
+    sup.markPong("workspace:stuck");
+    await sup.sweep();
+    for (let i = 0; i < 8; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:stuck");
+    }
+    expect(alerts.filter((m) => m.includes("gave up")).length).toBe(1);
+    await sup.shutdown();
+  });
+
   test("reply-SLA cold-lane grace: a lane with NO transcript yet is not judged infinitely silent (2026-09-06 iMac respawn loop)", async () => {
     // Live incident: `txStale = slaTx === null ? Infinity : …` made a lane that had
     // not yet written its first transcript row ALWAYS past the SLA. The sweep

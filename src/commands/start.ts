@@ -39,6 +39,7 @@ import {
 import type { BrokerIpc } from "../broker/ipc";
 import type { InboxMeta, MessageSource } from "../broker/inbox";
 import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, logMessage } from "../broker/inbox";
+import { droppedFrames, reconcileObserved } from "../broker/delivery-observed";
 import { getKnownThreadInfo } from "./discord";
 import { egressTarget, replyEgressPlan } from "./start-egress";
 import { type StateData, writeState } from "../statusline";
@@ -1210,6 +1211,22 @@ export async function start(args: string[] = []) {
       // boot (config: discord.connectTimeoutSeconds, default 120). Large-session
       // resumes under load need well over the old 30s.
       connectTimeoutMs: (currentSettings.discord.connectTimeoutSeconds ?? 120) * 1000,
+      // Turn "a row is stuck unanswerable" into a cause. Reads the MCP client's
+      // own log to decide whether the model ever saw the frame; runs only on the
+      // give-up alert, so the directory scan is once per stuck row.
+      deliveryVerdict: (cwd: string) => {
+        try {
+          reconcileObserved(inboxDb, cwd);
+          const dropped = droppedFrames(inboxDb, cwd);
+          if (dropped.length > 0) {
+            const seqs = dropped.slice(0, 5).map((r) => r.seq).join(", ");
+            return `${dropped.length} frame(s) never reached the model (seq ${seqs}); the transport dropped them, a respawn re-delivers`;
+          }
+          return "the model DID receive the frame and stayed silent — a recycle will not fix this";
+        } catch {
+          return null; // no evidence on this machine; say nothing rather than guess
+        }
+      },
       onAlert: (sessionKey, msg) => {
         console.error(`[${ts()}] [broker] ALERT ${sessionKey}: ${msg}`);
         // Best-effort operator DM so a breaker-open lane is visible off-box.
