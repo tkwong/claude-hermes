@@ -125,7 +125,18 @@ const UPSTREAM_BLOCK_TAIL_LINES = 12;
  *  wedged and recycled it, which fixes nothing upstream. Unknown is treated like
  *  a block (hold + poke, raw line quoted to the channel) but the CALLER bounds
  *  it, because a stale tool error renders identically to a dead turn. */
-export type UpstreamBlockKind = "rate-limit" | "auth" | "overload" | "unknown";
+export type UpstreamBlockKind =
+  | "rate-limit"
+  | "auth"
+  | "overload"
+  /**
+   * The lane's MCP client REJECTED our channel notification (schema
+   * mismatch between the shim and the client). Unlike every other kind this
+   * one never self-clears and a poke cannot shake it loose — only a patched
+   * shim can. It comes from laneProtocolError, not from the pane.
+   */
+  | "protocol"
+  | "unknown";
 export interface UpstreamBlock {
   kind: UpstreamBlockKind;
   /** The matched pane line, trimmed — quoted back in the operator alert. */

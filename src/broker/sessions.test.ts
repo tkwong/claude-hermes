@@ -1804,6 +1804,70 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-SLA protocol hold: a lane MUTED by a schema rejection is held, never poked, never recycled (2026-09-06)", async () => {
+    // The other block kinds are upstream weather: they clear on their own, so a
+    // poke is how the lane gets back to work. A schema mismatch is not weather.
+    // The client threw our notification away before the model ever saw it, so a
+    // poke re-sends the same shape and is rejected identically, and a respawn
+    // does the same thing 65 times in a row — which is exactly what the iMac did
+    // on 2026-09-06. Hold, say a restart won't help, and wait for a patched shim.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const alerts: string[] = [];
+    const statuses: string[] = [];
+    const sent: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      upstreamHoldRetryMs: 180_000,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      onAlert: (_sk, msg) => alerts.push(msg),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      // An IDLE pane — and that is the point. The rejection happens inside the
+      // MCP client, so it renders nowhere; paneUpstreamBlock is blind to it and
+      // the evidence only exists in the client's own log.
+      capturePaneText: () => "❯ ",
+      laneProtocolError: () => ({
+        kind: "protocol" as const,
+        line:
+          "Connection error: Uncaught error in notification handler: ProtocolError: " +
+          "Invalid params for notification notifications/claude/channel",
+      }),
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:mute", "/tmp/p");
+    sup.markPong("workspace:mute");
+    await sup.sweep(); // baseline
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    const SWEEPS = 12;
+    for (let i = 0; i < SWEEPS; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:mute");
+    }
+
+    // Never recycled — same as every other hold.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(0);
+    // …and, unlike every other hold, never poked either. 960s of hold, zero pokes.
+    expect(sent.filter((k) => k.includes("撞正上游封鎖")).length).toBe(0);
+    // Told once, and told the actionable thing: this one needs a patch.
+    expect(statuses.filter((t) => t.includes("schema")).length).toBe(1);
+    expect(alerts.filter((m) => /MUTED by a channel-protocol/.test(m)).length).toBe(1);
+    // The alert names the shim the machine actually loaded, so the operator can
+    // tell "not patched yet" from "patched, and this is something else".
+    expect(alerts[0]).toMatch(/installed sha \w+/);
+    await sup.shutdown();
+  });
+
   test("reply-SLA upstream-block hold: the poke BACKS OFF exponentially and caps (2026-08-24)", async () => {
     // Recovery is usually ~3 min, so the first poke is soon. A real capacity
     // outage runs far longer, and poking every 3 min for an hour is noise that
