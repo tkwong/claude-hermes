@@ -161,9 +161,32 @@ export function createSchedule(
     spec: string;
     prompt: string;
     expiresAt?: number | null;
+    /** Stable operation identity, NOT a transport rpcId. Omitted for legacy callers. */
+    creationKey?: string;
   },
   now = Date.now(),
 ): ScheduleRow {
+  if (s.creationKey !== undefined) {
+    const key = s.creationKey;
+    if (typeof key !== "string" || !key.trim() || key.length > 256) {
+      throw new Error("creation key must be a nonblank string of at most 256 characters");
+    }
+    const payload = JSON.stringify([s.chatId, s.source, s.cwd, s.spec, s.prompt, s.expiresAt ?? null]);
+    // IMMEDIATE serializes lookup + insert across DB connections, including the
+    // capacity check. Receipt and schedule commit together or neither does.
+    return db.transaction(() => {
+      const receipt = db.query(`SELECT payload, result FROM schedule_creations WHERE session_key = ? AND creation_key = ?`)
+        .get(s.sessionKey, key) as { payload: string; result: string } | null;
+      if (receipt) {
+        if (receipt.payload !== payload) throw new Error("creation key already used with different payload");
+        return JSON.parse(receipt.result) as ScheduleRow;
+      }
+      const row = createSchedule(db, { ...s, creationKey: undefined }, now);
+      db.run(`INSERT INTO schedule_creations (session_key, creation_key, payload, result) VALUES (?, ?, ?, ?)`,
+        [s.sessionKey, key, payload, JSON.stringify(row)]);
+      return row;
+    }).immediate();
+  }
   const parsed = parseScheduleSpec(s.spec);
   if (!parsed) {
     throw new Error(
