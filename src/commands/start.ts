@@ -38,10 +38,10 @@ import {
 } from "../runner";
 import type { BrokerIpc } from "../broker/ipc";
 import type { InboxMeta, MessageSource } from "../broker/inbox";
-import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, logMessage } from "../broker/inbox";
+import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, lastOutbound, logMessage } from "../broker/inbox";
 import { droppedFrames, reconcileObserved } from "../broker/delivery-observed";
 import { getKnownThreadInfo } from "./discord";
-import { egressTarget, replyEgressPlan } from "./start-egress";
+import { NUDGE_ATTRIBUTION_MS, duplicateOutbound, egressTarget, replyEgressPlan } from "./start-egress";
 import { type StateData, writeState } from "../statusline";
 import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
@@ -1273,6 +1273,7 @@ export async function start(args: string[] = []) {
       // Reply-egress nudge: the owed row's chat_id, named in the nudge text so a
       // compacted lane still knows where to send the recovered answer.
       owedChatId: (sk) => unansweredSince(inboxDb, sk)?.chatId ?? null,
+      lastOutboundAt: (sk, chatId) => lastOutbound(inboxDb, sk, chatId)?.ts ?? null,
       // Idle context-relief cycle (spec 2026-08-05): distill → reset → viking.
       // Thresholds from settings (fail-safe defaults in config.ts); the OpenViking
       // 15-min sync picks up the distilled memory on its own — nothing extra here.
@@ -1473,6 +1474,27 @@ export async function start(args: string[] = []) {
         // and a stale status line, which is louder than the ✅ it replaces.
         const plan = replyEgressPlan({ final, silent });
         const source = latestChatSource(inboxDb, sessionKey, chatId);
+        // Duplicate-post guard (2026-09-08). A lane told "your answer never went
+        // out" re-types the SAME answer verbatim and the user reads it twice.
+        // Compare against the last thing this lane actually posted in this chat:
+        // identical inside the window → skip the POST only. The teardown below
+        // still runs and ipc's handleReply still marks the seq completed after
+        // this returns, so a swallowed duplicate closes the row like any reply.
+        const dup = plan.send
+          ? duplicateOutbound({
+              text,
+              files,
+              last: lastOutbound(inboxDb, sessionKey, chatId, source),
+              now: Date.now(),
+            })
+          : null;
+        const send = plan.send && dup === null;
+        // Attribution (spec step 3): an outbound close behind a nudge is the
+        // nudge's doing — tag it either way so the log says how often the nudge
+        // saves an answer vs how often it only produces a duplicate.
+        const nudgedAt = supervisor.get(sessionKey)?.nudge?.lastAt;
+        const afterNudge =
+          nudgedAt !== undefined && Date.now() - nudgedAt <= NUDGE_ATTRIBUTION_MS;
         // #65: disarm the activity feed on the FINAL reply for BOTH platforms.
         // This was Discord-branch-only, so a Telegram stream chat's watcher kept
         // capture-pane-polling forever and its stale feed message never cleared.
@@ -1481,7 +1503,7 @@ export async function start(args: string[] = []) {
         if (egressTarget(source) === "telegram") {
           if (plan.teardown) clearTelegramStatus(chatId);
           try {
-            if (plan.send) await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
+            if (send) await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
           } finally {
             if (plan.teardown) stopTyping(chatId);
           }
@@ -1492,13 +1514,28 @@ export async function start(args: string[] = []) {
             void statusPoster.clearFor(chatId).catch(() => {});
           }
           try {
-            if (plan.send) await brokerReply(sessionKey, chatId, text, replyTo, files);
+            if (send) await brokerReply(sessionKey, chatId, text, replyTo, files);
           } finally {
             if (plan.teardown) {
               stopTyping(chatId);
               clearChatRedirect(chatId);
             }
           }
+        }
+        if (dup !== null) {
+          // Same contract as the silent ack: nothing was posted, so nothing goes
+          // in the message log or the recall mirror. Leaving the anchor on the
+          // ORIGINAL send is deliberate — the dedupe window has to be measured
+          // from what the user actually read, not from each swallowed retry.
+          console.log(
+            `[${ts()}] [broker] [dedupe]${afterNudge ? " [nudge_duplicated]" : ""} ${sessionKey} chat=${chatId} suppressed a repost identical to one ${Math.round(dup.ageMs / 1000)}s ago (sha ${dup.sha.slice(0, 12)})`,
+          );
+          return;
+        }
+        if (afterNudge && plan.send) {
+          console.log(
+            `[${ts()}] [broker] [nudge_rescued] ${sessionKey} chat=${chatId} outbound ${Math.round((Date.now() - (nudgedAt as number)) / 1000)}s after a nudge`,
+          );
         }
         if (!plan.log) {
           // Nothing was sent, so nothing goes in the message log / recall mirror

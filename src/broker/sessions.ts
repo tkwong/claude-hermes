@@ -323,6 +323,11 @@ export interface SessionSupervisorOptions {
    *  reply-egress nudge text. Injected from inbox (unansweredSince). Optional —
    *  without it the nudge omits the chat_id. */
   owedChatId?: (sessionKey: string) => string | null;
+  /** Epoch-ms of the last outbound this lane actually SENT in a chat, or null.
+   *  Injected from inbox (lastOutbound). Durable, unlike `entry.lastEgressAt`,
+   *  which a daemon restart wipes while the owed row survives. Optional — with
+   *  no injection the reply-egress nudge behaves exactly as it did before. */
+  lastOutboundAt?: (sessionKey: string, chatId: string) => number | null;
   /**
    * Reply-egress nudge (spec 2026-07-18): when the SLA trips but the transcript
    * ADVANCED after the owed message arrived (claude worked on it — likely answered
@@ -1284,6 +1289,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sendKeysFn = opts.sendKeys ?? tmuxSendKeysRaw;
   const oldestUnansweredAt = opts.oldestUnansweredAt;
   const owedChatId = opts.owedChatId;
+  const lastOutboundAt = opts.lastOutboundAt;
   const nudgeMaxCount = opts.nudgeMaxCount ?? 2;
   const nudgeCooldownMs = opts.nudgeCooldownMs ?? 120_000;
   const upstreamHoldRetryMs = opts.upstreamHoldRetryMs ?? 180_000;
@@ -3081,6 +3087,21 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // this arm needs it, and it costs a tail-read of the .jsonl.
                 const txAssist = laneAssistantTextMs(entry);
                 const answeredAfterOwed = txAssist !== null && txAssist > owedAt;
+                // ...and did anything ACTUALLY reach the user since (2026-09-08)?
+                // "Wrote prose after owedAt" is true of TWO different illnesses: the
+                // answer never went out (the original case), and the answer went out
+                // fine but the seq was never closed. Measured on air 2026-09-08: a
+                // real 629-char outbound at 11:30:43, nudged at 11:41:00 with "your
+                // answer never went out, resend it", byte-identical repost at
+                // 11:41:15 — the user reads the same message twice. Same window: 3 of
+                // 5 nudges rescued an answer that genuinely never went out, so the
+                // nudge stays; it just has to tell the two apart. message_log (not
+                // entry.lastEgressAt) is the signal: it survives a restart, and unlike
+                // lastEgressAt it is not bumped by a mere `progress` line, so a lane
+                // that only posted status still reads as having answered nothing.
+                const owedChat = answeredAfterOwed ? (owedChatId?.(entry.sessionKey) ?? null) : null;
+                const outboundAt = owedChat ? (lastOutboundAt?.(entry.sessionKey, owedChat) ?? null) : null;
+                const egressAfterOwed = outboundAt !== null && outboundAt > owedAt;
                 let nudgeHolds = false;
                 if (answeredAfterOwed && now() - entry.bootAt < nudgeBootGraceMs) {
                   // Boot-grace (2026-07-18): a just-(re)spawned lane inherits old
@@ -3091,22 +3112,32 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   nudgeHolds = true;
                 } else if (answeredAfterOwed && (entry.nudge?.count ?? 0) < nudgeMaxCount) {
                   if (now() - (entry.nudge?.lastAt ?? 0) >= nudgeCooldownMs) {
-                    const owedChat = owedChatId?.(entry.sessionKey) ?? null;
-                    const nudgeText =
-                      "[hermes broker] 你頭先個答案冇送到去用戶（個 reply 未經 reply tool 出過去）。" +
-                      `而家即刻用 reply tool send 返${owedChat ? `（chat_id=${owedChat}）` : ""}。` +
-                      "如果你其實仲做緊嘢，忽略呢句。";
+                    // Two illnesses, one budget and one cooldown. When the answer DID
+                    // go out, the only thing still wrong is the open seq, so this text
+                    // must never ask for a resend — that IS the duplicate-post bug.
+                    const nudgeText = egressAfterOwed
+                      ? "[hermes broker] 你頭先個答案已經到咗用戶度，但個 inbound 仲 open（seq 未 close）。" +
+                        `唔好再貼多次同樣內容：用 reply tool 加 silent:true（需要就加 completed_seqs）close 返個 seq${owedChat ? `（chat_id=${owedChat}）` : ""}。` +
+                        "如果你其實仲做緊嘢，忽略呢句。"
+                      : "[hermes broker] 你頭先個答案冇送到去用戶（個 reply 未經 reply tool 出過去）。" +
+                        `而家即刻用 reply tool send 返${owedChat ? `（chat_id=${owedChat}）` : ""}。` +
+                        "如果你其實仲做緊嘢，忽略呢句。";
                     const submit = typeSubmitVerified(entry.tmuxName, nudgeText);
                     entry.nudge = { owedAt, count: (entry.nudge?.count ?? 0) + 1, lastAt: now() };
                     log(
-                      `sweep: lane ${entry.sessionKey} answered-but-no-egress (owed ${owedS}s); nudged (#${entry.nudge.count}/${nudgeMaxCount})${submit !== "sent" ? ` [submit ${submit}]` : ""} instead of recycling`,
+                      `sweep: lane ${entry.sessionKey} ${egressAfterOwed ? "answered-but-row-open" : "answered-but-no-egress"} (owed ${owedS}s); nudged (#${entry.nudge.count}/${nudgeMaxCount})${submit !== "sent" ? ` [submit ${submit}]` : ""} instead of recycling`,
                     );
                     // Visibility: tell the channel the broker is on it (bounded by
                     // the nudge budget, so at most nudgeMaxCount posts per row).
-                    try {
-                      onStatus?.(entry.sessionKey, `💬 佢寫咗答案但未送出，提咗佢補返 (${entry.nudge.count}/${nudgeMaxCount}) / nudged to resend`);
-                    } catch {
-                      /* never crash the sweep */
+                    // NOT in the row-open case: the user already HAS the answer, so
+                    // "寫咗答案但未送出" would be both false and precisely the channel
+                    // noise this fix exists to remove. Log-only there.
+                    if (!egressAfterOwed) {
+                      try {
+                        onStatus?.(entry.sessionKey, `💬 佢寫咗答案但未送出，提咗佢補返 (${entry.nudge.count}/${nudgeMaxCount}) / nudged to resend`);
+                      } catch {
+                        /* never crash the sweep */
+                      }
                     }
                   }
                   // budget remains → hold the recycle (also inside the cooldown window)

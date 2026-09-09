@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { egressTarget, replyEgressPlan } from "./start-egress";
+import {
+  REPLY_DEDUPE_MS,
+  duplicateOutbound,
+  egressTarget,
+  replyEgressPlan,
+  sha256Hex,
+} from "./start-egress";
 import {
   brokerTelegramSendTyping,
   brokerTelegramProgress,
@@ -96,5 +102,71 @@ describe("replyEgressPlan", () => {
       send: true,
       log: true,
     });
+  });
+});
+
+describe("duplicateOutbound", () => {
+  const last = (content: string, ts: number) => ({ content, ts });
+
+  test("verbatim repost inside the window is suppressed", () => {
+    // 2026-09-08: nudged at 11:41:00, byte-identical repost at 11:41:15.
+    const dup = duplicateOutbound({
+      text: "個 build 好咗，測試全綠。",
+      last: last("個 build 好咗，測試全綠。", 1_000_000),
+      now: 1_000_000 + 15_000,
+    });
+    expect(dup).not.toBeNull();
+    expect(dup?.ageMs).toBe(15_000);
+    expect(dup?.sha).toBe(sha256Hex("個 build 好咗，測試全綠。"));
+  });
+
+  test("the same answer OUTSIDE the window still posts", () => {
+    // "what's the status?" an hour later deserves the same status again.
+    expect(
+      duplicateOutbound({
+        text: "仲行緊。",
+        last: last("仲行緊。", 1_000_000),
+        now: 1_000_000 + REPLY_DEDUPE_MS + 1,
+      }),
+    ).toBeNull();
+  });
+
+  test("different text posts", () => {
+    expect(
+      duplicateOutbound({
+        text: "做完喇。",
+        last: last("仲行緊。", 1_000_000),
+        now: 1_000_000 + 5_000,
+      }),
+    ).toBeNull();
+  });
+
+  test("a reply carrying attachments is never suppressed", () => {
+    // Same caption, different file — the file is the payload, not the text.
+    expect(
+      duplicateOutbound({
+        text: "個 report:",
+        files: ["/tmp/b.pdf"],
+        last: last("個 report:", 1_000_000),
+        now: 1_000_000 + 5_000,
+      }),
+    ).toBeNull();
+  });
+
+  test("empty text is not compared", () => {
+    expect(
+      duplicateOutbound({ text: "   ", last: last("   ", 1_000_000), now: 1_000_010 }),
+    ).toBeNull();
+  });
+
+  test("no prior outbound in this chat → nothing to dedupe against", () => {
+    expect(duplicateOutbound({ text: "hi", last: null, now: 1_000_000 })).toBeNull();
+  });
+
+  test("a future-stamped previous row is not evidence", () => {
+    // Clock jump / cross-machine skew: a negative age proves nothing.
+    expect(
+      duplicateOutbound({ text: "hi", last: last("hi", 2_000_000), now: 1_000_000 }),
+    ).toBeNull();
   });
 });
