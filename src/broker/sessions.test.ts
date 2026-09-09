@@ -2558,6 +2558,108 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-egress nudge: the answer DID go out (message_log) → nudge to close the seq, never to resend", async () => {
+    // 2026-09-08, air. owedAt ~10:58:32, the lane really did post a 629-char
+    // outbound at 11:30:43 (message_log dir=out), and the broker still nudged at
+    // 11:41:00 with "your answer never went out — resend it now". The lane obeyed
+    // at 11:41:15 with a byte-identical repost and the user read it twice. The
+    // predicate only asked "did it write prose after owedAt", which is true of
+    // BOTH illnesses; the missing question was whether any egress happened.
+    let clock = 9_000_000;
+    const owed = 9_000_000;
+    const txMtime = 9_030_000;
+    const sent: string[] = [];
+    const status: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 120_000,
+      nudgeMaxCount: 2,
+      transcriptMtimeMs: () => txMtime,
+      transcriptAssistantTextMs: () => txMtime,
+      oldestUnansweredAt: () => owed,
+      owedChatId: () => "chan-42",
+      // The durable proof the nudge was missing: an outbound AFTER owedAt.
+      lastOutboundAt: () => owed + 20_000,
+      capturePaneText: () => "",
+      onStatus: (_sk, text) => {
+        status.push(text);
+      },
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:ne", "/tmp/p");
+    sup.markPong("workspace:ne");
+    await sup.sweep();
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+
+    clock += 80_000;
+    sup.markPong("workspace:ne");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:ne");
+    await sup.sweep();
+
+    // Still nudged (the row IS open and something has to close it) but with the
+    // other instruction — and above all NOT an order to send the answer again.
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("completed_seqs");
+    expect(sent[0]).toContain("chan-42");
+    expect(sent[0]).not.toContain("send");
+    // No channel post: the user already HAS the answer, so "wrote it but never
+    // sent it" would be false, and the extra 💬 line is the very noise this fixes.
+    expect(status).toHaveLength(0);
+    // ...and it still holds the recycle, exactly like the resend branch.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
+    await sup.shutdown();
+  });
+
+  test("reply-egress nudge: an outbound from BEFORE the owed row is not egress → the resend nudge survives", async () => {
+    // The lifebuoy. 3 of the 5 nudges in that same window rescued an answer that
+    // genuinely never went out, so "this lane has posted in this chat at some
+    // point" must NOT disarm the nudge — only an outbound AFTER owedAt does.
+    let clock = 9_000_000;
+    const owed = 9_000_000;
+    const sent: string[] = [];
+    const status: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 120_000,
+      nudgeMaxCount: 2,
+      transcriptMtimeMs: () => 9_030_000,
+      transcriptAssistantTextMs: () => 9_030_000,
+      oldestUnansweredAt: () => owed,
+      owedChatId: () => "chan-42",
+      lastOutboundAt: () => owed - 1, // the previous turn's answer, not this one's
+      capturePaneText: () => "",
+      onStatus: (_sk, text) => {
+        status.push(text);
+      },
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:nl", "/tmp/p");
+    sup.markPong("workspace:nl");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:nl");
+    await sup.sweep();
+    clock += 80_000;
+    sup.markPong("workspace:nl");
+    await sup.sweep();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("send");
+    expect(status).toHaveLength(1);
+    await sup.shutdown();
+  });
+
   test("reply-egress nudge: transcript never advanced past the owed message → no nudge, straight to recycle", async () => {
     // The lane never worked on the message (delivery-side problem) — nudging an
     // untouched lane is noise; the existing recycle path is correct.

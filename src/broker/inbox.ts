@@ -478,6 +478,40 @@ export function latestChatSource(
 }
 
 /**
+ * The most recent OUTBOUND message this lane actually sent in a chat, or null.
+ *
+ * Durable counterpart to the in-memory `entry.lastEgressAt`: a daemon restart
+ * wipes that field while the owed inbox row survives, which is exactly the
+ * bookkeeping hole the reply-egress nudge fell into (2026-09-08 — a real 629-char
+ * outbound at 11:30:43 was followed by a "your answer never went out, resend it"
+ * nudge at 11:41:00 and a byte-identical repost 15s later). Reading it back from
+ * message_log answers "did anything actually reach the user after owedAt?" across
+ * restarts.
+ *
+ * `source` is optional because the nudge path only knows the chat_id; passing it
+ * (the reply path does) lets the query use idx_message_log_chat.
+ */
+export function lastOutbound(
+  db: Database,
+  sessionKey: string,
+  chatId: string,
+  source?: MessageSource,
+): { content: string; ts: number } | null {
+  const row = source
+    ? (db
+        .query(
+          `SELECT content, ts FROM message_log WHERE source = ? AND chat_id = ? AND session_key = ? AND direction = 'out' ORDER BY id DESC LIMIT 1`,
+        )
+        .get(source, chatId, sessionKey) as { content: string; ts: number } | null)
+    : (db
+        .query(
+          `SELECT content, ts FROM message_log WHERE session_key = ? AND chat_id = ? AND direction = 'out' ORDER BY id DESC LIMIT 1`,
+        )
+        .get(sessionKey, chatId) as { content: string; ts: number } | null);
+  return row ? { content: row.content, ts: row.ts } : null;
+}
+
+/**
  * discord_msg_id prefix for broker-injected workflow-completion nudges (the
  * "your background Workflow finished — synthesize + reply" inbound the broker
  * injects when a lane's Workflow completes). Shared with start.ts so the dedup
