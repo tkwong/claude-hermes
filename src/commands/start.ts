@@ -1724,6 +1724,14 @@ export async function start(args: string[] = []) {
       // (see withLiveGroupSettings), and {} would read as an empty-but-present
       // map that still means "unscoped" but hides the distinction.
       const tgLiveUserLanes = () => getSettings().telegram.userLanes;
+      // The allowlist itself, live for the same reason and then some: this is
+      // the gate outsiders come through, so onboarding one (or cutting one off)
+      // must land on the next 30s hot-reload rather than costing a restart that
+      // kills every live lane. Ingress was the last boot-frozen half of it —
+      // egress already read this live, and Discord re-reads its own allowlist
+      // per event, so the two sides could previously disagree about who is
+      // allowed for as long as the daemon stayed up.
+      const tgLiveAllowedUserIds = () => getSettings().telegram.allowedUserIds;
       // #90: real daemon-command execution on Telegram — /reset resets the
       // lane (was only a "not supported" notice), /status reports lane state,
       // /compact stays a notice (broker lanes don't use the metered compact
@@ -1769,6 +1777,7 @@ export async function start(args: string[] = []) {
               liveGroupRespondToAll: tgLiveGroupRespondToAll,
               userLanes: tg.userLanes,
               liveUserLanes: tgLiveUserLanes,
+              liveAllowedUserIds: tgLiveAllowedUserIds,
             },
             (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
             (sessionKey, messageId, timeoutMs) => ipc.awaitDelivered(sessionKey, messageId, timeoutMs),
@@ -1790,7 +1799,13 @@ export async function start(args: string[] = []) {
           // token 401s inside that gateway's own poll loop and never blocks the
           // main or sibling gateways. Deleting telegram.legacyBots from
           // settings removes this whole path on the next restart.
-          buildLegacyGatewayConfigs(tg, tgLiveGroupDirs, tgLiveGroupRespondToAll, tgLiveUserLanes).forEach((legacyCfg) => {
+          buildLegacyGatewayConfigs(
+            tg,
+            tgLiveGroupDirs,
+            tgLiveGroupRespondToAll,
+            tgLiveUserLanes,
+            tgLiveAllowedUserIds,
+          ).forEach((legacyCfg) => {
             const label = legacyCfg.offsetKey ?? "legacy";
             // Same #79 per-token lock as the main gateway — a second
             // same-machine daemon must not double-poll a legacy token.
@@ -2117,19 +2132,20 @@ export async function start(args: string[] = []) {
         clearDiscordAuthCaches();
       }
 
-      // Telegram allowlist changed → log the change so operators can confirm
-      // it took effect (#26 parity). EGRESS reads
-      // `getSettings().telegram.allowedUserIds` at call time, so replies are
-      // gated by the new list immediately. INGRESS still uses the allowlist
-      // captured when the gateway started, so a revoked user is still intaken
-      // (their reply is then refused by egress) until a daemon restart —
-      // logged as such rather than claimed live.
+      // Telegram allowlist changed → log it. This is an access control edit, so
+      // "did it take effect?" must be answerable from the log rather than by
+      // testing with a real outsider. BOTH sides are live now: egress reads
+      // `getSettings().telegram.allowedUserIds` at call time, and ingress reads
+      // it per inbound message through the liveAllowedUserIds provider. No
+      // restart — which matters most here, because a restart kills every live
+      // lane and onboarding an outsider is exactly when that is unaffordable.
       if (
         newSettings.telegram.allowedUserIds.join(",") !==
         currentSettings.telegram.allowedUserIds.join(",")
       ) {
+        const n = newSettings.telegram.allowedUserIds.length;
         console.log(
-          `[${ts()}] Telegram allowlist changed → egress effective immediately; ingress uses the boot-captured list until restart`,
+          `[${ts()}] Telegram allowlist changed → ${n} allowed user(s), effective immediately on ingress + egress (no restart)`,
         );
       }
 

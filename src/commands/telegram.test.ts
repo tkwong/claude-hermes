@@ -466,12 +466,15 @@ describe("withLiveGroupSettings", () => {
     expect(out.groupDirectories).toEqual(live);
   });
 
-  test("ONLY groupDirectories goes live — token/defaultCwd/allowedUserIds/offsetKey are per-gateway identity", () => {
+  test("token/defaultCwd/offsetKey are per-gateway identity and never go live", () => {
     const out = withLiveGroupSettings({ ...base, liveGroupDirectories: () => ({ "-900": "/p/x" }) });
     expect(out.token).toBe("tok");
     expect(out.defaultCwd).toBe("/p/legacy");
-    expect(out.allowedUserIds).toEqual([42]);
     expect(out.offsetKey).toBe("main");
+    // allowedUserIds only moves when ITS provider is wired (see the
+    // liveAllowedUserIds describe below) — another field's provider never
+    // touches it.
+    expect(out.allowedUserIds).toEqual([42]);
   });
 
   test("provider throws → falls back to the captured map (getSettings() throws when uncached)", () => {
@@ -2172,6 +2175,106 @@ describe("per-user lane ACL — propagation to legacy gateways + hot reload", ()
       userLanes: { "777": ["/p/a"] },
     };
     expect(withLiveGroupSettings(base)).toBe(base);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live allowlist (liveAllowedUserIds). Telegram INGRESS used to read the list
+// captured when the gateway booted, so onboarding or cutting off a user needed
+// a daemon restart — which kills every live lane — while EGRESS and Discord
+// both already read it live. These lock ingress to the same live read, and lock
+// down the two directions that must NOT change: a broken provider must never
+// widen access, and a legacy bot's own allowlist must never be overwritten.
+// ---------------------------------------------------------------------------
+
+describe("live Telegram allowlist — liveAllowedUserIds", () => {
+  const base = {
+    token: "tok",
+    allowedUserIds: [42],
+    groupDirectories: {},
+  };
+
+  test("provider wired → the live list replaces the captured one, and gates intake", () => {
+    const out = withLiveGroupSettings({ ...base, liveAllowedUserIds: () => [42, 777] });
+    expect(out.allowedUserIds).toEqual([42, 777]);
+    // The point of the whole change: a user added to settings.json passes the
+    // fail-closed gate on the next message, with no daemon restart.
+    expect(isTelegramAllowed(777, out)).toBe(true);
+    expect(isTelegramAllowed(999, out)).toBe(false);
+  });
+
+  test("an EMPTY live list is TAKEN — revoking everyone must not need a restart", () => {
+    // Unlike liveGroupDirectories, [] is a real value here: isTelegramAllowed is
+    // fail-closed on empty, so this narrows access to nobody. Narrowing is the
+    // safe direction and matches egress.
+    const out = withLiveGroupSettings({ ...base, liveAllowedUserIds: () => [] });
+    expect(out.allowedUserIds).toEqual([]);
+    expect(isTelegramAllowed(42, out)).toBe(false);
+  });
+
+  test("a non-array result keeps the captured list — it must never reach isTelegramAllowed", () => {
+    // undefined would throw on `.length` inside the gate and take the poll loop
+    // with it, so it is rejected rather than taken (the opposite of userLanes,
+    // where undefined is the meaningful "no ACL" state).
+    const out = withLiveGroupSettings({
+      ...base,
+      liveAllowedUserIds: () => undefined as unknown as number[],
+    });
+    expect(out.allowedUserIds).toEqual([42]);
+    expect(isTelegramAllowed(42, out)).toBe(true);
+  });
+
+  test("a THROWING provider keeps the captured list — a broken read must not widen access", () => {
+    const out = withLiveGroupSettings({
+      ...base,
+      liveAllowedUserIds: () => {
+        throw new Error("settings.json is mid-write");
+      },
+    });
+    expect(out.allowedUserIds).toEqual([42]);
+  });
+
+  test("no provider wired → the captured config is returned as-is (tests/embedders unaffected)", () => {
+    expect(withLiveGroupSettings(base)).toBe(base);
+  });
+
+  test("a legacy bot INHERITING the main allowlist gets the live provider", () => {
+    const provider = () => [42, 777];
+    const configs = buildLegacyGatewayConfigs(
+      {
+        allowedUserIds: [42],
+        groupDirectories: {},
+        legacyBots: [{ token: "tok-a", cwd: "/p/a" }],
+      },
+      undefined,
+      undefined,
+      undefined,
+      provider
+    );
+    expect(configs[0]!.allowedUserIds).toEqual([42]);
+    expect(configs[0]!.liveAllowedUserIds).toBe(provider);
+    expect(withLiveGroupSettings(configs[0]!).allowedUserIds).toEqual([42, 777]);
+  });
+
+  test("a legacy bot with its OWN allowlist gets NO provider and keeps its list", () => {
+    // Its allowlist is per-gateway identity. Wiring the main provider here would
+    // silently replace it with the main list on the bot's first inbound message.
+    const provider = () => [42, 777];
+    const configs = buildLegacyGatewayConfigs(
+      {
+        allowedUserIds: [42],
+        groupDirectories: {},
+        legacyBots: [{ token: "tok-b", cwd: "/p/b", allowedUserIds: [1234] }],
+      },
+      undefined,
+      undefined,
+      undefined,
+      provider
+    );
+    expect(configs[0]!.allowedUserIds).toEqual([1234]);
+    expect(configs[0]!.liveAllowedUserIds).toBeUndefined();
+    expect(withLiveGroupSettings(configs[0]!).allowedUserIds).toEqual([1234]);
+    expect(isTelegramAllowed(777, withLiveGroupSettings(configs[0]!))).toBe(false);
   });
 });
 

@@ -191,11 +191,24 @@ export interface TelegramGatewayConfig {
    * Absent (tests, embedders) = the captured map.
    */
   liveUserLanes?: () => UserLanes | undefined;
+  /**
+   * Live provider for `allowedUserIds` — start.ts wires
+   * `() => getSettings().telegram.allowedUserIds`. Same reason as
+   * `liveUserLanes`, one level up: onboarding a new outside user (or cutting
+   * one off) must not cost a daemon restart, because a restart kills every live
+   * lane. Ingress was the last boot-frozen half of this — EGRESS has always
+   * read `getSettings()` at call time and Discord re-reads its allowlist per
+   * event, so a frozen ingress list meant the two sides could disagree about
+   * who is allowed for as long as the daemon stayed up.
+   * Absent (tests, embedders) = the captured list.
+   */
+  liveAllowedUserIds?: () => number[];
 }
 
 /**
- * Per-message config snapshot with the LIVE per-group maps swapped in
- * (`groupDirectories` + `groupRespondToAll`).
+ * Per-message config snapshot with the LIVE settings swapped in: the per-group
+ * maps (`groupDirectories` + `groupRespondToAll`) and both access-control
+ * fields (`userLanes` + `allowedUserIds`).
  *
  * Why: a gateway holds its config for its whole lifetime, so ingress saw a
  * boot-frozen map while EGRESS already read live (telegram-egress.ts
@@ -206,20 +219,24 @@ export interface TelegramGatewayConfig {
  * Free: the daemon's hot-reload loop re-reads settings.json every 30s
  * regardless; this only adds an in-memory lookup per inbound message.
  *
- * ONLY the per-group maps go live. `token` / `defaultCwd` / `offsetKey` /
- * `allowedUserIds` are per-gateway identity (a legacy bot's own project + its
- * own allowlist) and must stay as captured. Each map falls back to its
- * captured value if no provider is wired or the provider throws (e.g. settings
- * not loaded in a unit test).
+ * `token` / `defaultCwd` / `offsetKey` stay as captured — those are per-gateway
+ * identity (a legacy bot's own token, project and offset file), not settings a
+ * hot-reload could mean anything by. A legacy bot's OWN allowlist also stays
+ * captured, because `buildLegacyGatewayConfigs` hands the live provider only to
+ * bots that inherit the main list. Every live field falls back to its captured
+ * value if no provider is wired or the provider throws (e.g. settings not
+ * loaded in a unit test).
  */
 export function withLiveGroupSettings<
   T extends {
+    allowedUserIds?: number[];
     groupDirectories: Record<string, string>;
     groupRespondToAll?: Record<string, boolean>;
     userLanes?: UserLanes;
     liveGroupDirectories?: () => Record<string, string>;
     liveGroupRespondToAll?: () => Record<string, boolean>;
     liveUserLanes?: () => UserLanes | undefined;
+    liveAllowedUserIds?: () => number[];
   },
 >(config: T): T {
   let out = config;
@@ -250,6 +267,22 @@ export function withLiveGroupSettings<
       out = { ...out, userLanes: config.liveUserLanes() };
     } catch {
       /* keep the captured map */
+    }
+  }
+  if (config.liveAllowedUserIds) {
+    try {
+      const live = config.liveAllowedUserIds();
+      // An EMPTY array is taken deliberately: `isTelegramAllowed` is
+      // fail-closed on empty, so emptying the list in settings.json revokes
+      // everyone on the next hot-reload. Narrowing access is the safe
+      // direction, and egress already behaves exactly this way.
+      // Anything that is NOT an array (or a throw) keeps the captured list —
+      // that is a broken read, not a deliberate revocation, so it must not
+      // widen access, and `undefined` would make `isTelegramAllowed` throw on
+      // `.length` and take the whole poll loop with it.
+      if (Array.isArray(live)) out = { ...out, allowedUserIds: live };
+    } catch {
+      /* keep the captured allowlist */
     }
   }
   return out;
@@ -293,6 +326,11 @@ export function resolveRespondToAll(
  * up a newly-mapped group on the same 30s hot-reload as the main one — a
  * mapped group must win over defaultCwd identically on every gateway, else two
  * bots would disagree about which lane owns a chat.
+ *
+ * `liveAllowedUserIds` is the one provider NOT passed straight through: a bot
+ * with its own non-empty allowedUserIds keeps that list frozen, because the
+ * main gateway's provider would otherwise overwrite it on the first inbound
+ * message. Bots that inherit the main allowlist get the live one.
  */
 export function buildLegacyGatewayConfigs(
   tg: {
@@ -306,6 +344,7 @@ export function buildLegacyGatewayConfigs(
   liveGroupDirectories?: () => Record<string, string>,
   liveGroupRespondToAll?: () => Record<string, boolean>,
   liveUserLanes?: () => UserLanes | undefined,
+  liveAllowedUserIds?: () => number[],
 ): TelegramGatewayConfig[] {
   return (tg.legacyBots ?? []).map((bot, index) => ({
     token: bot.token,
@@ -323,6 +362,11 @@ export function buildLegacyGatewayConfigs(
     liveGroupDirectories,
     liveGroupRespondToAll,
     liveUserLanes,
+    // Conditional, unlike every other provider: a bot with its OWN allowlist
+    // (resolved above) must keep it, so it gets no live provider at all.
+    // Wiring the main one unconditionally would silently replace that bot's
+    // allowlist with the main list on its first inbound message.
+    liveAllowedUserIds: bot.allowedUserIds?.length ? undefined : liveAllowedUserIds,
   }));
 }
 
@@ -1381,7 +1425,7 @@ export async function startTelegramGateway(
           const fromId = msg.from?.id;
           if (
             fromId !== undefined &&
-            isTelegramAllowed(fromId, config) &&
+            isTelegramAllowed(fromId, msgConfig) &&
             isTelegramDaemonCommand(getMessageText(msg))
           ) {
             // #90: route to the real daemon handler (reset/status the lane) when
@@ -1416,7 +1460,7 @@ export async function startTelegramGateway(
           if (!mapped) {
             // Ops visibility: a fail-closed drop of a real sender is otherwise
             // silent, which makes onboarding a new allowlisted user blind.
-            if (fromId !== undefined && !isTelegramAllowed(fromId, config)) {
+            if (fromId !== undefined && !isTelegramAllowed(fromId, msgConfig)) {
               console.error(
                 `[Telegram] dropped message from unallowlisted user ${fromId} in chat ${msg.chat.id}`,
               );
