@@ -35,6 +35,15 @@ export function settingsFile(cwd: string = process.cwd()): string {
   return join(hermesDir(cwd), "settings.json");
 }
 
+/**
+ * Pending guest access requests (see src/access-requests.ts). Deliberately a
+ * sibling of settings.json and resolved the same way, so the CLI that approves a
+ * request and the daemon that recorded it always agree on one file per workspace.
+ */
+export function accessRequestsFile(cwd: string = process.cwd()): string {
+  return join(hermesDir(cwd), "access-requests.json");
+}
+
 export function sessionFile(cwd: string = process.cwd()): string {
   return join(hermesDir(cwd), "session.json");
 }

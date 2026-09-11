@@ -7,6 +7,7 @@ import { discord } from "./commands/discord";
 import { send } from "./commands/send";
 import { preflight } from "./commands/preflight";
 import { newCmd } from "./commands/new";
+import { access } from "./commands/access";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -20,6 +21,7 @@ const KNOWN_SUBCOMMANDS = new Set([
   "send",
   "preflight",
   "new",
+  "access",
 ]);
 
 if (command === undefined) {
@@ -44,6 +46,8 @@ if (command === undefined) {
   preflight(args.slice(1));
 } else if (command === "new") {
   await newCmd(args.slice(1));
+} else if (command === "access") {
+  await access(args.slice(1));
 } else if (KNOWN_FLAGS.has(command) || KNOWN_SUBCOMMANDS.has(command)) {
   // unreachable — above if/else already covers every known token; kept as a
   // safety net so adding a new entry to KNOWN_SUBCOMMANDS without wiring a

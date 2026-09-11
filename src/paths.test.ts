@@ -12,6 +12,7 @@ import {
   LEGACY_MANAGED_BLOCK_START,
   MANAGED_BLOCK_END,
   MANAGED_BLOCK_START,
+  accessRequestsFile,
   channelMemoryFile,
   crossSessionMemoryFile,
   discordInboxDir,
@@ -57,6 +58,10 @@ describe("path constants", () => {
     expect(settingsFile(root)).toBe(join(root, ".claude", "hermes", "settings.json"));
     expect(sessionFile(root)).toBe(join(root, ".claude", "hermes", "session.json"));
     expect(threadSessionsFile(root)).toBe(join(root, ".claude", "hermes", "sessions.json"));
+    // Pending guest access requests sit beside settings.json on purpose — the
+    // daemon that records one and the CLI that approves it must resolve the
+    // same pair of files from the same cwd.
+    expect(accessRequestsFile(root)).toBe(join(root, ".claude", "hermes", "access-requests.json"));
   });
 
   test("job/log/prompt/inbox/pid/db paths", () => {

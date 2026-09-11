@@ -19,6 +19,11 @@ import { DISCORD_API, discordApi, gatewayBackoffMs, normalizeGatewayUrl, watchdo
 import { buildSlashCommandList } from "./slash-commands";
 import { isLaneAllowedForUser, laneDenialReason, type UserLanes } from "../user-lanes";
 import {
+  buildOwnerNotification,
+  describeRequester,
+  recordAccessRequest,
+} from "../access-requests";
+import {
   CLEAR_VALUE,
   isEffortLevel,
   isModelChoice,
@@ -59,6 +64,12 @@ interface DiscordUser {
   id: string;
   username: string;
   discriminator: string;
+  /**
+   * The post-discriminator display name. Discord sends `null` (not absent) for
+   * accounts that never set one, so the type has to admit null — `global_name
+   * ?? username` is the canonical fallback (see adapters/discord/message-router).
+   */
+  global_name?: string | null;
   bot?: boolean;
 }
 
@@ -1896,6 +1907,77 @@ async function respondToInteraction(
   }
 }
 
+// --- Guest access requests (see src/access-requests.ts) ---
+
+/**
+ * A message from a snowflake that is not on the allowlist just got dropped.
+ * Park the identity so `hermes access approve` can find it, and DM the operator
+ * ONCE per requester.
+ *
+ * Self-guarding: it re-checks the allowlist itself, so both drop sites can call
+ * it unconditionally and an allowlisted user never lands in the pending store.
+ * With an EMPTY allowlist we record nothing — that is the "not configured yet"
+ * state, there is no operator to notify (the notification target is
+ * `allowedUserIds[0]`), and the right fix is onboarding the owner, not queuing
+ * strangers.
+ *
+ * Identity comes from the gateway payload only — `message.author.id`,
+ * `.username`, `.global_name`. Message CONTENT is never parsed for an id: text
+ * is attacker-controlled, and an id pasted into chat reaching this store would
+ * make the allowlist self-service.
+ *
+ * WE DO NOT REPLY TO THE STRANGER BEYOND WHAT ALREADY HAPPENS, AND THAT IS
+ * DELIBERATE — DO NOT "FIX" IT. A "request received" auto-reply would turn the
+ * bot into an oracle confirming it exists and is listening, and into a spam
+ * amplifier (one guaranteed outbound per unsolicited inbound). The pre-existing
+ * flat "Unauthorized." on a verified DM is left exactly as it was; nothing new
+ * is sent to the requester, on any surface.
+ *
+ * Best-effort throughout: a store or REST failure must not break handling of
+ * the next message.
+ */
+async function noteDiscordAccessRequest(
+  message: DiscordMessage,
+  config: { token: string; allowedUserIds: string[] },
+): Promise<void> {
+  const userId = message.author.id;
+  if (config.allowedUserIds.length === 0) return;
+  if (config.allowedUserIds.includes(userId)) return;
+  try {
+    const displayName = message.author.global_name ?? message.author.username;
+    // Channel title only when it is already in memory. A dropped message must
+    // not buy a GET /channels — that is exactly the request a flood would
+    // amplify, and the id is what the operator actually needs.
+    const chatTitle = knownThreads.get(message.channel_id)?.name;
+    const { entry, isNew } = await recordAccessRequest({
+      platform: "discord",
+      userId,
+      ...(message.author.username ? { username: message.author.username } : {}),
+      ...(displayName ? { displayName } : {}),
+      chatId: message.channel_id,
+      ...(chatTitle ? { chatTitle } : {}),
+    });
+    if (!isNew) return;
+
+    console.error(
+      `[Discord] new access request from ${entry.userId} ${describeRequester(entry)} — ` +
+        "run 'hermes access list' to review",
+    );
+
+    // Same operator notion the fatal-close watchdog and the broker alert path
+    // already use: the first allowlisted id. (`adminIds` exists only as a
+    // parameter of the router adapter and is not wired to settings, so it is
+    // not a usable owner source here.)
+    const operator = config.allowedUserIds[0];
+    if (!operator) return;
+    await sendMessageToUser(config.token, operator, buildOwnerNotification(entry));
+  } catch (err) {
+    console.error(
+      `[Discord] failed to record access request from ${userId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 // --- Message handler ---
 
 async function handleMessageCreate(token: string, message: DiscordMessage): Promise<void> {
@@ -1942,6 +2024,15 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     const isRealDM = await verifyDmChannel(config.token, channelId, config.allowedUserIds);
     if (!isRealDM) {
       debugLog(`Skip guildless message channel=${channelId} from=${userId} reason=not_real_dm (group DM or non-allowlisted)`);
+      // THIS is where a stranger's DM actually dies — not the allowlist check
+      // further down. verifyDmChannel resolves the channel's recipients and
+      // fails closed when none of them is allowlisted, so an outsider DMing the
+      // bot returns here and never reaches line ~2030. Recording only at the
+      // later check would therefore have captured guild messages and nothing
+      // else, which is precisely the onboarding case that hurts.
+      // noteDiscordAccessRequest re-checks the allowlist, so the group-DM
+      // (type 3) arm of this same branch cannot record an allowed user.
+      await noteDiscordAccessRequest(message, config);
       return;
     }
     // It IS a real DM — fall through to the normal DM processing path below.
@@ -1989,6 +2080,10 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     } else {
       debugLog(`Skip guild message channel=${channelId} from=${userId} reason=unauthorized_user`);
     }
+    // The guild path: a stranger who @-mentioned the bot in a channel it
+    // watches. (A stranger's DM was already caught at the verifyDmChannel gate
+    // above; the upsert makes a double-record harmless either way.)
+    await noteDiscordAccessRequest(message, config);
     return;
   }
 

@@ -26,6 +26,11 @@ import { transcribeAudioToText } from "../whisper";
 import { workspaceKey } from "../router/session-key";
 import { resolveGroupCwd } from "./telegram-egress";
 import { isLaneAllowedForUser, laneDenialReason, type UserLanes } from "../user-lanes";
+import {
+  buildOwnerNotification,
+  describeRequester,
+  recordAccessRequest,
+} from "../access-requests";
 import type { InboxMeta } from "../broker/inbox";
 import { logMessage } from "../broker/inbox";
 import type { Database } from "bun:sqlite";
@@ -62,7 +67,10 @@ export interface TelegramMessage {
   message_id: number;
   from?: TelegramUser;
   reply_to_message?: { message_id?: number; from?: TelegramUser };
-  chat: { id: number; type: string };
+  // `title` is only present for group / supergroup / channel chats. Captured
+  // for access requests so an operator reading `hermes access list` sees WHERE
+  // the stranger turned up, not just a bare negative chat id.
+  chat: { id: number; type: string; title?: string };
   message_thread_id?: number;
   text?: string;
   caption?: string;
@@ -233,13 +241,24 @@ export function withLiveGroupSettings<
     groupDirectories: Record<string, string>;
     groupRespondToAll?: Record<string, boolean>;
     userLanes?: UserLanes;
+    liveAllowedUserIds?: () => number[];
     liveGroupDirectories?: () => Record<string, string>;
     liveGroupRespondToAll?: () => Record<string, boolean>;
     liveUserLanes?: () => UserLanes | undefined;
-    liveAllowedUserIds?: () => number[];
   },
 >(config: T): T {
   let out = config;
+  if (config.liveAllowedUserIds) {
+    try {
+      const live = config.liveAllowedUserIds();
+      // Array.isArray, not truthiness: `[]` is the meaningful fail-closed
+      // "reject everyone" state and must be taken, while a provider returning
+      // undefined/null is a broken provider and must not blank the allowlist.
+      if (Array.isArray(live)) out = { ...out, allowedUserIds: live };
+    } catch {
+      /* keep the captured list */
+    }
+  }
   if (config.liveGroupDirectories) {
     try {
       const live = config.liveGroupDirectories();
@@ -820,6 +839,73 @@ export function isTelegramAllowed(
 ): boolean {
   if (config.allowedUserIds.length === 0) return false;
   return config.allowedUserIds.includes(userId);
+}
+
+// ---------------------------------------------------------------------------
+// Guest access requests (see src/access-requests.ts)
+// ---------------------------------------------------------------------------
+
+/**
+ * A message from someone not on the allowlist just got dropped. Park their
+ * identity so `hermes access approve` can find it, and DM the operator ONCE.
+ *
+ * Everything recorded comes from the update payload — `message.from.id`,
+ * `from.username`, `from.first_name`, `chat.id`, `chat.title`. The message TEXT
+ * is never read here: an id pasted into chat by a human (or another bot) is
+ * attacker-controlled, and letting one reach the approval flow would make the
+ * allowlist self-service.
+ *
+ * WE DO NOT REPLY TO THE STRANGER, AND THAT IS DELIBERATE — DO NOT "FIX" IT.
+ * A "your request has been sent" auto-reply turns the bot into an oracle that
+ * confirms it exists and is listening (useful for anyone enumerating bots), and
+ * makes it a spam amplifier: every unsolicited message earns a guaranteed
+ * outbound. Silence toward unknown senders is the feature. The only outbound is
+ * the operator DM below, and that fires once per requester, not once per
+ * message.
+ *
+ * Fully best-effort: a store or network failure must never break intake of the
+ * NEXT message, so everything is caught and logged.
+ */
+async function noteTelegramAccessRequest(
+  message: TelegramMessage,
+  config: Pick<TelegramGatewayConfig, "token" | "allowedUserIds">,
+  cwd: string,
+): Promise<void> {
+  const from = message.from;
+  if (!from) return;
+  try {
+    const { entry, isNew } = await recordAccessRequest(
+      {
+        platform: "telegram",
+        userId: String(from.id),
+        ...(from.username ? { username: from.username } : {}),
+        ...(from.first_name ? { displayName: from.first_name } : {}),
+        chatId: String(message.chat.id),
+        ...(message.chat.title ? { chatTitle: message.chat.title } : {}),
+      },
+      // The gateway's own workspace, not process.cwd(): startTelegramGateway
+      // already takes a cwd, and the store must live beside the settings.json
+      // the approve command will edit.
+      cwd,
+    );
+    if (!isNew) return;
+
+    console.error(
+      `[Telegram] new access request from ${entry.userId} ${describeRequester(entry)} — ` +
+        "run 'hermes access list' to review",
+    );
+
+    // The operator is the first entry in this gateway's own allowlist — the
+    // same "operator" notion start.ts and discord.ts already use. A legacy bot
+    // carries its own list, so its owner (not the main account) gets the DM.
+    const operator = config.allowedUserIds[0];
+    if (operator === undefined) return;
+    await sendMessage(config.token, operator, buildOwnerNotification(entry));
+  } catch (err) {
+    console.error(
+      `[Telegram] failed to record access request from ${from.id}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,6 +1550,10 @@ export async function startTelegramGateway(
               console.error(
                 `[Telegram] dropped message from unallowlisted user ${fromId} in chat ${msg.chat.id}`,
               );
+              // ...and park the (authentic) identity so approving them is one
+              // command instead of an id hunt. Awaited so two updates in the
+              // same batch cannot both see "no entry yet" and double-notify.
+              await noteTelegramAccessRequest(msg, msgConfig, workCwd);
             }
             continue;
           }
