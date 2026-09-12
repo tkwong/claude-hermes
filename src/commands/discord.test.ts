@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { reloadSettings, resetSettingsCacheForTest } from "../config";
 import { threadKey, workspaceKey } from "../router/session-key";
 import {
+  addressesAnotherBot,
   allInboundAttachments,
   egressDecision,
   brokerCreateThread,
@@ -1362,5 +1363,51 @@ describe("daemonOwnsGuildChannel — refuse another machine's channel", () => {
     const notice = COMMAND_NOTICES.foreignChannel("Benjamins-Mac-mini");
     expect(notice).toContain("Benjamins-Mac-mini");
     expect(notice).toContain("/");
+  });
+});
+
+// Two machines' bots both answered one message in the `cliproxy quota patrol` thread
+// (2026-09-12): the mini's fired on reply_to_bot, the Air's on listen_channel_thread,
+// because the trigger rules never excluded each other. Naming a bot picks one.
+describe("addressesAnotherBot", () => {
+  const SELF = "1512599576207691836";
+  const OTHER = "1535097359556673616";
+  const msg = (over: Record<string, unknown> = {}) =>
+    ({ mentions: [], ...over }) as never;
+  const bot = (id: string) => ({ id, username: "b", discriminator: "0", bot: true });
+  const human = (id: string) => ({ id, username: "h", discriminator: "0" });
+
+  test("a reply to another bot's message is addressed elsewhere", () => {
+    expect(addressesAnotherBot(msg({ referenced_message: { author: bot(OTHER) } }), SELF)).toBe(true);
+  });
+
+  test("a reply to our own message is not", () => {
+    expect(addressesAnotherBot(msg({ referenced_message: { author: bot(SELF) } }), SELF)).toBe(false);
+  });
+
+  test("a reply to a human is not", () => {
+    expect(addressesAnotherBot(msg({ referenced_message: { author: human("42") } }), SELF)).toBe(false);
+  });
+
+  test("a reply to a webhook post is not — no lane is listening behind it", () => {
+    expect(
+      addressesAnotherBot(msg({ referenced_message: { author: bot(OTHER), webhook_id: "99" } }), SELF),
+    ).toBe(false);
+  });
+
+  test("an @-mention of another bot is addressed elsewhere", () => {
+    expect(addressesAnotherBot(msg({ mentions: [bot(OTHER)] }), SELF)).toBe(true);
+  });
+
+  test("mentioning only humans is not", () => {
+    expect(addressesAnotherBot(msg({ mentions: [human("42")] }), SELF)).toBe(false);
+  });
+
+  test("a plain message is not", () => {
+    expect(addressesAnotherBot(msg({ content: "點呀" }), SELF)).toBe(false);
+  });
+
+  test("with no identity yet, a bot reply still counts as someone else's", () => {
+    expect(addressesAnotherBot(msg({ referenced_message: { author: bot(OTHER) } }), null)).toBe(true);
   });
 });

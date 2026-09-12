@@ -95,6 +95,8 @@ interface DiscordMessage {
   attachments: DiscordAttachment[];
   mentions: DiscordUser[];
   referenced_message?: DiscordMessage | null;
+  /** Set when the message was posted by a webhook rather than a live bot session. */
+  webhook_id?: string;
   // Forwarded messages: message_reference.type === 1 (FORWARD) + a snapshot of
   // the original (the visible `content` is empty for a pure forward).
   message_reference?: { type?: number; message_id?: string; channel_id?: string };
@@ -1679,6 +1681,25 @@ async function rejoinThreads(token: string): Promise<void> {
 
 // --- Guild trigger logic ---
 
+/**
+ * True when the message explicitly addresses some OTHER bot — a reply to another
+ * bot's message, or an @-mention of one — and never us.
+ *
+ * The trigger rules below are independent, so a message that names one machine's
+ * bot still matches `listen_channel*` on whichever machine owns the channel and
+ * both answer (2026-09-12, the `cliproxy quota patrol` thread: a reply to the
+ * mini's bot in a channel mapped to the Air). Naming a bot should pick one, not
+ * add one — so a channel-mapping-only match stays quiet when someone else is named.
+ *
+ * Webhook posts are excluded: they carry `author.bot` with no lane behind them, so
+ * a reply to one must still reach the channel's own lane.
+ */
+export function addressesAnotherBot(message: DiscordMessage, selfId: string | null): boolean {
+  const ref = message.referenced_message;
+  if (ref?.author?.bot && !ref.webhook_id && ref.author.id !== selfId) return true;
+  return (message.mentions ?? []).some((m) => m.bot && m.id !== selfId);
+}
+
 function guildTriggerReason(message: DiscordMessage): string | null {
   // Reply to bot
   if (botUserId && message.referenced_message?.author?.id === botUserId) return "reply_to_bot";
@@ -1688,6 +1709,9 @@ function guildTriggerReason(message: DiscordMessage): string | null {
 
   // Mention in content (fallback)
   if (botUserId && message.content.includes(`<@${botUserId}>`)) return "mention_in_content";
+
+  // Named someone else: mapping alone must not make us pile on a second answer.
+  if (addressesAnotherBot(message, botUserId)) return null;
 
   // Listen channel or channelDirectories-mapped channel (respond to all messages, no mention needed).
   // Use the same union as the thread-join/egress paths so a channel mapped ONLY in
