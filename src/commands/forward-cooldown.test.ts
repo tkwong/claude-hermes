@@ -1,10 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  createForwardGate,
-  errorSignature,
-  formatStreak,
-  type ForwardGateResult,
-} from "./forward-cooldown";
+import { createForwardGate, errorSignature, formatStreak, type ForwardGateResult } from "./forward-cooldown";
 
 const MIN = 60_000;
 const COOLDOWN = 30 * MIN;
@@ -28,14 +23,14 @@ describe("errorSignature", () => {
     const b = errorSignature(
       "heartbeat",
       "No conversation found with session ID: 19fc14fb-9a6d-4af7-a5c6-a20e2cb29da1\n" +
-        "Shell cwd was reset to /somewhere/else",
+        "Shell cwd was reset to /somewhere/else"
     );
     expect(a).toBe(b);
   });
 
   test("different session ids are different problems, not one repeat", () => {
     expect(errorSignature("heartbeat", "No conversation found with session ID: aaa")).not.toBe(
-      errorSignature("heartbeat", "No conversation found with session ID: bbb"),
+      errorSignature("heartbeat", "No conversation found with session ID: bbb")
     );
   });
 

@@ -1,9 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import {
-  configureTelegramWatchdog,
-  notifyTelegramRecovered,
-  resetTelegramWatchdog,
-} from "./telegram";
+import { configureTelegramWatchdog, notifyTelegramRecovered, resetTelegramWatchdog } from "./telegram";
 
 afterEach(() => resetTelegramWatchdog());
 

@@ -15,8 +15,8 @@ describe("extractRateLimitMessage", () => {
   test("detects the cliproxy 429 that broke the fleet", () => {
     expect(
       detected(
-        "API Error: Request rejected (429) · All credentials for model claude-fable-5 are cooling down via provider claude",
-      ),
+        "API Error: Request rejected (429) · All credentials for model claude-fable-5 are cooling down via provider claude"
+      )
     ).toBe(true);
   });
 

@@ -285,10 +285,7 @@ describe("fireDueSchedules", () => {
     const at = NOW + HOUR + 5_000;
     await fireDueSchedules(db, realSendInbound([]), at);
     // Simulate a daemon that fired but CRASHED before advancing: rewind the row.
-    db.run(`UPDATE schedules SET next_fire_at = ?, last_fired_at = NULL WHERE id = ?`, [
-      NOW + HOUR,
-      row.id,
-    ]);
+    db.run(`UPDATE schedules SET next_fire_at = ?, last_fired_at = NULL WHERE id = ?`, [NOW + HOUR, row.id]);
     await fireDueSchedules(db, realSendInbound([]), at);
     // The retry hit the UNIQUE key (inserted:false) — still exactly ONE inbox row…
     const count = db

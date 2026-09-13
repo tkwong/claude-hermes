@@ -46,7 +46,7 @@ async function teardown(ws: Workspace): Promise<void> {
 async function withSkills(
   prefix: string,
   skills: Array<{ name: string; description: string }>,
-  body: (ws: Workspace, db: any) => void | Promise<void>,
+  body: (ws: Workspace, db: any) => void | Promise<void>
 ): Promise<void> {
   const ws = await makeWorkspace(prefix);
   try {
@@ -66,7 +66,7 @@ describe("searchSkills — multi-term queries", () => {
       [{ name: "peek-skill", description: "Show the message picker inline." }],
       (ws, db) => {
         expect(ws.library.searchSkills(db, "peek slash command picker").length).toBe(1);
-      },
+      }
     );
   });
 
@@ -81,7 +81,7 @@ describe("searchSkills — multi-term queries", () => {
         const hits = ws.library.searchSkills(db, "picker command");
         expect(hits.length).toBe(1);
         expect(hits[0].name).toBe("both-skill");
-      },
+      }
     );
   });
 
@@ -93,7 +93,7 @@ describe("searchSkills — multi-term queries", () => {
         const hits = ws.library.searchSkills(db, "broker-poc");
         expect(hits.length).toBe(1);
         expect(hits[0].name).toBe("branch-skill");
-      },
+      }
     );
   });
 
@@ -103,7 +103,7 @@ describe("searchSkills — multi-term queries", () => {
       [{ name: "ai-skill", description: "Run an ai routine for triage." }],
       (ws, db) => {
         expect(ws.library.searchSkills(db, "ai nonexistentmarker").length).toBe(1);
-      },
+      }
     );
   });
 
@@ -118,17 +118,13 @@ describe("searchSkills — multi-term queries", () => {
       (ws, db) => {
         const hits = ws.library.searchSkills(db, "peek picker command slash", { limit: 2 });
         expect(hits.length).toBe(2);
-      },
+      }
     );
   });
 
   test("an empty query returns no hits instead of an fts5 syntax error", async () => {
-    await withSkills(
-      "empty",
-      [{ name: "any-skill", description: "Use anything at all" }],
-      (ws, db) => {
-        expect(ws.library.searchSkills(db, "   ").length).toBe(0);
-      },
-    );
+    await withSkills("empty", [{ name: "any-skill", description: "Use anything at all" }], (ws, db) => {
+      expect(ws.library.searchSkills(db, "   ").length).toBe(0);
+    });
   });
 });

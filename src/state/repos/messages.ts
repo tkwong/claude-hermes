@@ -6,12 +6,7 @@
 
 import { heuristicImportance } from "../../memory/scoring";
 import type { Database } from "../db";
-import {
-  asPhrase,
-  codePointLength,
-  orRetryQuery,
-  unquote,
-} from "../fts";
+import { asPhrase, codePointLength, orRetryQuery, unquote } from "../fts";
 
 export type MessageRole = "user" | "assistant" | "tool" | "system";
 

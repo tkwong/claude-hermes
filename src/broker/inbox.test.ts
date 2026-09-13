@@ -363,7 +363,14 @@ describe("latestChatFor — resolve session's channel for status posts", () => {
 describe("message_log — unified recall store", () => {
   test("returns the new row id so the caller can stamp provenance on a mirror", () => {
     const db = openInbox(":memory:");
-    const row = { source: "discord" as const, chatId: "c1", sessionKey: "workspace:a", direction: "out" as const, content: "x", ts: 1000 };
+    const row = {
+      source: "discord" as const,
+      chatId: "c1",
+      sessionKey: "workspace:a",
+      direction: "out" as const,
+      content: "x",
+      ts: 1000,
+    };
     const first = logMessage(db, row);
     const second = logMessage(db, { ...row, content: "y" });
     expect(first).toBeGreaterThan(0);
@@ -596,10 +603,20 @@ describe("latestRouteFor — schedule-creation ownership route (chat + cwd + sou
   test("returns the LATEST row's chat, cwd and source", () => {
     const db = openInbox(":memory:");
     insertRow(db, "r-1", "chan-old", {
-      chat_id: "chan-old", message_id: "r-1", user: "", user_id: "", ts: "t", cwd: "/tmp/old",
+      chat_id: "chan-old",
+      message_id: "r-1",
+      user: "",
+      user_id: "",
+      ts: "t",
+      cwd: "/tmp/old",
     });
     insertRow(db, "r-2", "chan-new", {
-      chat_id: "chan-new", message_id: "r-2", user: "", user_id: "", ts: "t", cwd: "/tmp/new",
+      chat_id: "chan-new",
+      message_id: "r-2",
+      user: "",
+      user_id: "",
+      ts: "t",
+      cwd: "/tmp/new",
     });
     expect(latestRouteFor(db, SK)).toEqual({ chatId: "chan-new", cwd: "/tmp/new", source: "discord" });
     closeInbox(db);
@@ -608,7 +625,12 @@ describe("latestRouteFor — schedule-creation ownership route (chat + cwd + sou
   test("honours a telegram source", () => {
     const db = openInbox(":memory:");
     insertRow(db, "r-tg", "188021034", {
-      chat_id: "188021034", message_id: "r-tg", user: "", user_id: "", ts: "t", cwd: "/tmp/tg",
+      chat_id: "188021034",
+      message_id: "r-tg",
+      user: "",
+      user_id: "",
+      ts: "t",
+      cwd: "/tmp/tg",
       source: "telegram",
     });
     expect(latestRouteFor(db, SK)).toEqual({ chatId: "188021034", cwd: "/tmp/tg", source: "telegram" });
@@ -626,7 +648,7 @@ describe("latestRouteFor — schedule-creation ownership route (chat + cwd + sou
     db.run(
       `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
        VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?)`,
-      [SK, "r-bad", "chan-x", "x", "not-json{{{", Date.now()],
+      [SK, "r-bad", "chan-x", "x", "not-json{{{", Date.now()]
     );
     expect(latestRouteFor(db, SK)).toBeNull();
     closeInbox(db);

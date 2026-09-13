@@ -270,10 +270,7 @@ export interface BackfillPlan {
  * write.
  */
 export function planBackfill(inboxDb: Database, workspaceDirs: string[]): BackfillPlan {
-  const { rows, unresolved } = collectBackfillRows(
-    inboxDb,
-    cwdBySessionKey(inboxDb, workspaceDirs)
-  );
+  const { rows, unresolved } = collectBackfillRows(inboxDb, cwdBySessionKey(inboxDb, workspaceDirs));
   const groups = new Map<string, BackfillRow[]>();
   for (const row of rows) {
     const batch = groups.get(row.cwd);

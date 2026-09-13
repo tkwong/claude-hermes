@@ -269,7 +269,7 @@ describe("stale-session self-heal", () => {
     process.env.HERMES_FAKE_SESSION_ID = "thread-stale-session";
     expect((await runner.run("t-stale", "hi", "thread-stale")).exitCode).toBe(0);
     expect((await sessionMgr.peekThreadSession("cli", "thread-stale"))?.sessionId).toBe(
-      "thread-stale-session",
+      "thread-stale-session"
     );
 
     await sessions.createSession("workspace-session-must-survive");

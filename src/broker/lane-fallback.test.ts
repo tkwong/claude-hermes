@@ -1,10 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  DEFAULT_DECOY_POOL,
-  isNativeModelId,
-  modelSpawnArgs,
-  planLaneFallback,
-} from "./lane-fallback";
+import { DEFAULT_DECOY_POOL, isNativeModelId, modelSpawnArgs, planLaneFallback } from "./lane-fallback";
 
 describe("isNativeModelId", () => {
   test("claude-* ids and bare aliases are native", () => {

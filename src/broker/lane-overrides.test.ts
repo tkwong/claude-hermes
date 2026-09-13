@@ -71,7 +71,7 @@ describe("readLaneOverrides — fail-soft", () => {
         "/empty": {}, // nothing to override → dropped
         "/model-only": { model: "sonnet", effort: 7 },
       }),
-      "utf8",
+      "utf8"
     );
     expect(readLaneOverrides(file)).toEqual({
       "/good": { model: "opus", effort: "high" },

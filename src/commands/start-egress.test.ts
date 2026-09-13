@@ -1,16 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-  REPLY_DEDUPE_MS,
-  duplicateOutbound,
-  egressTarget,
-  replyEgressPlan,
-  sha256Hex,
-} from "./start-egress";
-import {
-  brokerTelegramSendTyping,
-  brokerTelegramProgress,
-  clearTelegramStatus,
-} from "./telegram-egress";
+import { REPLY_DEDUPE_MS, duplicateOutbound, egressTarget, replyEgressPlan, sha256Hex } from "./start-egress";
+import { brokerTelegramSendTyping, brokerTelegramProgress, clearTelegramStatus } from "./telegram-egress";
 import { brokerSendTyping, brokerProgress, clearBrokerStatus } from "./discord";
 import type { MessageSource } from "../broker/inbox";
 
@@ -127,7 +117,7 @@ describe("duplicateOutbound", () => {
         text: "仲行緊。",
         last: last("仲行緊。", 1_000_000),
         now: 1_000_000 + REPLY_DEDUPE_MS + 1,
-      }),
+      })
     ).toBeNull();
   });
 
@@ -137,7 +127,7 @@ describe("duplicateOutbound", () => {
         text: "做完喇。",
         last: last("仲行緊。", 1_000_000),
         now: 1_000_000 + 5_000,
-      }),
+      })
     ).toBeNull();
   });
 
@@ -149,14 +139,12 @@ describe("duplicateOutbound", () => {
         files: ["/tmp/b.pdf"],
         last: last("個 report:", 1_000_000),
         now: 1_000_000 + 5_000,
-      }),
+      })
     ).toBeNull();
   });
 
   test("empty text is not compared", () => {
-    expect(
-      duplicateOutbound({ text: "   ", last: last("   ", 1_000_000), now: 1_000_010 }),
-    ).toBeNull();
+    expect(duplicateOutbound({ text: "   ", last: last("   ", 1_000_000), now: 1_000_010 })).toBeNull();
   });
 
   test("no prior outbound in this chat → nothing to dedupe against", () => {
@@ -165,8 +153,6 @@ describe("duplicateOutbound", () => {
 
   test("a future-stamped previous row is not evidence", () => {
     // Clock jump / cross-machine skew: a negative age proves nothing.
-    expect(
-      duplicateOutbound({ text: "hi", last: last("hi", 2_000_000), now: 1_000_000 }),
-    ).toBeNull();
+    expect(duplicateOutbound({ text: "hi", last: last("hi", 2_000_000), now: 1_000_000 })).toBeNull();
   });
 });

@@ -37,13 +37,22 @@ import {
 // Task 8: makeStatusPoster — edit-in-place, debounced, clears on reply
 test("status poster debounces, edits in place, and clears on reply", async () => {
   let clock = 0;
-  const posts: string[] = []; const edits: string[] = []; const dels: string[] = [];
+  const posts: string[] = [];
+  const edits: string[] = [];
+  const dels: string[] = [];
   const poster = makeStatusPoster({
     now: () => clock,
     debounceMs: 2500,
-    post: async (_chat, text) => { posts.push(text); return "msg-1"; },
-    edit: async (_chat, _id, text) => { edits.push(text); },
-    del: async (_chat, _id) => { dels.push("d"); },
+    post: async (_chat, text) => {
+      posts.push(text);
+      return "msg-1";
+    },
+    edit: async (_chat, _id, text) => {
+      edits.push(text);
+    },
+    del: async (_chat, _id) => {
+      dels.push("d");
+    },
   });
 
   await poster.status("chanA", "⏳"); // within debounce → not posted yet
@@ -54,7 +63,7 @@ test("status poster debounces, edits in place, and clears on reply", async () =>
   await poster.status("chanA", "🔄"); // same channel → edit in place, no new post
   expect(posts).toHaveLength(1);
   expect(edits).toEqual(["🔄"]);
-  await poster.clearFor("chanA");     // real reply landed → delete the status
+  await poster.clearFor("chanA"); // real reply landed → delete the status
   expect(dels).toEqual(["d"]);
 });
 
@@ -131,14 +140,14 @@ describe("sendMessage — reply to a system message (50035)", () => {
       bodies.push(body);
       if ("message_reference" in body) {
         return Promise.resolve(
-          new Response(SYSTEM_MSG_400, { status: 400, headers: { "Content-Type": "application/json" } }),
+          new Response(SYSTEM_MSG_400, { status: 400, headers: { "Content-Type": "application/json" } })
         );
       }
       return Promise.resolve(
         new Response(JSON.stringify({ id: "m1" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
-        }),
+        })
       );
     }) as unknown as typeof globalThis.fetch;
 
@@ -161,7 +170,7 @@ describe("sendMessage — reply to a system message (50035)", () => {
         new Response(JSON.stringify({ id: "m1" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
-        }),
+        })
       );
     }) as unknown as typeof globalThis.fetch;
 
@@ -183,8 +192,8 @@ describe("sendMessage — reply to a system message (50035)", () => {
             code: 50035,
             errors: { content: { _errors: [{ code: "BASE_TYPE_MAX_LENGTH" }] } },
           }),
-          { status: 400, headers: { "Content-Type": "application/json" } },
-        ),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        )
       );
     }) as unknown as typeof globalThis.fetch;
 
@@ -645,7 +654,7 @@ describe("thread redirect — channel message threaded mid-turn", () => {
           listenChannels: [PARENT],
           channelDirectories: {},
         },
-      }),
+      })
     );
     process.chdir(tempDir);
     await reloadSettings();
@@ -741,7 +750,9 @@ describe("allInboundAttachments — #41 forwarded attachments", () => {
   test("merges direct attachments with a forwarded snapshot's attachments", () => {
     const message = {
       attachments: [att("direct1", "image/png")],
-      message_snapshots: [{ message: { attachments: [att("fwd1", "image/jpeg"), att("fwd2", "application/pdf")] } }],
+      message_snapshots: [
+        { message: { attachments: [att("fwd1", "image/jpeg"), att("fwd2", "application/pdf")] } },
+      ],
     } as never;
     const all = allInboundAttachments(message);
     expect(all.map((a) => a.id)).toEqual(["direct1", "fwd1", "fwd2"]);
@@ -928,15 +939,24 @@ describe("snowflakeTime", () => {
 // button-based prompt relay (Discord component builder + disabler).
 describe("buildSelectorButtons", () => {
   test("2 options → 1 action row with 2 buttons, correct structure", () => {
-    const { components, register } = buildSelectorButtons("workspace:x", [
-      { label: "Yes", keys: "y", enter: true },
-      { label: "No", keys: "n", enter: true },
-    ], 0);
+    const { components, register } = buildSelectorButtons(
+      "workspace:x",
+      [
+        { label: "Yes", keys: "y", enter: true },
+        { label: "No", keys: "n", enter: true },
+      ],
+      0
+    );
     expect(components).toHaveLength(1);
     const row = components[0] as { type: number; components: unknown[] };
     expect(row.type).toBe(1);
     expect(row.components).toHaveLength(2);
-    const [b1, b2] = row.components as Array<{ type: number; style: number; label: string; custom_id: string }>;
+    const [b1, b2] = row.components as Array<{
+      type: number;
+      style: number;
+      label: string;
+      custom_id: string;
+    }>;
     expect(b1.type).toBe(2);
     expect(b1.style).toBe(1);
     expect(b1.label).toBe("Yes");
@@ -969,9 +989,11 @@ describe("buildSelectorButtons", () => {
 
   test("label > 80 chars is truncated to 80", () => {
     const longLabel = "A".repeat(100);
-    const { components } = buildSelectorButtons("workspace:z", [
-      { label: longLabel, keys: "1", enter: false },
-    ], 0);
+    const { components } = buildSelectorButtons(
+      "workspace:z",
+      [{ label: longLabel, keys: "1", enter: false }],
+      0
+    );
     const row = components[0] as { type: number; components: Array<{ label: string }> };
     expect(row.components[0].label.length).toBe(80);
   });
@@ -985,7 +1007,7 @@ describe("buildSelectorButtons", () => {
     const { components, register } = buildSelectorButtons("workspace:cap", opts, 0);
     const total = (components as Array<{ components: unknown[] }>).reduce(
       (s, r) => s + r.components.length,
-      0,
+      0
     );
     expect(total).toBe(9);
     expect(register).toHaveLength(9);
@@ -994,12 +1016,19 @@ describe("buildSelectorButtons", () => {
 
 describe("disableButtonRows", () => {
   test("sets disabled:true on all buttons, preserves labels and custom_ids", () => {
-    const { components } = buildSelectorButtons("workspace:d", [
-      { label: "Alpha", keys: "1", enter: false },
-      { label: "Beta", keys: "2", enter: false },
-    ], 0);
+    const { components } = buildSelectorButtons(
+      "workspace:d",
+      [
+        { label: "Alpha", keys: "1", enter: false },
+        { label: "Beta", keys: "2", enter: false },
+      ],
+      0
+    );
     const disabled = disableButtonRows(components);
-    const row = disabled[0] as { type: number; components: Array<{ disabled: boolean; label: string; custom_id: string }> };
+    const row = disabled[0] as {
+      type: number;
+      components: Array<{ disabled: boolean; label: string; custom_id: string }>;
+    };
     expect(row.components[0].disabled).toBe(true);
     expect(row.components[1].disabled).toBe(true);
     // labels and custom_ids must be unchanged
@@ -1010,9 +1039,7 @@ describe("disableButtonRows", () => {
   });
 
   test("does not mutate the original components array", () => {
-    const { components } = buildSelectorButtons("workspace:e", [
-      { label: "X", keys: "x", enter: true },
-    ], 0);
+    const { components } = buildSelectorButtons("workspace:e", [{ label: "X", keys: "x", enter: true }], 0);
     disableButtonRows(components);
     const orig = (components[0] as { components: Array<{ disabled?: boolean }> }).components;
     expect(orig[0].disabled).toBeUndefined();
@@ -1035,7 +1062,7 @@ describe("routeRelayButtonClick", () => {
         { label: "Yes", keys: "y", enter: true },
         { label: "No", keys: "n", enter: true },
       ],
-      ARMED_AT,
+      ARMED_AT
     );
     for (const [t, spec] of register) pendingRelayButtons.set(t, spec);
     const [[firstToken]] = register;
@@ -1090,7 +1117,11 @@ describe("routeRelayButtonClick", () => {
 
   test("originalContent is prepended to the status line in type 7 response", () => {
     const ARMED_AT = 42;
-    const { register } = buildSelectorButtons("workspace:oc-test", [{ label: "Ok", keys: "o", enter: false }], ARMED_AT);
+    const { register } = buildSelectorButtons(
+      "workspace:oc-test",
+      [{ label: "Ok", keys: "o", enter: false }],
+      ARMED_AT
+    );
     for (const [t, spec] of register) pendingRelayButtons.set(t, spec);
     const [[tok]] = register;
 
@@ -1156,7 +1187,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
   };
   const rendered = (): string[] =>
     Object.entries(COMMAND_NOTICES).map(([name, v]) =>
-      typeof v === "function" ? (v as (...a: any[]) => string)(...(SAMPLE_ARGS[name] ?? [])) : v,
+      typeof v === "function" ? (v as (...a: any[]) => string)(...(SAMPLE_ARGS[name] ?? [])) : v
     );
 
   test("every parameterised notice has a sample arg list", () => {
@@ -1225,12 +1256,12 @@ describe("discordLaneAcl — per-user lane ACL, gated on the resolved cwd", () =
           token: "fake-token",
           allowedUserIds: [111222333],
           channelDirectories: {
-            "chanA": projA,
-            "chanB": projB,
-            "chanGhost": join(tempDir, "nope-does-not-exist"),
+            chanA: projA,
+            chanB: projB,
+            chanGhost: join(tempDir, "nope-does-not-exist"),
           },
         },
-      }),
+      })
     );
     process.chdir(tempDir);
     await reloadSettings();
@@ -1372,8 +1403,7 @@ describe("daemonOwnsGuildChannel — refuse another machine's channel", () => {
 describe("addressesAnotherBot", () => {
   const SELF = "1512599576207691836";
   const OTHER = "1535097359556673616";
-  const msg = (over: Record<string, unknown> = {}) =>
-    ({ mentions: [], ...over }) as never;
+  const msg = (over: Record<string, unknown> = {}) => ({ mentions: [], ...over }) as never;
   const bot = (id: string) => ({ id, username: "b", discriminator: "0", bot: true });
   const human = (id: string) => ({ id, username: "h", discriminator: "0" });
 
@@ -1391,7 +1421,7 @@ describe("addressesAnotherBot", () => {
 
   test("a reply to a webhook post is not — no lane is listening behind it", () => {
     expect(
-      addressesAnotherBot(msg({ referenced_message: { author: bot(OTHER), webhook_id: "99" } }), SELF),
+      addressesAnotherBot(msg({ referenced_message: { author: bot(OTHER), webhook_id: "99" } }), SELF)
     ).toBe(false);
   });
 

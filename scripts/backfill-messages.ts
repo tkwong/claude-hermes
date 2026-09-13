@@ -19,11 +19,7 @@ import { readFileSync } from "node:fs";
 import { openInbox, inboxDbFile } from "../src/broker/inbox";
 import { settingsFile, stateDbFile } from "../src/paths";
 import { applyMigrations, closeDb, openDb } from "../src/state";
-import {
-  backfillInto,
-  candidateWorkspaceDirs,
-  planBackfill,
-} from "../src/state/backfill-messages";
+import { backfillInto, candidateWorkspaceDirs, planBackfill } from "../src/state/backfill-messages";
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -42,9 +38,7 @@ function configuredDirs(runtime: string): string[] {
       ...Object.values(s?.discord?.channelDirectories ?? {}),
       ...Object.values(s?.telegram?.groupDirectories ?? {}),
     ];
-    return candidateWorkspaceDirs([
-      ...new Set(dirs.filter((d): d is string => typeof d === "string")),
-    ]);
+    return candidateWorkspaceDirs([...new Set(dirs.filter((d): d is string => typeof d === "string"))]);
   } catch (err) {
     console.error(`could not read settings in ${runtime}: ${String(err)}`);
     return [];

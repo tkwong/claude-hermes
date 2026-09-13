@@ -15,13 +15,23 @@ async function fixture() {
   const server = createServer((socket) => {
     sockets.push(socket);
     socket.on("error", () => {});
-    socket.on("data", createFrameDecoder((message) => frames.push({ socket, message })));
+    socket.on(
+      "data",
+      createFrameDecoder((message) => frames.push({ socket, message }))
+    );
   });
   const path = join(dir, "broker.sock");
   await new Promise<void>((resolve) => server.listen(path, resolve));
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "channel-shim.ts")], {
-    stdin: "pipe", stdout: "pipe", stderr: "pipe",
-    env: { ...process.env, HERMES_BROKER_SOCK: path, HERMES_SESSION_KEY: "creation-test", HERMES_TOKEN: "fake-only" },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...process.env,
+      HERMES_BROKER_SOCK: path,
+      HERMES_SESSION_KEY: "creation-test",
+      HERMES_TOKEN: "fake-only",
+    },
   });
   let stderrBuffer = "";
   const stderrReader = (async () => {
@@ -64,17 +74,35 @@ async function fixture() {
   async function barrier(socket: Socket) {
     const ts = ++id;
     socket.write(frame({ type: "ping", ts }));
-    await until(() => frames.find((f) => f.socket === socket && f.message.type === "pong" && f.message.ts === ts));
+    await until(() =>
+      frames.find((f) => f.socket === socket && f.message.type === "pong" && f.message.ts === ts)
+    );
   }
   const args = { spec: "every:60", prompt: "check", creation_key: "stable-duty" };
   const call = () => request("tools/call", { name: "schedule_task", arguments: args });
-  const callWith = (extra: object) => request("tools/call", { name: "schedule_task", arguments: { spec: "every:60", prompt: "check", ...extra } });
+  const callWith = (extra: object) =>
+    request("tools/call", {
+      name: "schedule_task",
+      arguments: { spec: "every:60", prompt: "check", ...extra },
+    });
   const stderrText = () => stderrBuffer;
   const scheduleFrames = () => frames.filter((f) => f.message.type === "schedule_task");
-  await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "creation-test", version: "0" } });
+  await request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "creation-test", version: "0" },
+  });
   await until(() => frames.find((f) => f.message.type === "hello"));
   return {
-    sockets, frames, until, barrier, call, callWith, args, stderrText, scheduleFrames,
+    sockets,
+    frames,
+    until,
+    barrier,
+    call,
+    callWith,
+    args,
+    stderrText,
+    scheduleFrames,
     async close() {
       child.kill();
       await child.exited;
@@ -101,11 +129,15 @@ for (const version of [undefined, null, 2, "1"]) {
       const pending = f.call();
       const sent = await f.until(() => f.scheduleFrames()[0]);
       expect(sent.message.creation_key).toBe(f.args.creation_key);
-      socket.write(frame({ type: "schedule_task_ack", rpcId: sent.message.rpcId, ok: true, id: 5, nextFireAt: 60000 }));
+      socket.write(
+        frame({ type: "schedule_task_ack", rpcId: sent.message.rpcId, ok: true, id: 5, nextFireAt: 60000 })
+      );
       const result = await pending;
       expect(result.result.isError).not.toBe(true);
       await f.until(() => (f.stderrText().includes("UNGUARDED") ? true : undefined));
-    } finally { await f.close(); }
+    } finally {
+      await f.close();
+    }
   });
 }
 
@@ -118,7 +150,9 @@ test("a duty with no creation_key is registered unguarded and warned; a malforme
     const pending = f.callWith({});
     const sent = await f.until(() => f.scheduleFrames()[0]);
     expect(sent.message.creation_key).toBeUndefined();
-    socket.write(frame({ type: "schedule_task_ack", rpcId: sent.message.rpcId, ok: true, id: 11, nextFireAt: 60000 }));
+    socket.write(
+      frame({ type: "schedule_task_ack", rpcId: sent.message.rpcId, ok: true, id: 11, nextFireAt: 60000 })
+    );
     expect((await pending).result.isError).not.toBe(true);
     await f.until(() => (f.stderrText().includes("UNGUARDED") ? true : undefined));
     // Supplied-but-blank is still a hard error: it would degrade to the unguarded
@@ -127,7 +161,9 @@ test("a duty with no creation_key is registered unguarded and warned; a malforme
     expect(blank.result.isError).toBe(true);
     await f.barrier(socket);
     expect(f.scheduleFrames()).toHaveLength(1);
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 });
 
 test("disconnect fails pending creation, clears capability before new hello, and isolates stale ACK from retry", async () => {
@@ -143,7 +179,9 @@ test("disconnect fails pending creation, clears capability before new hello, and
     const failed = await pending;
     expect(failed.result.isError).toBe(true);
     expect(failed.result.content[0].text).toContain("socket closed");
-    const hello = await f.until(() => f.frames.find((f) => f.socket !== firstSocket && f.message.type === "hello"));
+    const hello = await f.until(() =>
+      f.frames.find((f) => f.socket !== firstSocket && f.message.type === "hello")
+    );
     const secondSocket = hello.socket;
     await f.barrier(secondSocket);
     // The capability learnt on the FIRST socket must not survive it. Reconnecting
@@ -154,21 +192,32 @@ test("disconnect fails pending creation, clears capability before new hello, and
     const stale = f.call();
     const staleSent = await f.until(() => f.scheduleFrames()[1]);
     await f.until(() => (f.stderrText().includes("does not advertise") ? true : undefined));
-    secondSocket.write(frame({ type: "schedule_task_ack", rpcId: staleSent.message.rpcId, ok: true, id: 3, nextFireAt: 60000 }));
+    secondSocket.write(
+      frame({ type: "schedule_task_ack", rpcId: staleSent.message.rpcId, ok: true, id: 3, nextFireAt: 60000 })
+    );
     expect((await stale).result.isError).not.toBe(true);
     secondSocket.write(frame({ type: "hello_ack", scheduleCreationVersion: 1 }));
     await f.barrier(secondSocket);
     let settled = false;
-    const retry = f.call().then((result) => { settled = true; return result; });
+    const retry = f.call().then((result) => {
+      settled = true;
+      return result;
+    });
     const second = await f.until(() => f.scheduleFrames()[2]);
     expect(second.message.creation_key).toBe(first.message.creation_key);
     expect(second.message.rpcId).not.toBe(first.message.rpcId);
-    secondSocket.write(frame({ type: "schedule_task_ack", rpcId: first.message.rpcId, ok: true, id: 999, nextFireAt: 60000 }));
+    secondSocket.write(
+      frame({ type: "schedule_task_ack", rpcId: first.message.rpcId, ok: true, id: 999, nextFireAt: 60000 })
+    );
     await f.barrier(secondSocket);
     expect(settled).toBe(false);
-    secondSocket.write(frame({ type: "schedule_task_ack", rpcId: second.message.rpcId, ok: true, id: 7, nextFireAt: 60000 }));
+    secondSocket.write(
+      frame({ type: "schedule_task_ack", rpcId: second.message.rpcId, ok: true, id: 7, nextFireAt: 60000 })
+    );
     const success = await retry;
     expect(success.result.isError).not.toBe(true);
     expect(success.result.content[0].text).toContain("7");
-  } finally { await f.close(); }
+  } finally {
+    await f.close();
+  }
 }, 10000);

@@ -167,13 +167,15 @@ describe("loadSettings / reloadSettings", () => {
   });
 
   test("parses discord.listenChannels and streamChannels as string arrays, defaulting to []", async () => {
-    await writeSettings(JSON.stringify({
-      discord: {
-        token: "",
-        listenChannels: ["111222333444555666", "777888999000111222"],
-        streamChannels: ["aaa111bbb222ccc333", "ddd444eee555fff666"],
-      },
-    }));
+    await writeSettings(
+      JSON.stringify({
+        discord: {
+          token: "",
+          listenChannels: ["111222333444555666", "777888999000111222"],
+          streamChannels: ["aaa111bbb222ccc333", "ddd444eee555fff666"],
+        },
+      })
+    );
     const settings = await config.reloadSettings();
     expect(settings.discord.listenChannels).toEqual(["111222333444555666", "777888999000111222"]);
     expect(settings.discord.streamChannels).toEqual(["aaa111bbb222ccc333", "ddd444eee555fff666"]);
@@ -263,7 +265,7 @@ describe("loadSettings / reloadSettings", () => {
           groupDirectories: { "-100": "/p/proj" },
           useBrokerSessions: true,
         },
-      }),
+      })
     );
     await config.reloadSettings();
     const cfg = config.getSettings().telegram;
@@ -275,7 +277,7 @@ describe("loadSettings / reloadSettings", () => {
     await writeSettings(
       JSON.stringify({
         telegram: { token: "t", allowedUserIds: [1], respondToAllGroupMessages: true },
-      }),
+      })
     );
     await config.reloadSettings();
     expect(config.getSettings().telegram.respondToAllGroupMessages).toBe(true);
@@ -298,7 +300,7 @@ describe("loadSettings / reloadSettings", () => {
           respondToAllGroupMessages: true,
           groupRespondToAll: { "-100": false, "-200": true },
         },
-      }),
+      })
     );
     await config.reloadSettings();
     expect(config.getSettings().telegram.groupRespondToAll).toEqual({ "-100": false, "-200": true });
@@ -309,7 +311,7 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().telegram.groupRespondToAll).toEqual({});
   });
 
-  test("telegram.groupRespondToAll drops non-boolean values (a typo'd \"true\" must NOT flip a group)", async () => {
+  test('telegram.groupRespondToAll drops non-boolean values (a typo\'d "true" must NOT flip a group)', async () => {
     await writeSettings(
       JSON.stringify({
         telegram: {
@@ -317,7 +319,7 @@ describe("loadSettings / reloadSettings", () => {
           allowedUserIds: [1],
           groupRespondToAll: { "-100": "true", "-200": 1, "-300": null, "-400": true },
         },
-      }),
+      })
     );
     await config.reloadSettings();
     // Only the real boolean survives; the rest fall through to the global flag.
@@ -325,7 +327,7 @@ describe("loadSettings / reloadSettings", () => {
 
     // Wrong shape entirely → {} rather than a crash.
     await writeSettings(
-      JSON.stringify({ telegram: { token: "t", allowedUserIds: [1], groupRespondToAll: ["-100"] } }),
+      JSON.stringify({ telegram: { token: "t", allowedUserIds: [1], groupRespondToAll: ["-100"] } })
     );
     await config.reloadSettings();
     expect(config.getSettings().telegram.groupRespondToAll).toEqual({});
@@ -342,7 +344,7 @@ describe("loadSettings / reloadSettings", () => {
             { token: "tok-b", cwd: "/p/projB" },
           ],
         },
-      }),
+      })
     );
     await config.reloadSettings();
     const bots = config.getSettings().telegram.legacyBots;
@@ -368,13 +370,11 @@ describe("loadSettings / reloadSettings", () => {
             { token: "tok-ok", cwd: "/p/projOk", allowedUserIds: "nope", label: 7 },
           ],
         },
-      }),
+      })
     );
     await config.reloadSettings();
     // Only the last entry survives; its invalid label/allowedUserIds are dropped.
-    expect(config.getSettings().telegram.legacyBots).toEqual([
-      { token: "tok-ok", cwd: "/p/projOk" },
-    ]);
+    expect(config.getSettings().telegram.legacyBots).toEqual([{ token: "tok-ok", cwd: "/p/projOk" }]);
   });
 
   test("telegram.legacyBots dedupes by cwd — first entry wins (cwd is the routing identity)", async () => {
@@ -391,7 +391,7 @@ describe("loadSettings / reloadSettings", () => {
             { token: "tok-other", cwd: "/p/other" },
           ],
         },
-      }),
+      })
     );
     await config.reloadSettings();
     expect(config.getSettings().telegram.legacyBots).toEqual([
@@ -406,7 +406,7 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().telegram.legacyBots).toEqual([]);
 
     await writeSettings(
-      JSON.stringify({ telegram: { token: "t", allowedUserIds: [1], legacyBots: "bogus" } }),
+      JSON.stringify({ telegram: { token: "t", allowedUserIds: [1], legacyBots: "bogus" } })
     );
     await config.reloadSettings();
     expect(config.getSettings().telegram.legacyBots).toEqual([]);
@@ -423,7 +423,7 @@ describe("loadSettings / reloadSettings", () => {
       JSON.stringify({
         telegram: { token: "t", allowedUserIds: [1], workingIndicator: false },
         discord: { token: "d", workingIndicator: false },
-      }),
+      })
     );
     await config.reloadSettings();
     expect(config.getSettings().telegram.workingIndicator).toBe(false);
@@ -433,7 +433,7 @@ describe("loadSettings / reloadSettings", () => {
   test("laneApi parses when complete and drops when partial or absent", async () => {
     // cliproxy flip (2026-07-20): both fields required; trailing slash trimmed.
     await writeSettings(
-      JSON.stringify({ laneApi: { baseUrl: " https://cp.example/ ", keychainService: "svc" } }),
+      JSON.stringify({ laneApi: { baseUrl: " https://cp.example/ ", keychainService: "svc" } })
     );
     await config.reloadSettings();
     expect(config.getSettings().laneApi).toEqual({
@@ -553,7 +553,9 @@ describe("strictMcpConfig (context-floor item 1)", () => {
   });
 
   test("opt-in is per-cwd, and false is preserved (an explicit 'not this one')", async () => {
-    await writeSettings(`{"strictMcpConfig": {"/Users/b/Projects/slim": true, "/Users/b/Projects/fat": false}}`);
+    await writeSettings(
+      `{"strictMcpConfig": {"/Users/b/Projects/slim": true, "/Users/b/Projects/fat": false}}`
+    );
     const s = await config.reloadSettings();
     expect(s.strictMcpConfig).toEqual({
       "/Users/b/Projects/slim": true,
@@ -653,10 +655,7 @@ describe("fallback.chain (lane model fallback)", () => {
 
   test("real model ids survive in order, including non-Anthropic ones", async () => {
     await writeSettings(`{"fallback": {"chain": ["claude-sonnet-5", "gpt-5.6-sol"]}}`);
-    expect((await config.reloadSettings()).fallback.chain).toEqual([
-      "claude-sonnet-5",
-      "gpt-5.6-sol",
-    ]);
+    expect((await config.reloadSettings()).fallback.chain).toEqual(["claude-sonnet-5", "gpt-5.6-sol"]);
   });
 
   test("non-strings and blanks are dropped, and entries are trimmed", async () => {

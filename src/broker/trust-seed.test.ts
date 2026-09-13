@@ -14,7 +14,17 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { seedTrustedProjects } from "./trust-seed";
@@ -25,7 +35,10 @@ describe("seedTrustedProjects", () => {
 
   const write = (obj: unknown): void => writeFileSync(cfg, JSON.stringify(obj, null, 2) + "\n");
   const read = (): { numStartups?: number; projects?: Record<string, Record<string, unknown>> } =>
-    JSON.parse(readFileSync(cfg, "utf8")) as { numStartups?: number; projects?: Record<string, Record<string, unknown>> };
+    JSON.parse(readFileSync(cfg, "utf8")) as {
+      numStartups?: number;
+      projects?: Record<string, Record<string, unknown>>;
+    };
   const projects = (): Record<string, Record<string, unknown>> => read().projects ?? {};
 
   beforeEach(() => {
@@ -43,19 +56,17 @@ describe("seedTrustedProjects", () => {
     const entry = projects()["/tmp/mapped-a"];
     expect(entry.hasTrustDialogAccepted).toBe(true);
     // The shape Claude Code writes — a partial entry risks it re-onboarding.
-    expect(Object.keys(entry).sort()).toEqual(
-      [
-        "allowedTools",
-        "disabledMcpjsonServers",
-        "enabledMcpjsonServers",
-        "hasClaudeMdExternalIncludesApproved",
-        "hasClaudeMdExternalIncludesWarningShown",
-        "hasTrustDialogAccepted",
-        "mcpContextUris",
-        "mcpServers",
-        "projectOnboardingSeenCount",
-      ],
-    );
+    expect(Object.keys(entry).sort()).toEqual([
+      "allowedTools",
+      "disabledMcpjsonServers",
+      "enabledMcpjsonServers",
+      "hasClaudeMdExternalIncludesApproved",
+      "hasClaudeMdExternalIncludesWarningShown",
+      "hasTrustDialogAccepted",
+      "mcpContextUris",
+      "mcpServers",
+      "projectOnboardingSeenCount",
+    ]);
     // Untouched top-level state survives.
     expect(read().numStartups).toBe(7);
   });
@@ -63,7 +74,11 @@ describe("seedTrustedProjects", () => {
   test("flips an existing false without disturbing that entry's other keys", async () => {
     write({
       projects: {
-        "/tmp/mapped-b": { hasTrustDialogAccepted: false, allowedTools: ["Bash"], history: [{ display: "hi" }] },
+        "/tmp/mapped-b": {
+          hasTrustDialogAccepted: false,
+          allowedTools: ["Bash"],
+          history: [{ display: "hi" }],
+        },
         "/tmp/someone-else": { hasTrustDialogAccepted: false, allowedTools: ["Read"] },
       },
     });

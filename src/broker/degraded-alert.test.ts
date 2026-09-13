@@ -58,7 +58,9 @@ describe("degraded alert", () => {
       log: (l) => lines.push(l),
       channels: { discord: () => Promise.reject(new Error("Unable to connect")) },
     });
-    expect(lines.some((l) => l.includes("discord alert FAILED") && l.includes("Unable to connect"))).toBe(true);
+    expect(lines.some((l) => l.includes("discord alert FAILED") && l.includes("Unable to connect"))).toBe(
+      true
+    );
     expect(lines.some((l) => l.includes("[degraded] fleet-ipc:"))).toBe(true);
   });
 

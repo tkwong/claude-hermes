@@ -144,7 +144,14 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
   });
 
   test("schedule tool carries stable identity across separate MCP calls", async () => {
-    await ipc.sendInbound(SESSION_KEY, "schedule duty", { chat_id: "schedule-chat", message_id: "schedule-request", user: "test", user_id: "test-user", ts: new Date().toISOString(), cwd: "/tmp/test" });
+    await ipc.sendInbound(SESSION_KEY, "schedule duty", {
+      chat_id: "schedule-chat",
+      message_id: "schedule-request",
+      user: "test",
+      user_id: "test-user",
+      ts: new Date().toISOString(),
+      cwd: "/tmp/test",
+    });
     const args = { spec: "every:60", prompt: "check", creation_key: "stable-duty" };
     const first = await request(80, "tools/call", { name: "schedule_task", arguments: args });
     const retry = await request(81, "tools/call", { name: "schedule_task", arguments: args });
@@ -152,7 +159,10 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     expect(retry.result).toEqual(first.result);
     // A shim/broker version skew must never cost a lane its schedule: no key is
     // accepted (unguarded, so a retry can duplicate) rather than rejected.
-    const missing = await request(82, "tools/call", { name: "schedule_task", arguments: { spec: "every:60", prompt: "check" } });
+    const missing = await request(82, "tools/call", {
+      name: "schedule_task",
+      arguments: { spec: "every:60", prompt: "check" },
+    });
     expect((missing.result as { isError?: boolean }).isError).not.toBe(true);
   });
 
@@ -169,8 +179,12 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
 
   test("silent tool result says nothing was posted, so the lane never claims it replied", async () => {
     await ipc.sendInbound(SESSION_KEY, "scheduled check", {
-      chat_id: "chan-A", message_id: "silent-duty", user: "test", user_id: "u",
-      ts: new Date().toISOString(), cwd: dir,
+      chat_id: "chan-A",
+      message_id: "silent-duty",
+      user: "test",
+      user_id: "u",
+      ts: new Date().toISOString(),
+      cwd: dir,
     });
     await ipc.awaitDelivered(SESSION_KEY, "silent-duty", 2000);
     const res = await request(3, "tools/call", {
@@ -198,28 +212,50 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     const rows: number[] = [];
     for (const id of ["scope-A", "scope-B", "scope-C"]) {
       const row = await ipc.sendInbound(SESSION_KEY, id, {
-        chat_id: "scope-chat", message_id: id, user: "test", user_id: "u",
-        ts: new Date().toISOString(), cwd: dir,
+        chat_id: "scope-chat",
+        message_id: id,
+        user: "test",
+        user_id: "u",
+        ts: new Date().toISOString(),
+        cwd: dir,
       });
       rows.push(row.seq);
       await ipc.awaitDelivered(SESSION_KEY, id, 2000);
     }
     const states = () => rows.map((seq) => getRow(db, seq)?.state);
-    await request(60, "tools/call", { name: "reply", arguments: { chat_id: "scope-chat", text: "working", final: false } });
+    await request(60, "tools/call", {
+      name: "reply",
+      arguments: { chat_id: "scope-chat", text: "working", final: false },
+    });
     expect(states()).toEqual(["delivered", "delivered", "delivered"]);
     const invalid = [[], null, [rows[0], rows[0]], [rows[0]]];
     for (const [i, scope] of invalid.entries()) {
-      const res = await request(61 + i, "tools/call", { name: "reply", arguments: {
-        chat_id: "scope-chat", text: "invalid", completed_seqs: scope, ...(i === 3 ? { final: false } : {}),
-      } });
+      const res = await request(61 + i, "tools/call", {
+        name: "reply",
+        arguments: {
+          chat_id: "scope-chat",
+          text: "invalid",
+          completed_seqs: scope,
+          ...(i === 3 ? { final: false } : {}),
+        },
+      });
       expect((res.result as { isError?: boolean }).isError).toBe(true);
     }
     expect(states()).toEqual(["delivered", "delivered", "delivered"]);
-    await request(65, "tools/call", { name: "reply", arguments: { chat_id: "scope-chat", text: "A done", reply_to: "scope-C" } });
+    await request(65, "tools/call", {
+      name: "reply",
+      arguments: { chat_id: "scope-chat", text: "A done", reply_to: "scope-C" },
+    });
     expect(states()).toEqual(["answered", "delivered", "delivered"]);
-    await request(66, "tools/call", { name: "reply", arguments: { chat_id: "scope-chat", text: "B quiet", silent: true } });
+    await request(66, "tools/call", {
+      name: "reply",
+      arguments: { chat_id: "scope-chat", text: "B quiet", silent: true },
+    });
     expect(states()).toEqual(["answered", "answered", "delivered"]);
-    await request(67, "tools/call", { name: "reply", arguments: { chat_id: "elsewhere", text: "C done", completed_seqs: [rows[2]] } });
+    await request(67, "tools/call", {
+      name: "reply",
+      arguments: { chat_id: "elsewhere", text: "C done", completed_seqs: [rows[2]] },
+    });
     expect(states()).toEqual(["answered", "answered", "answered"]);
   });
 
@@ -227,8 +263,12 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     const rows: number[] = [];
     for (const id of ["A", "B", "C"]) {
       const row = await ipc.sendInbound(SESSION_KEY, id, {
-        chat_id: "chan-A", message_id: id, user: "test", user_id: "u",
-        ts: new Date().toISOString(), cwd: dir,
+        chat_id: "chan-A",
+        message_id: id,
+        user: "test",
+        user_id: "u",
+        ts: new Date().toISOString(),
+        cwd: dir,
       });
       rows.push(row.seq);
       await ipc.awaitDelivered(SESSION_KEY, id, 2000);
@@ -236,13 +276,15 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     // Failed egress must retain the whole selection so a retry can close it.
     failReply = true;
     const failed = await request(50, "tools/call", {
-      name: "reply", arguments: { chat_id: "chan-A", text: "B+C done", completed_seqs: rows.slice(1) },
+      name: "reply",
+      arguments: { chat_id: "chan-A", text: "B+C done", completed_seqs: rows.slice(1) },
     });
     expect((failed.result as { isError?: boolean }).isError).toBe(true);
     expect(rows.map((seq) => getRow(db, seq)?.state)).toEqual(["delivered", "delivered", "delivered"]);
     failReply = false;
     const result = await request(5, "tools/call", {
-      name: "reply", arguments: { chat_id: "chan-A", text: "B+C done", completed_seqs: rows.slice(1) },
+      name: "reply",
+      arguments: { chat_id: "chan-A", text: "B+C done", completed_seqs: rows.slice(1) },
     });
     expect((result.result as { isError?: boolean }).isError).toBeUndefined();
     expect(rows.map((seq) => getRow(db, seq)?.state)).toEqual(["delivered", "answered", "answered"]);

@@ -88,7 +88,7 @@ describe("boot-time interactive prompt surfacing", () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   function makeSup(
-    extra?: Partial<Parameters<typeof createSessionSupervisor>[0]> & { pane?: () => string },
+    extra?: Partial<Parameters<typeof createSessionSupervisor>[0]> & { pane?: () => string }
   ): {
     sup: SessionSupervisor;
     calls: SpawnCall[];
@@ -202,7 +202,11 @@ describe("boot-time interactive prompt surfacing", () => {
 
   test("relaySelectorKeys drives a SPAWNING lane (button click reaches the dialog)", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
-    const { sup } = makeSup({ sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); } });
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
+    });
     await sup.ensureSession("workspace:click", "/tmp/p");
     expect(sup.surfaceInteractivePrompt("workspace:click")).toBe(true);
 
@@ -216,7 +220,11 @@ describe("boot-time interactive prompt surfacing", () => {
 
   test("tryRelayInbound: a typed answer reaches a SPAWNING lane, without Enter for a digit", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
-    const { sup } = makeSup({ sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); } });
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
+    });
     await sup.ensureSession("workspace:typed", "/tmp/p");
     expect(sup.surfaceInteractivePrompt("workspace:typed")).toBe(true);
     const armedAt = sup.get("workspace:typed")!.relayPending!.since;
@@ -246,7 +254,11 @@ describe("boot-time interactive prompt surfacing", () => {
 
   test("a backoff lane stays excluded from the relay and the pane read", async () => {
     const sent: Array<{ keys: string; enter: boolean }> = [];
-    const { sup } = makeSup({ sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); } });
+    const { sup } = makeSup({
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
+    });
     await sup.ensureSession("workspace:bo", "/tmp/p");
     const e = sup.get("workspace:bo")!;
     e.relayPending = { since: 1, promptTail: "❯ 1. Yes", numbered: true };
@@ -298,7 +310,9 @@ describe("boot-time interactive prompt surfacing", () => {
       connectTimeoutMs: 10_000,
       relayBoundMs: 600_000,
       staleLanePongMs: 90_000,
-      sendKeys: (_n, keys, opts) => { sent.push({ keys, enter: opts.enter }); },
+      sendKeys: (_n, keys, opts) => {
+        sent.push({ keys, enter: opts.enter });
+      },
     });
     await sup.ensureSession("workspace:answered", "/tmp/p");
     const kills0 = calls.filter((c) => c.args[0] === "kill-session").length;

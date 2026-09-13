@@ -53,8 +53,6 @@ export function asPhrase(term: string): string {
  * in which case the OR would be identical to the query that already failed.
  */
 export function orRetryQuery(term: string, minTermChars = 1): string | null {
-  const tokens = term
-    .split(/\s+/)
-    .filter((t) => t.length > 0 && codePointLength(t) >= minTermChars);
+  const tokens = term.split(/\s+/).filter((t) => t.length > 0 && codePointLength(t) >= minTermChars);
   return tokens.length >= 2 ? tokens.map(asPhrase).join(" OR ") : null;
 }

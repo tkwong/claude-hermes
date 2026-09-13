@@ -99,7 +99,7 @@ describe("resultFileFor", () => {
   test("maps a run dir to its sibling <sessionDir>/workflows/<wfId>.json", () => {
     const runDir = join(root, "-Users-x-proj", "sessUUID", "subagents", "workflows", "wf_abc-123");
     expect(resultFileFor(runDir)).toBe(
-      join(root, "-Users-x-proj", "sessUUID", "workflows", "wf_abc-123.json"),
+      join(root, "-Users-x-proj", "sessUUID", "workflows", "wf_abc-123.json")
     );
   });
 

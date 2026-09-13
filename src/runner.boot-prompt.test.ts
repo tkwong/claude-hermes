@@ -97,7 +97,7 @@ describe("awaitDelivered timeout surfaces a boot-time TUI prompt (2026-08-23)", 
     runner.setBrokerIpc(
       mockIpc(() => {
         throw new Error("broker went away");
-      }, seen) as never,
+      }, seen) as never
     );
 
     const r = await runner.runUserMessage("bp-throws", "hello", undefined, undefined, "discord");

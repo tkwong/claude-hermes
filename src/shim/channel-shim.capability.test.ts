@@ -12,7 +12,9 @@ for (const capability of [undefined, "unknown-v2", "exact-v1"]) {
     const replies: Record<string, unknown>[] = [];
     const peers = new Set<Socket>();
     let delivered!: () => void;
-    const ready = new Promise<void>((resolve) => { delivered = resolve; });
+    const ready = new Promise<void>((resolve) => {
+      delivered = resolve;
+    });
     const server = createServer((socket) => {
       peers.add(socket);
       socket.on("close", () => peers.delete(socket));
@@ -43,8 +45,16 @@ for (const capability of [undefined, "unknown-v2", "exact-v1"]) {
     });
     await new Promise<void>((resolve) => server.listen(path, resolve));
     const proc = Bun.spawn([process.execPath, join(import.meta.dir, "channel-shim.ts")], {
-      stdin: "pipe", stdout: "pipe", stderr: "ignore",
-      env: { ...process.env, HERMES_BROKER_SOCK: path, HERMES_SESSION_KEY: "test", HERMES_TOKEN: "fake", HERMES_CHANNEL_READY_GRACE_MS: "0" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+      env: {
+        ...process.env,
+        HERMES_BROKER_SOCK: path,
+        HERMES_SESSION_KEY: "test",
+        HERMES_TOKEN: "fake",
+        HERMES_CHANNEL_READY_GRACE_MS: "0",
+      },
     });
     const waiters = new Map<number, (msg: any) => void>();
     const reader = (async () => {
@@ -64,18 +74,29 @@ for (const capability of [undefined, "unknown-v2", "exact-v1"]) {
       const key = ++id;
       const result = new Promise<any>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`shim ${method} timeout`)), 2000);
-        waiters.set(key, (msg) => { clearTimeout(timer); waiters.delete(key); resolve(msg); });
+        waiters.set(key, (msg) => {
+          clearTimeout(timer);
+          waiters.delete(key);
+          resolve(msg);
+        });
       });
       proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: key, method, params })}\n`);
       proc.stdin.flush();
       return result;
     };
     try {
-      await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "0" } });
+      await request("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test", version: "0" },
+      });
       proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
       proc.stdin.flush();
       await ready;
-      const result = await request("tools/call", { name: "reply", arguments: { chat_id: "chat", text: "A done" } });
+      const result = await request("tools/call", {
+        name: "reply",
+        arguments: { chat_id: "chat", text: "A done" },
+      });
       if (capability === "exact-v1") {
         expect(result.result.isError).toBeUndefined();
         expect(replies).toHaveLength(1);
@@ -85,11 +106,17 @@ for (const capability of [undefined, "unknown-v2", "exact-v1"]) {
       } else {
         expect(result.result.isError).toBe(true);
         expect(replies).toHaveLength(0);
-        const silent = await request("tools/call", { name: "reply", arguments: { chat_id: "chat", text: "quiet", silent: true } });
+        const silent = await request("tools/call", {
+          name: "reply",
+          arguments: { chat_id: "chat", text: "quiet", silent: true },
+        });
         expect(silent.result.isError).toBe(true);
         expect(replies).toHaveLength(0);
       }
-      await request("tools/call", { name: "reply", arguments: { chat_id: "chat", text: "working", final: false } });
+      await request("tools/call", {
+        name: "reply",
+        arguments: { chat_id: "chat", text: "working", final: false },
+      });
       expect(replies.at(-1)?.final).toBe(false);
       expect(replies.at(-1)?.completed_seqs).toBeUndefined();
     } finally {

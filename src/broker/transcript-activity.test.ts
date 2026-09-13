@@ -37,26 +37,18 @@ test("parsePaneStatus: early turn — no token count", () => {
 });
 
 test("parsePaneStatus: idle pane — returns null", () => {
-  const pane = [
-    "❯ ",
-    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
-  ].join("\n");
+  const pane = ["❯ ", "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"].join("\n");
   expect(parsePaneStatus(pane)).toBeNull();
 });
 
 test("parsePaneStatus: literal ... and different spinner normalized to ✶ and …", () => {
-  expect(parsePaneStatus("✻ Pondering... (8s · ↓ 1.2k tokens)")).toBe(
-    "✶ Pondering… (8s · ↓ 1.2k tokens)",
-  );
+  expect(parsePaneStatus("✻ Pondering... (8s · ↓ 1.2k tokens)")).toBe("✶ Pondering… (8s · ↓ 1.2k tokens)");
 });
 
 test("parsePaneStatus: two status lines — returns the last (live) one", () => {
-  const pane = [
-    "✶ Creating… (2s)",
-    "some other content",
-    "✶ Cogitating… (1m 5s · ↓ 3k tokens)",
-    "❯ ",
-  ].join("\n");
+  const pane = ["✶ Creating… (2s)", "some other content", "✶ Cogitating… (1m 5s · ↓ 3k tokens)", "❯ "].join(
+    "\n"
+  );
   expect(parsePaneStatus(pane)).toBe("✶ Cogitating… (1m 5s · ↓ 3k tokens)");
 });
 
@@ -72,16 +64,13 @@ test("parsePaneStatus: status-shaped CONVERSATION text without a spinner glyph i
 });
 
 test("parsePaneStatus: pane with ONLY status-shaped prose (no glyph anywhere) → null (#82)", () => {
-  const pane = [
-    "Fetching… (retry 2/4) is what the log said",
-    "❯ ",
-  ].join("\n");
+  const pane = ["Fetching… (retry 2/4) is what the log said", "❯ "].join("\n");
   expect(parsePaneStatus(pane)).toBeNull();
 });
 
 test("parsePaneStatus: dot spinner variant matches (live pane shape)", () => {
   expect(parsePaneStatus("· Boogieing… (44s · thinking some more)")).toBe(
-    "✶ Boogieing… (44s · thinking some more)",
+    "✶ Boogieing… (44s · thinking some more)"
   );
 });
 
@@ -89,29 +78,19 @@ test("parsePaneStatus: MULTI-WORD verb (compaction) is busy, not idle", () => {
   // Claude Code's compaction status is two words. A single-word-only capture
   // read this pane as IDLE, so a compacting lane showed no activity at all —
   // the user saw a bare "typing…" dot for the whole compaction.
-  const pane = [
-    "✳ Compacting conversation… (2m 4s · esc to interrupt)",
-    "❯ ",
-  ].join("\n");
-  expect(parsePaneStatus(pane)).toBe(
-    "✶ Compacting conversation… (2m 4s · esc to interrupt)",
-  );
+  const pane = ["✳ Compacting conversation… (2m 4s · esc to interrupt)", "❯ "].join("\n");
+  expect(parsePaneStatus(pane)).toBe("✶ Compacting conversation… (2m 4s · esc to interrupt)");
 });
 
 test("parsePaneStatus: multi-word verb still requires the spinner anchor (#82)", () => {
-  const pane = [
-    "the log line read Compacting conversation… (2m 4s) right before it died",
-    "❯ ",
-  ].join("\n");
+  const pane = ["the log line read Compacting conversation… (2m 4s) right before it died", "❯ "].join("\n");
   expect(parsePaneStatus(pane)).toBeNull();
 });
 
 test("parsePaneStatus: multi-word verb stops at the ellipsis, not at prose", () => {
   // Only lowercase continuation words belong to the verb phrase; the capture
   // must not run past the ellipsis into the parenthetical.
-  expect(parsePaneStatus("✶ Running background tasks… (17s)")).toBe(
-    "✶ Running background tasks… (17s)",
-  );
+  expect(parsePaneStatus("✶ Running background tasks… (17s)")).toBe("✶ Running background tasks… (17s)");
 });
 
 test("parsePaneStatus: subagent running >1h (Nh Nm form) stays in the tree (#82)", () => {
@@ -166,18 +145,18 @@ test("watchTranscriptActivity posts only on change, stops cleanly", async () => 
     postActivity: (t) => posts.push(t),
     pollMs: 5,
   });
-  await waitUntil(() => posts.length >= 1);       // a few ticks, same value → ONE post
+  await waitUntil(() => posts.length >= 1); // a few ticks, same value → ONE post
   expect(posts).toEqual(["Bash"]);
   activity = "Read x.ts";
-  await waitUntil(() => posts.length >= 2);       // changed → another post
+  await waitUntil(() => posts.length >= 2); // changed → another post
   expect(posts).toEqual(["Bash", "Read x.ts"]);
-  activity = null;                                // null → no post, keeps last
+  activity = null; // null → no post, keeps last
   await new Promise((r) => setTimeout(r, 30));
   expect(posts).toEqual(["Bash", "Read x.ts"]);
   w.stop();
   const n = posts.length;
   activity = "Edit y.ts";
-  await new Promise((r) => setTimeout(r, 30));    // stopped → no further posts
+  await new Promise((r) => setTimeout(r, 30)); // stopped → no further posts
   expect(posts.length).toBe(n);
 });
 
@@ -275,10 +254,9 @@ test("parseContextPct: '0% until auto-compact' (live fixture) → 100", () => {
 });
 
 test("parseContextPct: '12% until auto-compact' (live fixture) → 88", () => {
-  const pane = [
-    "❯ ",
-    "                                                        12% until auto-compact",
-  ].join("\n");
+  const pane = ["❯ ", "                                                        12% until auto-compact"].join(
+    "\n"
+  );
   expect(parseContextPct(pane)).toBe(88);
 });
 
@@ -384,17 +362,13 @@ test("paneAutocompactThrash: the wrapped banner in the pane tail → hit", () =>
 
 test("paneAutocompactThrash: the banner with no glyph prefix at all → hit", () => {
   expect(paneAutocompactThrash("Autocompact is thrashing: the context refilled\n❯ ")?.line).toContain(
-    "Autocompact is thrashing",
+    "Autocompact is thrashing"
   );
 });
 
 test("paneAutocompactThrash: a lane merely SAYING 'thrashing' is ignored", () => {
   // This lane is discussing compaction, not thrashing.
-  const pane = [
-    "  ⏺ 個 lane compact 到黐線,好似 thrashing 咁",
-    "  ⏺ autocompact 行咗 3 次",
-    "❯ ",
-  ].join("\n");
+  const pane = ["  ⏺ 個 lane compact 到黐線,好似 thrashing 咁", "  ⏺ autocompact 行咗 3 次", "❯ "].join("\n");
   expect(paneAutocompactThrash(pane)).toBeNull();
 });
 
@@ -615,7 +589,6 @@ test("paneUpstreamBlock: 529 mentioned on a NON-error line is still ignored", ()
   expect(paneUpstreamBlock(pane)).toBeNull();
 });
 
-
 // ── paneUpstreamBlock tier 3: the unknown catch-all (2026-08-24) ─────────────
 // The two tiers above are a WHITELIST of wordings we have personally met, and
 // the 529 outage proved a whitelist is always one outage behind: an error nobody
@@ -653,11 +626,7 @@ test("paneUpstreamBlock: a plain TOOL error also reads as unknown — this is wh
   // that lane genuinely does want a recycle. sessions.ts bounds the unknown hold
   // to unknownHoldMaxPokes for exactly this case; each poke is itself a re-ask,
   // so a lane that CAN answer usually does before the cap is reached.
-  const pane = [
-    "  ⏺ Bash(bun test src)",
-    "  ⎿  Error: No such file or directory",
-    "❯ ",
-  ].join("\n");
+  const pane = ["  ⏺ Bash(bun test src)", "  ⎿  Error: No such file or directory", "❯ "].join("\n");
   expect(paneUpstreamBlock(pane)?.kind).toBe("unknown");
 });
 
@@ -665,10 +634,8 @@ test("paneUpstreamBlock: prose that merely MENTIONS an error is still null", () 
   // The ERROR_SHAPED gate is the whole reason tier 3 is safe to have: without it
   // every lane discussing an error would read as blocked, including this repo's
   // own tests and the channel conversation that produced this feature.
-  const pane = [
-    "  ⏺ 個 error 係 upstream_connect_error,我加咗 rule",
-    "  ⏺ 跑晒 test,130 pass",
-    "❯ ",
-  ].join("\n");
+  const pane = ["  ⏺ 個 error 係 upstream_connect_error,我加咗 rule", "  ⏺ 跑晒 test,130 pass", "❯ "].join(
+    "\n"
+  );
   expect(paneUpstreamBlock(pane)).toBeNull();
 });

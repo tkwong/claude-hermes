@@ -377,9 +377,20 @@ describe("broker ipc (fake shim)", () => {
       rows.push(row.seq);
       shim.send({ type: "inbound_ack", seq: row.seq });
     }
-    shim.send({ type: "reply", rpcId: "exact", chat_id: "chan-A", text: "B done", final: true, seq: rows[1] });
+    shim.send({
+      type: "reply",
+      rpcId: "exact",
+      chat_id: "chan-A",
+      text: "B done",
+      final: true,
+      seq: rows[1],
+    });
     expect((await shim.waitFor((m) => m.rpcId === "exact")).ok).toBe(true);
-    expect(["A", "B", "C"].map((id) => getRowByMsgId(db, id)?.state)).toEqual(["delivered", "answered", "delivered"]);
+    expect(["A", "B", "C"].map((id) => getRowByMsgId(db, id)?.state)).toEqual([
+      "delivered",
+      "answered",
+      "delivered",
+    ]);
     shim.close();
     const replay = new FakeShim(sockPath);
     await replay.hello("scope", token, 2);
@@ -395,10 +406,24 @@ describe("broker ipc (fake shim)", () => {
     shim.send({ type: "inbound_ack", seq: a.seq });
     let release!: () => void;
     let entered!: () => void;
-    const started = new Promise<void>((resolve) => { entered = resolve; });
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    replyHook = async () => { entered(); await gate; };
-    shim.send({ type: "reply", rpcId: "race-final", chat_id: "chan-A", text: "A done", final: true, completed_seqs: [a.seq] });
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    replyHook = async () => {
+      entered();
+      await gate;
+    };
+    shim.send({
+      type: "reply",
+      rpcId: "race-final",
+      chat_id: "chan-A",
+      text: "A done",
+      final: true,
+      completed_seqs: [a.seq],
+    });
     await started;
     const b = await ipc.sendInbound("race", "B", metaFor("race", "race-B"));
     shim.send({ type: "inbound_ack", seq: b.seq });
@@ -406,12 +431,28 @@ describe("broker ipc (fake shim)", () => {
     release();
     expect((await shim.waitFor((m) => m.rpcId === "race-final")).ok).toBe(true);
     expect(getRowByMsgId(db, "race-B")?.state).toBe("delivered");
-    replyHook = async () => { throw new Error("fake egress failure"); };
-    shim.send({ type: "reply", rpcId: "failed", chat_id: "chan-A", text: "B done", final: true, completed_seqs: [a.seq, b.seq] });
+    replyHook = async () => {
+      throw new Error("fake egress failure");
+    };
+    shim.send({
+      type: "reply",
+      rpcId: "failed",
+      chat_id: "chan-A",
+      text: "B done",
+      final: true,
+      completed_seqs: [a.seq, b.seq],
+    });
     expect((await shim.waitFor((m) => m.rpcId === "failed")).ok).toBe(false);
     expect(getRowByMsgId(db, "race-B")?.state).toBe("delivered");
     replyHook = undefined;
-    shim.send({ type: "reply", rpcId: "retry", chat_id: "chan-A", text: "B done", final: true, completed_seqs: [a.seq, b.seq] });
+    shim.send({
+      type: "reply",
+      rpcId: "retry",
+      chat_id: "chan-A",
+      text: "B done",
+      final: true,
+      completed_seqs: [a.seq, b.seq],
+    });
     expect((await shim.waitFor((m) => m.rpcId === "retry")).ok).toBe(true);
     expect(getRowByMsgId(db, "race-B")?.state).toBe("answered");
     shim.close();
@@ -426,13 +467,23 @@ describe("broker ipc (fake shim)", () => {
     const pending = await ipc.sendInbound("scope", "P", metaFor("scope", "P"));
     const foreign = await ipc.sendInbound("other", "X", metaFor("other", "X"));
     const invalid = [
-      {}, { silent: true }, { seq: 999999 }, { seq: -1 }, { seq: 1.5 }, { seq: "1" },
-      { seq: foreign.seq }, { seq: pending.seq }, { completed_seqs: [] },
-      { completed_seqs: "all" }, { completed_seqs: null }, { completed_seqs: [a.seq, a.seq] },
+      {},
+      { silent: true },
+      { seq: 999999 },
+      { seq: -1 },
+      { seq: 1.5 },
+      { seq: "1" },
+      { seq: foreign.seq },
+      { seq: pending.seq },
+      { completed_seqs: [] },
+      { completed_seqs: "all" },
+      { completed_seqs: null },
+      { completed_seqs: [a.seq, a.seq] },
       { completed_seqs: [Number.MAX_SAFE_INTEGER + 1] },
       { completed_seqs: Array.from({ length: 129 }, (_, i) => i + 1) },
       { completed_seqs: [a.seq], final: false },
-      { completed_seqs: [a.seq, pending.seq] }, { completed_seqs: [a.seq, foreign.seq] },
+      { completed_seqs: [a.seq, pending.seq] },
+      { completed_seqs: [a.seq, foreign.seq] },
       { completed_seqs: [a.seq], seq: a.seq },
     ];
     for (const [i, scope] of invalid.entries()) {
@@ -1466,7 +1517,13 @@ describe("broker ipc (fake shim)", () => {
       const hello = await shim.waitFor((m) => m.type === "hello_ack");
       expect(hello.scheduleCreationVersion).toBe(1);
       await ipc.sendInbound(sk, "create duty", metaFor(sk, "creation-inbound"));
-      const payload = { type: "schedule_task", sessionKey: "forged", creation_key: "monitor-hourly", spec: "every:3600", prompt: "check" };
+      const payload = {
+        type: "schedule_task",
+        sessionKey: "forged",
+        creation_key: "monitor-hourly",
+        spec: "every:3600",
+        prompt: "check",
+      };
       shim.send({ ...payload, rpcId: "first" });
       const first = await shim.waitFor((m) => m.rpcId === "first");
       expect(first.ok).toBe(true);
@@ -1555,16 +1612,37 @@ describe("broker ipc (fake shim)", () => {
       await ipc.sendInbound(sk, "hi", metaFor(sk, "sched-own-exp"));
 
       const epoch = Date.now() + 3_600_000;
-      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "e1", spec: "every:3600", prompt: "a", expires_at: epoch });
+      shim.send({
+        type: "schedule_task",
+        sessionKey: sk,
+        rpcId: "e1",
+        spec: "every:3600",
+        prompt: "a",
+        expires_at: epoch,
+      });
       const a1 = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "e1");
       expect(a1.ok).toBe(true);
 
       const iso = new Date(Date.now() + 7_200_000).toISOString();
-      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "e2", spec: "every:3600", prompt: "b", expires_at: iso });
+      shim.send({
+        type: "schedule_task",
+        sessionKey: sk,
+        rpcId: "e2",
+        spec: "every:3600",
+        prompt: "b",
+        expires_at: iso,
+      });
       const a2 = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "e2");
       expect(a2.ok).toBe(true);
 
-      shim.send({ type: "schedule_task", sessionKey: sk, rpcId: "e3", spec: "every:3600", prompt: "c", expires_at: "not-a-date" });
+      shim.send({
+        type: "schedule_task",
+        sessionKey: sk,
+        rpcId: "e3",
+        spec: "every:3600",
+        prompt: "c",
+        expires_at: "not-a-date",
+      });
       const a3 = await shim.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "e3");
       expect(a3.ok).toBe(false);
 
@@ -1581,12 +1659,22 @@ describe("broker ipc (fake shim)", () => {
       await shimA.hello(skA, token, 1);
       await shimA.waitFor((m) => m.type === "hello_ack");
       await ipc.sendInbound(skA, "hi", metaFor(skA, "sched-own-A"));
-      shimA.send({ type: "schedule_task", sessionKey: skA, rpcId: "lsA", spec: "every:3600", prompt: "mine" });
+      shimA.send({
+        type: "schedule_task",
+        sessionKey: skA,
+        rpcId: "lsA",
+        spec: "every:3600",
+        prompt: "mine",
+      });
       await shimA.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "lsA");
       // Another lane's schedule, seeded directly in the store.
       createSchedule(db, {
-        sessionKey: "lane-sched-B", chatId: "chan-B", source: "discord", cwd: "/tmp/projB",
-        spec: "daily:09:00", prompt: "theirs",
+        sessionKey: "lane-sched-B",
+        chatId: "chan-B",
+        source: "discord",
+        cwd: "/tmp/projB",
+        spec: "daily:09:00",
+        prompt: "theirs",
       });
 
       shimA.send({ type: "list_schedules", sessionKey: skA, rpcId: "ls1" });
@@ -1605,7 +1693,13 @@ describe("broker ipc (fake shim)", () => {
       await shimO.hello(owner, token, 1);
       await shimO.waitFor((m) => m.type === "hello_ack");
       await ipc.sendInbound(owner, "hi", metaFor(owner, "sched-own-O"));
-      shimO.send({ type: "schedule_task", sessionKey: owner, rpcId: "c0", spec: "every:3600", prompt: "dur" });
+      shimO.send({
+        type: "schedule_task",
+        sessionKey: owner,
+        rpcId: "c0",
+        spec: "every:3600",
+        prompt: "dur",
+      });
       const created = await shimO.waitFor((m) => m.type === "schedule_task_ack" && m.rpcId === "c0");
       const id = created.id as number;
 
@@ -1628,7 +1722,13 @@ describe("broker ipc (fake shim)", () => {
     test("SECURITY: unauthenticated socket cannot use any schedule tool", async () => {
       const attacker = new FakeShim(sockPath);
       await attacker.connected;
-      attacker.send({ type: "schedule_task", sessionKey: "victim", rpcId: "x1", spec: "every:3600", prompt: "evil" });
+      attacker.send({
+        type: "schedule_task",
+        sessionKey: "victim",
+        rpcId: "x1",
+        spec: "every:3600",
+        prompt: "evil",
+      });
       attacker.send({ type: "list_schedules", sessionKey: "victim", rpcId: "x2" });
       attacker.send({ type: "cancel_schedule", sessionKey: "victim", rpcId: "x3", id: 1 });
       await new Promise((r) => setTimeout(r, 150));

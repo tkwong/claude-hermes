@@ -44,7 +44,7 @@ describe("resolveGroupCwd", () => {
             "-1009999999999": join(tempDir, "does-not-exist"),
           },
         },
-      }),
+      })
     );
     process.chdir(tempDir);
     await reloadSettings();
@@ -57,12 +57,22 @@ describe("resolveGroupCwd", () => {
   });
 
   test("maps a configured group id to its directory", () => {
-    expect(resolveGroupCwd("-1001234567890", { "-1001234567890": projectA, "-1009999999999": join(tempDir, "does-not-exist") })).toBe(projectA);
+    expect(
+      resolveGroupCwd("-1001234567890", {
+        "-1001234567890": projectA,
+        "-1009999999999": join(tempDir, "does-not-exist"),
+      })
+    ).toBe(projectA);
   });
 
   test("falls back to daemon cwd when the mapped directory does not exist", () => {
     // existsSync guard, mirroring discord's resolveChannelCwd.
-    expect(resolveGroupCwd("-1009999999999", { "-1001234567890": projectA, "-1009999999999": join(tempDir, "does-not-exist") })).toBe(process.cwd());
+    expect(
+      resolveGroupCwd("-1009999999999", {
+        "-1001234567890": projectA,
+        "-1009999999999": join(tempDir, "does-not-exist"),
+      })
+    ).toBe(process.cwd());
   });
 
   test("falls back to daemon cwd for an unmapped group / DM chat id", () => {
@@ -114,9 +124,7 @@ describe("assertTelegramEgressAllowed — fail-closed pure function", () => {
 
   test("empty allowlist rejects any chatId", () => {
     const cfg = { groupDirectories: {}, allowedUserIds: [] as number[] };
-    expect(() =>
-      assertTelegramEgressAllowed("test", "workspace:abc123", "999", cfg),
-    ).toThrow(/allowlist/i);
+    expect(() => assertTelegramEgressAllowed("test", "workspace:abc123", "999", cfg)).toThrow(/allowlist/i);
   });
 
   test("listed allowedUserId accepts the matching chatId", () => {
@@ -124,17 +132,13 @@ describe("assertTelegramEgressAllowed — fail-closed pure function", () => {
     const sessionKey = workspaceKey(process.cwd());
     const cfg = { groupDirectories: {} as Record<string, string>, allowedUserIds: [111222333] };
     // Should not throw — DM chat id matches the allowedUserId
-    expect(() =>
-      assertTelegramEgressAllowed("test", sessionKey, "111222333", cfg),
-    ).not.toThrow();
+    expect(() => assertTelegramEgressAllowed("test", sessionKey, "111222333", cfg)).not.toThrow();
   });
 
   test("unlisted userId is rejected even with a valid sessionKey", () => {
     const sessionKey = workspaceKey(process.cwd());
     const cfg = { groupDirectories: {} as Record<string, string>, allowedUserIds: [111222333] };
-    expect(() =>
-      assertTelegramEgressAllowed("test", sessionKey, "999999", cfg),
-    ).toThrow(/allowlist/i);
+    expect(() => assertTelegramEgressAllowed("test", sessionKey, "999999", cfg)).toThrow(/allowlist/i);
   });
 });
 
@@ -164,9 +168,9 @@ describe("resolveEgressBot — legacy lane → its own token, everything else �
     expect(resolveEgressBot(workspaceKey("/p/projA"), { token: "main-token" })).toEqual({
       token: "main-token",
     });
-    expect(
-      resolveEgressBot(workspaceKey("/p/projA"), { token: "main-token", legacyBots: [] }),
-    ).toEqual({ token: "main-token" });
+    expect(resolveEgressBot(workspaceKey("/p/projA"), { token: "main-token", legacyBots: [] })).toEqual({
+      token: "main-token",
+    });
   });
 });
 
@@ -206,9 +210,7 @@ describe("assertTelegramEgressAllowed — legacy branch", () => {
     // here would recreate #87(b) (accepted at intake, refused at egress → lane
     // burn + replay). Reachability is bounded by the legacy bot's OWN token —
     // the Bot API refuses sends to groups the bot is not a member of.
-    expect(() =>
-      assertTelegramEgressAllowed("test", legacyKey, "-500", baseCfg),
-    ).not.toThrow();
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "-500", baseCfg)).not.toThrow();
   });
 
   test("legacy lane may write a group mapped to its OWN cwd", () => {
@@ -218,9 +220,7 @@ describe("assertTelegramEgressAllowed — legacy branch", () => {
 
   test("legacy lane may NOT write a group mapped to ANOTHER project's cwd", () => {
     const cfg = { ...baseCfg, groupDirectories: { "-700": OTHER_CWD } };
-    expect(() => assertTelegramEgressAllowed("test", legacyKey, "-700", cfg)).toThrow(
-      /allowlist/i,
-    );
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "-700", cfg)).toThrow(/allowlist/i);
   });
 
   test("legacy lane may DM a user on its per-bot allowlist", () => {
@@ -230,32 +230,22 @@ describe("assertTelegramEgressAllowed — legacy branch", () => {
     };
     expect(() => assertTelegramEgressAllowed("test", legacyKey, "777", cfg)).not.toThrow();
     // The per-bot list REPLACES the main list for this bot's DM gate.
-    expect(() => assertTelegramEgressAllowed("test", legacyKey, "111222333", cfg)).toThrow(
-      /allowlist/i,
-    );
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "111222333", cfg)).toThrow(/allowlist/i);
   });
 
   test("legacy lane without a per-bot allowlist falls back to the main allowedUserIds for DMs", () => {
-    expect(() =>
-      assertTelegramEgressAllowed("test", legacyKey, "111222333", baseCfg),
-    ).not.toThrow();
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "111222333", baseCfg)).not.toThrow();
   });
 
   test("legacy lane may NOT DM a stranger (positive chat id not on any allowlist)", () => {
-    expect(() => assertTelegramEgressAllowed("test", legacyKey, "999999", baseCfg)).toThrow(
-      /allowlist/i,
-    );
+    expect(() => assertTelegramEgressAllowed("test", legacyKey, "999999", baseCfg)).toThrow(/allowlist/i);
   });
 
   test("non-legacy sessions are unaffected by the presence of legacyBots", () => {
     // The daemon-cwd DM lane behaves exactly as without legacyBots.
     const dmKey = workspaceKey(process.cwd());
-    expect(() =>
-      assertTelegramEgressAllowed("test", dmKey, "111222333", baseCfg),
-    ).not.toThrow();
-    expect(() => assertTelegramEgressAllowed("test", dmKey, "999999", baseCfg)).toThrow(
-      /allowlist/i,
-    );
+    expect(() => assertTelegramEgressAllowed("test", dmKey, "111222333", baseCfg)).not.toThrow();
+    expect(() => assertTelegramEgressAllowed("test", dmKey, "999999", baseCfg)).toThrow(/allowlist/i);
     // And another lane still cannot write into a legacy bot's mapped group.
     const cfg = { ...baseCfg, groupDirectories: { "-600": LEGACY_CWD } };
     expect(() => assertTelegramEgressAllowed("test", dmKey, "-600", cfg)).toThrow(/allowlist/i);
@@ -270,7 +260,7 @@ describe("telegramFeedTransport — live token hot-reload (#81)", () => {
   async function writeToken(token: string): Promise<void> {
     await Bun.write(
       join(tempDir, ".claude", "hermes", "settings.json"),
-      JSON.stringify({ telegram: { token, allowedUserIds: [1], useBrokerSessions: true } }),
+      JSON.stringify({ telegram: { token, allowedUserIds: [1], useBrokerSessions: true } })
     );
     await reloadSettings();
   }
@@ -342,7 +332,7 @@ describe("brokerTelegramReply — egress gate + no-retry POST (#44)", () => {
           useBrokerSessions: true,
           groupDirectories: { [GROUP_ID]: projectA },
         },
-      }),
+      })
     );
     process.chdir(tempDir);
     await reloadSettings();
@@ -365,8 +355,7 @@ describe("brokerTelegramReply — egress gate + no-retry POST (#44)", () => {
     const sends: Array<{ url: string; body: unknown }> = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      const body =
-        typeof init?.body === "string" ? JSON.parse(init.body) : (init?.body ?? null);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : (init?.body ?? null);
       sends.push({ url, body });
       return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
         status: 200,
@@ -393,18 +382,14 @@ describe("brokerTelegramReply — egress gate + no-retry POST (#44)", () => {
 
   test("rejects a foreign chat id not in groupDirectories nor allowlist", async () => {
     captureSends();
-    await expect(brokerTelegramReply(dmSessionKey, "999888", "leak")).rejects.toThrow(
-      /allowlist/i,
-    );
+    await expect(brokerTelegramReply(dmSessionKey, "999888", "leak")).rejects.toThrow(/allowlist/i);
   });
 
   test("rejects an ownership mismatch (group chat, but DM lane key)", async () => {
     // The group IS allowlisted, but the replying sessionKey is the DM lane's —
     // ownership must reject so lane A can't reply into lane B's chat.
     captureSends();
-    await expect(
-      brokerTelegramReply(dmSessionKey, GROUP_ID, "wrong lane"),
-    ).rejects.toThrow(/allowlist/i);
+    await expect(brokerTelegramReply(dmSessionKey, GROUP_ID, "wrong lane")).rejects.toThrow(/allowlist/i);
   });
 
   // #44: a sendMessage POST that throws a network error must NOT be retried.
@@ -421,9 +406,9 @@ describe("brokerTelegramReply — egress gate + no-retry POST (#44)", () => {
       return new Response("{}", { status: 200 });
     }) as unknown as typeof globalThis.fetch;
 
-    await expect(
-      brokerTelegramReply(groupSessionKey, GROUP_ID, "test no-retry"),
-    ).rejects.toThrow("network error");
+    await expect(brokerTelegramReply(groupSessionKey, GROUP_ID, "test no-retry")).rejects.toThrow(
+      "network error"
+    );
 
     // Exactly one attempt — no retries.
     expect(postCount).toBe(1);
@@ -462,7 +447,7 @@ describe("brokerTelegramReply/Progress — legacy token routing", () => {
           useBrokerSessions: true,
           legacyBots: [{ token: "legacy-token-a", cwd: legacyProj, label: "teamA" }],
         },
-      }),
+      })
     );
     process.chdir(tempDir);
     await reloadSettings();
@@ -484,8 +469,7 @@ describe("brokerTelegramReply/Progress — legacy token routing", () => {
     const sends: Array<{ url: string; body: unknown }> = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      const body =
-        typeof init?.body === "string" ? JSON.parse(init.body) : (init?.body ?? null);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : (init?.body ?? null);
       sends.push({ url, body });
       return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
         status: 200,
@@ -536,8 +520,8 @@ describe("brokerTelegramReply/Progress — legacy token routing", () => {
 
   test("legacy lane may NOT reply into another lane's chat (gate still fail-closed)", async () => {
     captureSends();
-    await expect(
-      brokerTelegramReply(legacySessionKey, "999888", "leak attempt"),
-    ).rejects.toThrow(/allowlist/i);
+    await expect(brokerTelegramReply(legacySessionKey, "999888", "leak attempt")).rejects.toThrow(
+      /allowlist/i
+    );
   });
 });

@@ -51,23 +51,37 @@ afterEach(() => {
 });
 
 function addInbox(o: {
-  key: string; msgId: string; chatId: string; content: string; cwd?: string; ts?: number;
+  key: string;
+  msgId: string;
+  chatId: string;
+  content: string;
+  cwd?: string;
+  ts?: number;
 }) {
   inboxDb.run(
     `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
      VALUES (?,?,?,NULL,?,?,'answered',?)`,
-    [o.key, o.msgId, o.chatId, o.content,
-     JSON.stringify({ chat_id: o.chatId, source: "discord", ...(o.cwd ? { cwd: o.cwd } : {}) }),
-     o.ts ?? 1_700_000_000_000],
+    [
+      o.key,
+      o.msgId,
+      o.chatId,
+      o.content,
+      JSON.stringify({ chat_id: o.chatId, source: "discord", ...(o.cwd ? { cwd: o.cwd } : {}) }),
+      o.ts ?? 1_700_000_000_000,
+    ]
   );
 }
 
 function addLog(o: {
-  key: string; chatId: string; direction: "in" | "out"; content: string; ts?: number;
+  key: string;
+  chatId: string;
+  direction: "in" | "out";
+  content: string;
+  ts?: number;
 }) {
   inboxDb.run(
     `INSERT INTO message_log (source, chat_id, session_key, direction, content, ts) VALUES ('discord',?,?,?,?,?)`,
-    [o.chatId, o.key, o.direction, o.content, o.ts ?? 1_700_000_000_000],
+    [o.chatId, o.key, o.direction, o.content, o.ts ?? 1_700_000_000_000]
   );
 }
 
@@ -141,8 +155,14 @@ describe("collectBackfillRows", () => {
     inboxDb.run(
       `INSERT INTO inbox (session_key, discord_msg_id, chat_id, thread_id, content, meta_json, state, created_at)
        VALUES (?,?,?,NULL,?,?,'answered',?)`,
-      ["k", "m1", "1", "[Discord from Benjamin] Message: deploy 咗未",
-       JSON.stringify({ chat_id: "1", source: "discord", cwd: INFRA, raw: "deploy 咗未" }), 1],
+      [
+        "k",
+        "m1",
+        "1",
+        "[Discord from Benjamin] Message: deploy 咗未",
+        JSON.stringify({ chat_id: "1", source: "discord", cwd: INFRA, raw: "deploy 咗未" }),
+        1,
+      ]
     );
     const { rows } = collectBackfillRows(inboxDb, cwdBySessionKey(inboxDb, []));
     expect(rows[0].content).toBe("deploy 咗未");
@@ -164,7 +184,13 @@ describe("collectBackfillRows", () => {
 
 describe("backfillInto", () => {
   function rowsFor(cwd = INFRA) {
-    addInbox({ key: "thread:discord:1", msgId: "m1", chatId: "1", content: "點解 reap 咗一隻 orphan lane", cwd });
+    addInbox({
+      key: "thread:discord:1",
+      msgId: "m1",
+      chatId: "1",
+      content: "點解 reap 咗一隻 orphan lane",
+      cwd,
+    });
     addLog({ key: "thread:discord:1", chatId: "1", direction: "out", content: "因為 kill-session 殺唔死" });
     return collectBackfillRows(inboxDb, cwdBySessionKey(inboxDb, [])).rows;
   }
@@ -198,7 +224,7 @@ describe("backfillInto", () => {
     const dup = () =>
       stateDb.run(
         `INSERT INTO messages (session_id, ts, role, content, importance, origin, origin_id)
-         SELECT session_id, ts, role, content, importance, origin, origin_id FROM messages LIMIT 1`,
+         SELECT session_id, ts, role, content, importance, origin, origin_id FROM messages LIMIT 1`
       );
     expect(dup).toThrow();
   });
@@ -207,10 +233,20 @@ describe("backfillInto", () => {
     const sid = stateDb.query("SELECT id FROM sessions LIMIT 1").get() as { id: number } | null;
     backfillInto(stateDb, rowsFor());
     const s = stateDb.query("SELECT id FROM sessions LIMIT 1").get() as { id: number };
-    stateDb.run(`INSERT INTO messages (session_id, ts, role, content, importance) VALUES (?,?,?,?,?)`,
-      [s.id, new Date().toISOString(), "user", "live one", 5]);
-    stateDb.run(`INSERT INTO messages (session_id, ts, role, content, importance) VALUES (?,?,?,?,?)`,
-      [s.id, new Date().toISOString(), "user", "live two", 5]);
+    stateDb.run(`INSERT INTO messages (session_id, ts, role, content, importance) VALUES (?,?,?,?,?)`, [
+      s.id,
+      new Date().toISOString(),
+      "user",
+      "live one",
+      5,
+    ]);
+    stateDb.run(`INSERT INTO messages (session_id, ts, role, content, importance) VALUES (?,?,?,?,?)`, [
+      s.id,
+      new Date().toISOString(),
+      "user",
+      "live two",
+      5,
+    ]);
     const n = stateDb.query("SELECT COUNT(*) c FROM messages WHERE origin IS NULL").get() as { c: number };
     expect(n.c).toBe(2);
     expect(sid).toBeNull();
@@ -230,7 +266,14 @@ describe("planBackfill", () => {
   });
 
   test("keeps each lane's batch in chronological order", () => {
-    addInbox({ key: "thread:discord:1", msgId: "late", chatId: "c1", content: "second", cwd: HERMES, ts: 2_000 });
+    addInbox({
+      key: "thread:discord:1",
+      msgId: "late",
+      chatId: "c1",
+      content: "second",
+      cwd: HERMES,
+      ts: 2_000,
+    });
     addLog({ key: "thread:discord:1", chatId: "c1", direction: "out", content: "first", ts: 1_000 });
 
     const plan = planBackfill(inboxDb, []);

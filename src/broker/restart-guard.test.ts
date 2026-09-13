@@ -57,20 +57,20 @@ describe("restart guard (persistent self-exit circuit breaker)", () => {
   });
 
   test("a missing state file is treated as no prior exits", () => {
-    let clock = 1_000_000;
+    const clock = 1_000_000;
     const g = createRestartGuard({ path, windowMs: 600_000, maxExits: 3, now: () => clock });
     expect(g.requestSelfExit()).toBe(true);
   });
 
   test("a corrupt state file is treated as no prior exits (fail open to recovery)", () => {
-    let clock = 1_000_000;
+    const clock = 1_000_000;
     writeFileSync(path, "}{ not json");
     const g = createRestartGuard({ path, windowMs: 600_000, maxExits: 3, now: () => clock });
     expect(g.requestSelfExit()).toBe(true);
   });
 
   test("records the timestamp it allowed (persisted for the next process)", () => {
-    let clock = 5_000_000;
+    const clock = 5_000_000;
     const g = createRestartGuard({ path, windowMs: 600_000, maxExits: 3, now: () => clock });
     g.requestSelfExit();
     const persisted = JSON.parse(readFileSync(path, "utf8"));

@@ -47,7 +47,7 @@ describe("telegram gateway mapping", () => {
         from: { id: 42, username: "u", first_name: "u" },
         text: "hi",
       },
-      { groupDirectories: { "-100": dir }, allowedUserIds: [42] },
+      { groupDirectories: { "-100": dir }, allowedUserIds: [42] }
     );
     expect(inbound?.meta.source).toBe("telegram");
     expect(inbound?.meta.chat_id).toBe("-100");
@@ -250,10 +250,7 @@ describe("per-bot offset persistence (key param)", () => {
 
   test("keyed write lands in telegram-offset-<key>.json", async () => {
     await writeOffset(7, tempDir, "teamA");
-    const raw = await readFile(
-      join(tempDir, ".claude", "hermes", "telegram-offset-teamA.json"),
-      "utf8",
-    );
+    const raw = await readFile(join(tempDir, ".claude", "hermes", "telegram-offset-teamA.json"), "utf8");
     expect(JSON.parse(raw)).toEqual({ offset: 7 });
   });
 
@@ -352,15 +349,18 @@ describe("legacy gateway ingress (defaultCwd)", () => {
       from: alice,
       text: "hi",
     };
-    expect(
-      telegramMessageToInbound(groupMsg, { groupDirectories: {}, allowedUserIds: [42] }),
-    ).toBeNull();
+    expect(telegramMessageToInbound(groupMsg, { groupDirectories: {}, allowedUserIds: [42] })).toBeNull();
   });
 
   test("the allowlist still gates WHO on a legacy gateway", () => {
-    const dm = { message_id: 5, chat: { id: 99, type: "private" as const }, from: { id: 99, first_name: "Eve" }, text: "hi" };
+    const dm = {
+      message_id: 5,
+      chat: { id: 99, type: "private" as const },
+      from: { id: 99, first_name: "Eve" },
+      text: "hi",
+    };
     expect(
-      telegramMessageToInbound(dm, { groupDirectories: {}, allowedUserIds: [42], defaultCwd: legacyCwd }),
+      telegramMessageToInbound(dm, { groupDirectories: {}, allowedUserIds: [42], defaultCwd: legacyCwd })
     ).toBeNull();
   });
 });
@@ -542,13 +542,13 @@ describe("resolveRespondToAll", () => {
       resolveRespondToAll(-100, {
         respondToAllGroupMessages: false,
         groupRespondToAll: { "-100": true },
-      }),
+      })
     ).toBe(true);
     expect(
       resolveRespondToAll(-100, {
         respondToAllGroupMessages: true,
         groupRespondToAll: { "-100": false },
-      }),
+      })
     ).toBe(false);
   });
 
@@ -712,8 +712,11 @@ describe("getUpdates offset durability", () => {
       if (url.includes("/getMe")) {
         getMeDone = true;
         return new Response(
-          JSON.stringify({ ok: true, result: { id: 999, username: "testbot", can_read_all_group_messages: false } }),
-          { headers: { "Content-Type": "application/json" } },
+          JSON.stringify({
+            ok: true,
+            result: { id: 999, username: "testbot", can_read_all_group_messages: false },
+          }),
+          { headers: { "Content-Type": "application/json" } }
         );
       }
 
@@ -754,7 +757,13 @@ describe("getUpdates offset durability", () => {
     }) as typeof fetch;
 
     const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
-    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+    await startTelegramGateway(
+      config,
+      async () => ({ seq: 1, inserted: true }),
+      undefined,
+      undefined,
+      tempDir
+    );
 
     expect(bodies.length).toBeGreaterThan(0);
     for (const b of bodies) expect(b.timeout as number).toBeLessThanOrEqual(15);
@@ -775,7 +784,13 @@ describe("getUpdates offset durability", () => {
     }) as typeof fetch;
 
     const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
-    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+    await startTelegramGateway(
+      config,
+      async () => ({ seq: 1, inserted: true }),
+      undefined,
+      undefined,
+      tempDir
+    );
 
     expect(headerSets.length).toBeGreaterThan(0);
     for (const h of headerSets) expect(h.Connection ?? h.connection).toBe("close");
@@ -813,7 +828,7 @@ describe("getUpdates offset durability", () => {
 
     // The offset file must NOT have been written (or if it exists, offset = 0)
     const offsetPath = join(tempDir, ".claude", "hermes", "telegram-offset.json");
-    let persistedOffset: number = 0;
+    let persistedOffset = 0;
     try {
       const raw = await readFile(offsetPath, "utf8");
       const parsed = JSON.parse(raw) as { offset?: unknown };
@@ -914,7 +929,7 @@ describe("getUpdates offset durability", () => {
     await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
 
     const offsetPath = join(tempDir, ".claude", "hermes", "telegram-offset.json");
-    let persistedOffset: number = 0;
+    let persistedOffset = 0;
     try {
       const raw = await readFile(offsetPath, "utf8");
       const parsed = JSON.parse(raw) as { offset?: unknown };
@@ -954,7 +969,7 @@ describe("getUpdates offset durability", () => {
     await startTelegramGateway(config, sendInbound, undefined, undefined, tempDir);
 
     const offsetPath = join(tempDir, ".claude", "hermes", "telegram-offset.json");
-    let persistedOffset: number = 0;
+    let persistedOffset = 0;
     try {
       const raw = await readFile(offsetPath, "utf8");
       const parsed = JSON.parse(raw) as { offset?: unknown };
@@ -1120,8 +1135,11 @@ describe("getUpdates offset durability", () => {
       const url = String(input);
       if (url.includes("/getMe")) {
         return new Response(
-          JSON.stringify({ ok: true, result: { id: 999, username: "testbot", can_read_all_group_messages: false } }),
-          { headers: { "Content-Type": "application/json" } },
+          JSON.stringify({
+            ok: true,
+            result: { id: 999, username: "testbot", can_read_all_group_messages: false },
+          }),
+          { headers: { "Content-Type": "application/json" } }
         );
       }
       if (url.includes("/getUpdates")) {
@@ -1241,11 +1259,11 @@ describe("getUpdates offset durability", () => {
     expect(seen).toEqual([workspaceKey(tempDir)]);
     // …and the offset went to the keyed file, NOT the main telegram-offset.json.
     const keyed = JSON.parse(
-      await readFile(join(tempDir, ".claude", "hermes", "telegram-offset-teamA.json"), "utf8"),
+      await readFile(join(tempDir, ".claude", "hermes", "telegram-offset-teamA.json"), "utf8")
     ) as { offset?: number };
     expect(keyed.offset).toBe(6001);
     await expect(
-      readFile(join(tempDir, ".claude", "hermes", "telegram-offset.json"), "utf8"),
+      readFile(join(tempDir, ".claude", "hermes", "telegram-offset.json"), "utf8")
     ).rejects.toThrow();
   });
 
@@ -1276,7 +1294,14 @@ describe("getUpdates offset durability", () => {
       calls.push({ sessionKey, command });
       return "LEGACY-RESET-OK";
     };
-    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir, onDaemonCommand);
+    await startTelegramGateway(
+      config,
+      async () => ({ seq: 1, inserted: true }),
+      undefined,
+      undefined,
+      tempDir,
+      onDaemonCommand
+    );
     expect(calls).toEqual([{ sessionKey: workspaceKey(tempDir), command: "/reset" }]);
   });
 
@@ -1287,9 +1312,21 @@ describe("getUpdates offset durability", () => {
     globalThis.fetch = makeMockFetch([]) as typeof fetch;
     const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
     const before = process.listenerCount("SIGTERM");
-    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+    await startTelegramGateway(
+      config,
+      async () => ({ seq: 1, inserted: true }),
+      undefined,
+      undefined,
+      tempDir
+    );
     globalThis.fetch = makeMockFetch([]) as typeof fetch;
-    await startTelegramGateway(config, async () => ({ seq: 1, inserted: true }), undefined, undefined, tempDir);
+    await startTelegramGateway(
+      config,
+      async () => ({ seq: 1, inserted: true }),
+      undefined,
+      undefined,
+      tempDir
+    );
     const after = process.listenerCount("SIGTERM");
     // At most the single shared handler was added across BOTH runs.
     expect(after - before).toBeLessThanOrEqual(1);
@@ -1386,7 +1423,7 @@ describe("getUpdates offset durability", () => {
     const onDaemonCommand = async (
       _sessionKey: string,
       command: string,
-      ctx?: { chatType: string; arg: string | null },
+      ctx?: { chatType: string; arg: string | null }
     ) => {
       ctxs.push({ command, chatType: ctx?.chatType, arg: ctx?.arg });
       return "OK";
@@ -1397,7 +1434,7 @@ describe("getUpdates offset durability", () => {
       undefined,
       undefined,
       tempDir,
-      onDaemonCommand,
+      onDaemonCommand
     );
     expect(ctxs).toEqual([{ command: "/watch", chatType: "supergroup", arg: "worldquant" }]);
   });
@@ -1592,7 +1629,11 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
       "workspace:aaaa1111",
       "/reset",
       dmCtx,
-      makeDeps({ resetLane: async (k) => { reset.push(k); } }),
+      makeDeps({
+        resetLane: async (k) => {
+          reset.push(k);
+        },
+      })
     );
     expect(reset).toEqual(["workspace:aaaa1111"]);
     expect(reply).toContain("reset");
@@ -1603,7 +1644,7 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
       "workspace:aaaa1111",
       "/status",
       dmCtx,
-      makeDeps({ getLaneState: () => "idle" }),
+      makeDeps({ getLaneState: () => "idle" })
     );
     expect(live).toContain("idle");
     expect(live).toContain("workspace:aa");
@@ -1632,7 +1673,12 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
       "workspace:aaaa1111",
       "/peek",
       { chatType: "supergroup", arg: null },
-      makeDeps({ capturePane: () => { captured++; return "PANE-TEXT"; } }),
+      makeDeps({
+        capturePane: () => {
+          captured++;
+          return "PANE-TEXT";
+        },
+      })
     );
     expect(reply).not.toContain("PANE-TEXT");
     expect(reply.toLowerCase()).toContain("dm");
@@ -1644,7 +1690,7 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
       "workspace:other",
       "/peek",
       { chatType: "private", arg: "worldquant" },
-      makeDeps({ capturePane: (k) => (k === "workspace:aaaa1111" ? "WQ-PANE" : null) }),
+      makeDeps({ capturePane: (k) => (k === "workspace:aaaa1111" ? "WQ-PANE" : null) })
     );
     expect(reply).toContain("WQ-PANE");
   });
@@ -1674,7 +1720,7 @@ describe("telegram attachment ingress — telegramFileDescriptors", () => {
           { file_id: "medium", file_size: 20_000, width: 320, height: 320 },
           { file_id: "large", file_size: 90_000, width: 1280, height: 1280 },
         ],
-      }),
+      })
     );
     expect(descriptors).toHaveLength(1);
     expect(descriptors[0]?.fileId).toBe("large");
@@ -1691,7 +1737,7 @@ describe("telegram attachment ingress — telegramFileDescriptors", () => {
           mime_type: "application/pdf",
           file_size: 4_096,
         },
-      }),
+      })
     );
     expect(d).toEqual({
       fileId: "doc1",
@@ -1708,12 +1754,8 @@ describe("telegram attachment ingress — telegramFileDescriptors", () => {
     expect(telegramFileDescriptors(base({ voice: { file_id: "a" } }))[0]?.kind).toBe("voice");
     expect(telegramFileDescriptors(base({ video: { file_id: "a" } }))[0]?.kind).toBe("video");
     expect(telegramFileDescriptors(base({ audio: { file_id: "a" } }))[0]?.kind).toBe("audio");
-    expect(telegramFileDescriptors(base({ video_note: { file_id: "a" } }))[0]?.kind).toBe(
-      "video_note",
-    );
-    expect(telegramFileDescriptors(base({ animation: { file_id: "a" } }))[0]?.kind).toBe(
-      "animation",
-    );
+    expect(telegramFileDescriptors(base({ video_note: { file_id: "a" } }))[0]?.kind).toBe("video_note");
+    expect(telegramFileDescriptors(base({ animation: { file_id: "a" } }))[0]?.kind).toBe("animation");
     expect(telegramFileDescriptors(base({ sticker: { file_id: "a" } }))[0]?.kind).toBe("sticker");
   });
 
@@ -1723,40 +1765,38 @@ describe("telegram attachment ingress — telegramFileDescriptors", () => {
         photo: [{ file_id: "p1" }],
         document: { file_id: "d1" },
         voice: { file_id: "v1" },
-      }),
+      })
     );
     expect(descriptors.map((d) => d.kind)).toEqual(["photo", "document", "voice"]);
   });
 
   test("an attachment with no file_id is skipped rather than crashing", () => {
-    expect(
-      telegramFileDescriptors(base({ document: { file_id: "" }, photo: [{ file_id: "" }] })),
-    ).toEqual([]);
+    expect(telegramFileDescriptors(base({ document: { file_id: "" }, photo: [{ file_id: "" }] }))).toEqual(
+      []
+    );
   });
 });
 
 describe("telegram attachment ingress — describeTelegramAttachment", () => {
   test("a photo tells the lane to actually look at the image", () => {
     expect(describeTelegramAttachment({ fileId: "p", kind: "photo" })).toBe(
-      "The user attached an image. Inspect this image file directly before answering.",
+      "The user attached an image. Inspect this image file directly before answering."
     );
   });
 
   test("a document names the original filename when Telegram sent one", () => {
-    expect(
-      describeTelegramAttachment({ fileId: "d", kind: "document", fileName: "report.pdf" }),
-    ).toBe("The user attached a document (report.pdf).");
+    expect(describeTelegramAttachment({ fileId: "d", kind: "document", fileName: "report.pdf" })).toBe(
+      "The user attached a document (report.pdf)."
+    );
   });
 
   test("a filename-less attachment omits the parenthetical", () => {
-    expect(describeTelegramAttachment({ fileId: "v", kind: "voice" })).toBe(
-      "The user attached a voice.",
-    );
+    expect(describeTelegramAttachment({ fileId: "v", kind: "voice" })).toBe("The user attached a voice.");
   });
 
   test("video_note reads as words, not an identifier", () => {
     expect(describeTelegramAttachment({ fileId: "n", kind: "video_note" })).toBe(
-      "The user attached a video note.",
+      "The user attached a video note."
     );
   });
 });
@@ -1764,17 +1804,12 @@ describe("telegram attachment ingress — describeTelegramAttachment", () => {
 describe("telegram attachment ingress — telegramAttachmentExt", () => {
   test("the original filename's extension wins over Telegram's file_path", () => {
     expect(
-      telegramAttachmentExt(
-        { fileId: "d", kind: "document", fileName: "report.pdf" },
-        "documents/file_9.bin",
-      ),
+      telegramAttachmentExt({ fileId: "d", kind: "document", fileName: "report.pdf" }, "documents/file_9.bin")
     ).toBe(".pdf");
   });
 
   test("with no filename it falls back to the file_path extension", () => {
-    expect(telegramAttachmentExt({ fileId: "d", kind: "document" }, "documents/file_9.zip")).toBe(
-      ".zip",
-    );
+    expect(telegramAttachmentExt({ fileId: "d", kind: "document" }, "documents/file_9.zip")).toBe(".zip");
   });
 
   test("with neither, each kind has a sane default", () => {
@@ -1799,7 +1834,7 @@ describe("telegram attachment ingress — telegramMessageToInbound", () => {
         from: { id: 42, username: "u", first_name: "u" },
         photo: [{ file_id: "p1" }],
       },
-      allow,
+      allow
     );
     // This is the whole point: before file ingress, no text meant no message.
     expect(inbound).not.toBeNull();
@@ -1814,7 +1849,7 @@ describe("telegram attachment ingress — telegramMessageToInbound", () => {
         from: { id: 42, username: "u", first_name: "u" },
         document: { file_id: "d1", file_name: "report.pdf" },
       },
-      allow,
+      allow
     );
     expect(inbound?.content).toContain("The user attached a document (report.pdf).");
   });
@@ -1828,7 +1863,7 @@ describe("telegram attachment ingress — telegramMessageToInbound", () => {
         caption: "睇下呢張",
         photo: [{ file_id: "p1" }],
       },
-      allow,
+      allow
     );
     expect(inbound?.content).toContain("睇下呢張");
     expect(inbound?.content).toContain("Inspect this image file directly");
@@ -1843,8 +1878,8 @@ describe("telegram attachment ingress — telegramMessageToInbound", () => {
           chat: { id: 42, type: "private" },
           from: { id: 42, username: "u", first_name: "u" },
         },
-        allow,
-      ),
+        allow
+      )
     ).toBeNull();
   });
 
@@ -1857,8 +1892,8 @@ describe("telegram attachment ingress — telegramMessageToInbound", () => {
           from: { id: 99, username: "stranger", first_name: "s" },
           document: { file_id: "d1" },
         },
-        allow,
-      ),
+        allow
+      )
     ).toBeNull();
   });
 
@@ -1871,7 +1906,7 @@ describe("telegram attachment ingress — telegramMessageToInbound", () => {
         from: { id: 42, username: "u", first_name: "u" },
         voice: { file_id: "v1" },
       },
-      { groupDirectories: { "-100": dir }, allowedUserIds: [42] },
+      { groupDirectories: { "-100": dir }, allowedUserIds: [42] }
     );
     expect(inbound?.cwd).toBe(dir);
     expect(inbound?.content).toContain("The user attached a voice.");
@@ -1959,7 +1994,7 @@ describe("telegram attachment retention — every lane dir, not just the daemon'
           groupDirectories: { "-1009999": lane },
           legacyBots: [{ token: "l", cwd: legacy, label: "legacy-a" }],
         },
-      }),
+      })
     );
 
     const originalCwd = process.cwd();
@@ -1976,16 +2011,13 @@ describe("telegram attachment retention — every lane dir, not just the daemon'
   });
 });
 
-
 describe("telegram attachment lines — buildAttachmentLines", () => {
   const voice: TelegramFileDescriptor = { fileId: "v1", kind: "voice" };
   const doc: TelegramFileDescriptor = { fileId: "d1", kind: "document" };
 
   test("a failed download degrades to one explanatory line", async () => {
     const lines = await buildAttachmentLines(doc, null, async () => "never called");
-    expect(lines).toEqual([
-      "Attachment (document) could not be downloaded (too large or unavailable).",
-    ]);
+    expect(lines).toEqual(["Attachment (document) could not be downloaded (too large or unavailable)."]);
   });
 
   test("a non-voice attachment is never sent to the transcriber", async () => {
@@ -2000,10 +2032,7 @@ describe("telegram attachment lines — buildAttachmentLines", () => {
 
   test("a voice clip adds a transcript line under the saved path", async () => {
     const lines = await buildAttachmentLines(voice, "/tmp/v.oga", async () => "  記得買牛奶  ");
-    expect(lines).toEqual([
-      "Attachment (voice) saved locally: /tmp/v.oga",
-      "Voice transcript: 記得買牛奶",
-    ]);
+    expect(lines).toEqual(["Attachment (voice) saved locally: /tmp/v.oga", "Voice transcript: 記得買牛奶"]);
   });
 
   test("an empty transcript adds no line rather than an empty one", async () => {
@@ -2088,7 +2117,9 @@ describe("per-user lane ACL — telegramMessageToInbound", () => {
     // Same chat id, two gateways: on a legacy bot the DM resolves to defaultCwd.
     // A chat-id-based ACL could not tell these apart.
     const base = { groupDirectories: {}, allowedUserIds: [777], userLanes: { "777": [projA] } };
-    expect(telegramMessageToInbound(msgFrom(777, 777, "private"), { ...base, defaultCwd: projA })?.cwd).toBe(projA);
+    expect(telegramMessageToInbound(msgFrom(777, 777, "private"), { ...base, defaultCwd: projA })?.cwd).toBe(
+      projA
+    );
     expect(telegramMessageToInbound(msgFrom(777, 777, "private"), { ...base, defaultCwd: projB })).toBeNull();
   });
 
@@ -2133,7 +2164,7 @@ describe("per-user lane ACL — propagation to legacy gateways + hot reload", ()
       },
       undefined,
       undefined,
-      provider,
+      provider
     );
     expect(configs.map((c) => c.userLanes)).toEqual([userLanes, userLanes]);
     expect(configs.map((c) => c.liveUserLanes)).toEqual([provider, provider]);
@@ -2298,8 +2329,11 @@ describe("per-user lane ACL — daemon commands are gated too", () => {
       const url = String(input);
       if (url.includes("/getMe")) {
         return new Response(
-          JSON.stringify({ ok: true, result: { id: 999, username: "testbot", can_read_all_group_messages: false } }),
-          { headers: { "Content-Type": "application/json" } },
+          JSON.stringify({
+            ok: true,
+            result: { id: 999, username: "testbot", can_read_all_group_messages: false },
+          }),
+          { headers: { "Content-Type": "application/json" } }
         );
       }
       if (url.includes("/getUpdates")) {
@@ -2360,7 +2394,7 @@ describe("per-user lane ACL — daemon commands are gated too", () => {
         async (sessionKey, command) => {
           calls.push(`${sessionKey}:${command}`);
           return "SHOULD-NOT-HAPPEN";
-        },
+        }
       );
       expect(calls).toEqual([]);
       expect(sent).toEqual([]);
@@ -2387,7 +2421,7 @@ describe("per-user lane ACL — daemon commands are gated too", () => {
       async (sessionKey, command) => {
         calls.push(`${sessionKey}:${command}`);
         return "RESET-OK";
-      },
+      }
     );
     expect(calls).toEqual([`${workspaceKey(tempDir)}:/reset`]);
   });

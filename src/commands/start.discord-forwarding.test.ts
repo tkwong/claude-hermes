@@ -19,7 +19,9 @@ interface ForwardDiscordResultOptions {
 }
 
 interface StartModule {
-  forwardDiscordResult?: (options: ForwardDiscordResultOptions) => Promise<"channel" | "dm" | "skip" | "suppressed">;
+  forwardDiscordResult?: (
+    options: ForwardDiscordResultOptions
+  ) => Promise<"channel" | "dm" | "skip" | "suppressed">;
   machineTag?: (label: string) => string;
 }
 
@@ -116,8 +118,7 @@ describe("start discord forwarding regression", () => {
  * forwarded one `error (exit 1): …` per interval to every server, forever.
  */
 describe("forwardDiscordResult error cooldown", () => {
-  const STALE =
-    "No conversation found with session ID: 19fc14fb-9a6d-4af7-a5c6-a20e2cb29da1";
+  const STALE = "No conversation found with session ID: 19fc14fb-9a6d-4af7-a5c6-a20e2cb29da1";
 
   function collector() {
     const sent: string[] = [];

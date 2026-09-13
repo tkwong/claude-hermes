@@ -428,11 +428,13 @@ describe("discordApi — REST watchdog (persistent-failure self-recovery)", () =
     await fail();
     await fail();
     clock += 20 * 60_000; // the machine slept 20 minutes between failures
-    await fail();          // would have been the 3rd "consecutive" — must restart at 1
+    await fail(); // would have been the 3rd "consecutive" — must restart at 1
     expect(fired).toBe(0);
     // Rapid failures with no gap still trip the wedge path unchanged.
-    clock += 1000; await fail();
-    clock += 1000; await fail();
+    clock += 1000;
+    await fail();
+    clock += 1000;
+    await fail();
     expect(fired).toBe(1);
   });
 
@@ -587,11 +589,17 @@ describe("discordApi — #44 non-idempotent POST not retried", () => {
   test("POST network error is NOT retried (one fetch, throws)", async () => {
     const { fetch, recorded } = makeFakeFetch([new Error("timeout"), jsonResponse(200, { id: "x" })]);
     await expect(
-      discordApi("tok", "POST", "/channels/1/messages", { content: "hi" }, {
-        fetch,
-        sleep: makeFakeSleep(recorded),
-        maxRetries: 3,
-      }),
+      discordApi(
+        "tok",
+        "POST",
+        "/channels/1/messages",
+        { content: "hi" },
+        {
+          fetch,
+          sleep: makeFakeSleep(recorded),
+          maxRetries: 3,
+        }
+      )
     ).rejects.toThrow();
     expect(recorded.fetchCalls.length).toBe(1);
   });
@@ -608,11 +616,17 @@ describe("discordApi — #44 non-idempotent POST not retried", () => {
 
   test("POST 5xx IS still retried (a server response, not the lost-response window)", async () => {
     const { fetch, recorded } = makeFakeFetch([emptyResponse(503), jsonResponse(200, { id: "x" })]);
-    await discordApi("tok", "POST", "/channels/1/messages", { content: "hi" }, {
-      fetch,
-      sleep: makeFakeSleep(recorded),
-      maxRetries: 3,
-    });
+    await discordApi(
+      "tok",
+      "POST",
+      "/channels/1/messages",
+      { content: "hi" },
+      {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 3,
+      }
+    );
     expect(recorded.fetchCalls.length).toBe(2);
   });
 
@@ -621,14 +635,19 @@ describe("discordApi — #44 non-idempotent POST not retried", () => {
       jsonResponse(429, { retry_after: 0.001 }),
       jsonResponse(200, { id: "x" }),
     ]);
-    await discordApi("tok", "POST", "/channels/1/messages", { content: "hi" }, {
-      fetch,
-      sleep: makeFakeSleep(recorded),
-      maxRetries: 3,
-    });
+    await discordApi(
+      "tok",
+      "POST",
+      "/channels/1/messages",
+      { content: "hi" },
+      {
+        fetch,
+        sleep: makeFakeSleep(recorded),
+        maxRetries: 3,
+      }
+    );
     expect(recorded.fetchCalls.length).toBe(2);
   });
-
 });
 
 // reconcile-429 storm (2026-06-15 ~1hr outage): a GLOBAL 429 (Discord `global:true`
@@ -653,7 +672,7 @@ describe("discordApi — global 429 circuit breaker", () => {
         sleep: makeFakeSleep(a.recorded),
         maxRetries: 0,
         now,
-      }),
+      })
     ).rejects.toThrow();
     expect(a.recorded.fetchCalls.length).toBe(1);
 
@@ -665,7 +684,7 @@ describe("discordApi — global 429 circuit breaker", () => {
         fetch: b.fetch,
         sleep: makeFakeSleep(b.recorded),
         now,
-      }),
+      })
     ).rejects.toThrow(/global rate limit/i);
     expect(b.recorded.fetchCalls.length).toBe(0);
 
@@ -693,7 +712,7 @@ describe("discordApi — global 429 circuit breaker", () => {
         sleep: makeFakeSleep(a.recorded),
         maxRetries: 0,
         now,
-      }),
+      })
     ).rejects.toThrow();
 
     // Still within the default cooldown → fast-fail, no fetch.
@@ -704,7 +723,7 @@ describe("discordApi — global 429 circuit breaker", () => {
         fetch: b.fetch,
         sleep: makeFakeSleep(b.recorded),
         now,
-      }),
+      })
     ).rejects.toThrow(/global rate limit/i);
     expect(b.recorded.fetchCalls.length).toBe(0);
   });
@@ -756,7 +775,7 @@ describe("watchdogFetch — non-discordApi egress participates in watchdog + bre
     nowMs = 3000;
     const b = makeFakeFetch([jsonResponse(200, {})]);
     await expect(watchdogFetch("https://x/z", {}, { fetch: b.fetch, now })).rejects.toThrow(
-      /global rate limit/i,
+      /global rate limit/i
     );
     expect(b.recorded.fetchCalls.length).toBe(0);
   });

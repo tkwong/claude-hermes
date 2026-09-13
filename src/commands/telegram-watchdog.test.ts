@@ -122,7 +122,7 @@ describe("telegram — poll watchdog (persistent-failure self-recovery)", () => 
       },
     });
     await expect(callApi("tok", "getUpdates", undefined, 1000, throwing("connect refused"))).rejects.toThrow(
-      "connect refused",
+      "connect refused"
     );
   });
 
@@ -133,7 +133,7 @@ describe("telegram — poll watchdog (persistent-failure self-recovery)", () => 
       "getUpdates",
       undefined,
       1000,
-      responding(okBody),
+      responding(okBody)
     );
     expect(out.ok).toBe(true);
     expect(telegramWatchdogFailures()).toBe(0);

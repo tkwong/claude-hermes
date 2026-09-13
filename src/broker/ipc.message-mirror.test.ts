@@ -86,7 +86,7 @@ test("the undecorated text is mirrored, not the [Discord from …] wrapper", asy
   await ipc.sendInbound(
     "thread:discord:9",
     "[Discord from tester] Message: deploy 咗未",
-    meta("m2", { raw: "deploy 咗未" }),
+    meta("m2", { raw: "deploy 咗未" })
   );
 
   await eventually(async () => {
