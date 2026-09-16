@@ -1704,6 +1704,117 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("fleet-wide silence: recovering from all-held gets ONE bounded first-pong window (#104)", async () => {
+    // Same incident, third act. #99 stopped the exit WHILE every lane is held, but
+    // the fleet pong clock keeps ageing right through that outage — so the moment an
+    // operator recycled one lane back, the very next sweep saw a running lane against
+    // a minutes-stale clock and exited before the fresh lane could possibly hello.
+    // The `no eligible lane` → `spawning` transition now opens one bounded window.
+    let clock = 7_000_000;
+    let fleetSilence = 0;
+    let failSpawn = false;
+    const key = "workspace:flap";
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      fleetSilenceMs: 60_000,
+      replySlaMs: 0, // keep the reply-SLA watchdog out of this test
+      staleLanePongMs: 10_000_000, // and the per-lane wedge
+      connectTimeoutMs: 10_000_000, // the recovered lane must stay `spawning`
+      breakerThreshold: 2,
+      failNewSession: () => failSpawn,
+      onFleetSilence: () => {
+        fleetSilence += 1;
+      },
+    });
+    await sup.ensureSession(key, "/tmp/p");
+    sup.markPong(key); // a real pong: arms everPonged, fleet clock fresh at 7_000_000
+
+    // Every spawn now fails → the lane backs off, then the breaker holds it.
+    failSpawn = true;
+    for (let i = 0; i < 3; i++) await sup.recycleSession(key, "wedged");
+    expect(sup.get(key)?.state).toBe("breaker-open");
+
+    // Steps stay under 3× sweepIntervalMs so no suspend-gap grace is involved.
+    clock += 40_000;
+    await sup.sweep();
+    clock += 40_000;
+    await sup.sweep(); // fleet clock 80s stale, past fleetSilenceMs
+    expect(fleetSilence).toBe(0); // #99: nothing eligible → exiting cannot help
+
+    // The operator recycles it back. The lane is `spawning`, has never ponged, and
+    // the fleet clock is still 80s stale — this is the sweep that used to exit.
+    failSpawn = false;
+    await sup.recycleSession(key, "operator", true);
+    expect(sup.get(key)?.state).toBe("spawning");
+    clock += 40_000;
+    await sup.sweep();
+    expect(fleetSilence).toBe(0);
+    clock += 40_000;
+    await sup.sweep(); // still inside the window
+    expect(fleetSilence).toBe(0);
+
+    // But the window is BOUNDED: a lane that never pongs is still caught.
+    clock += 40_000;
+    await sup.sweep();
+    expect(fleetSilence).toBe(1);
+    await sup.shutdown();
+  });
+
+  test("fleet-wide silence: only a REAL pong rearms the first-pong window — flapping cannot defer the exit (#104)", async () => {
+    // The mirror risk of the fix above. If every recovery opened a fresh window, a
+    // lane crash-looping against a genuinely dead IPC would push the exit out
+    // forever — 2026-09-06's unbreakable respawn loop with the sign flipped. The
+    // window is one-shot: only markPong rearms it.
+    let clock = 8_000_000;
+    let fleetSilence = 0;
+    let failSpawn = false;
+    const key = "workspace:flap";
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      fleetSilenceMs: 60_000,
+      replySlaMs: 0,
+      staleLanePongMs: 10_000_000,
+      connectTimeoutMs: 10_000_000,
+      breakerThreshold: 2,
+      failNewSession: () => failSpawn,
+      onFleetSilence: () => {
+        fleetSilence += 1;
+      },
+    });
+    // One outage: hold every lane, sweep, then recycle one back and sweep again.
+    const flap = async (): Promise<void> => {
+      failSpawn = true;
+      for (let i = 0; i < 3; i++) await sup.recycleSession(key, "wedged");
+      expect(sup.get(key)?.state).toBe("breaker-open");
+      clock += 40_000;
+      await sup.sweep(); // nothing eligible: never exits
+      failSpawn = false;
+      await sup.recycleSession(key, "operator", true);
+      clock += 40_000;
+      await sup.sweep(); // the 0 → 1 transition
+    };
+
+    await sup.ensureSession(key, "/tmp/p");
+    sup.markPong(key);
+
+    await flap(); // consumes the one window (open until 8_140_000)
+    expect(fleetSilence).toBe(0);
+
+    // A REAL pong proves the IPC is alive: it closes the window and rearms it.
+    sup.markPong(key);
+    await flap(); // rearmed → a fresh window (open until 8_220_000)
+    expect(fleetSilence).toBe(0);
+
+    // Flap again with NO pong in between. The transition still happens, but the
+    // window is spent — and the exit lands at 8_240_000, well inside where a
+    // freshly-opened window (to 8_300_000) would still have been suppressing it.
+    await flap();
+    expect(fleetSilence).toBe(1);
+    await sup.shutdown();
+  });
+
   test("reply-SLA upstream-block hold: a rate-limited lane is NEVER recycled and alerts once (2026-08-09 lane-level failover)", async () => {
     // A lane blocked upstream renders no spinner, so before this branch it read
     // as wedged: the SLA recycled it, the respawn re-hit the same 429/expired
