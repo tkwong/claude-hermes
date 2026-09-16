@@ -1359,6 +1359,18 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // socket server) and per-lane recycle can't help — exit for a clean launchd respawn.
   let lastAnyPongAt = now();
   let everPonged = false;
+  // #104: how many lanes the PREVIOUS sweep expected a pong from, plus a ONE-SHOT
+  // deadline for the first pong after a recovery. `pongExpected` going 0 → >0 means
+  // every eligible lane had been held/backing off and one has just come back; the
+  // fleet pong clock is still stale from that outage, so without this the very next
+  // sweep exits before the fresh lane can possibly have connected. The window is
+  // deliberately NOT a bump of lastAnyPongAt: only a REAL pong rearms it, so a
+  // spawn/recycle/all-held flap against a genuinely dead IPC gets one window in
+  // total rather than one per transition (which would defer the exit forever —
+  // 2026-09-06's unbreakable loop with the sign flipped).
+  let prevPongExpected = 0;
+  let firstPongGraceUntil = 0;
+  let firstPongGraceArmed = true;
   // One-shot flag: the laneApi keychain-read-failure alert fires once per daemon
   // lifetime, not once per spawn (a broken keychain would otherwise spam every
   // respawn while lanes run happily on the OAuth fallback).
@@ -2365,6 +2377,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // Fleet-IPC watchdog signal: a real pong from any lane proves the IPC is alive.
     lastAnyPongAt = now();
     everPonged = true;
+    // #104: the IPC just proved itself, so close any open first-pong window and
+    // rearm it for the NEXT recovery. A real pong is the only thing that rearms.
+    firstPongGraceUntil = 0;
+    firstPongGraceArmed = true;
     // A healthy pong is the strongest liveness signal; if we'd marked the lane
     // down-but-present, promote it back to live without scraping any output.
     if (entry.state === "spawning") entry.state = "live";
@@ -2684,11 +2700,24 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // 2 lanes, 65 boots in one morning).
     let pongExpected = 0;
     for (const e of registry.values()) if (relayable(e)) pongExpected += 1;
+    // #104: coming back from "no eligible lane at all" — give that recovery one
+    // bounded window to produce its first pong before the watchdog may fire.
+    if (pongExpected > 0 && prevPongExpected === 0 && firstPongGraceArmed) {
+      firstPongGraceUntil = now() + fleetSilenceMs;
+      firstPongGraceArmed = false;
+      log(
+        `sweep: fleet back to ${pongExpected} running lane(s) after none; allowing ${Math.round(
+          fleetSilenceMs / 1000,
+        )}s for a first pong before the fleet-IPC watchdog re-arms`,
+      );
+    }
+    prevPongExpected = pongExpected;
     if (
       onFleetSilence &&
       fleetSilenceMs > 0 &&
       everPonged &&
       pongExpected > 0 &&
+      now() >= firstPongGraceUntil &&
       now() - lastAnyPongAt > fleetSilenceMs
     ) {
       log(
