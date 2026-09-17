@@ -1,19 +1,33 @@
 import { describe, expect, test } from "bun:test";
 import { REPLY_DEDUPE_MS, duplicateOutbound, egressTarget, replyEgressPlan, sha256Hex } from "./start-egress";
 import { brokerTelegramSendTyping, brokerTelegramProgress, clearTelegramStatus } from "./telegram-egress";
+import {
+  brokerMattermostSendTyping,
+  brokerMattermostProgress,
+  clearMattermostStatus,
+} from "./mattermost-egress";
 import { brokerSendTyping, brokerProgress, clearBrokerStatus } from "./discord";
 import type { MessageSource } from "../broker/inbox";
 
 // The broker's IPC onReply/onProgress/onInbound callbacks carry no `source`. start.ts
 // resolves the row's source via latestChatSource(...) and routes egress with
-// egressTarget(): telegram → the Telegram Bot API path, anything else → the
-// (unchanged) Discord path. Keeping this a pure 1:1 mapping makes the routing
-// decision unit-testable in isolation from the live broker.
+// egressTarget(): telegram → the Telegram Bot API path, mattermost → the
+// Mattermost REST path, anything else → the (unchanged) Discord path. Keeping
+// this a pure 1:1 mapping makes the routing decision unit-testable in isolation
+// from the live broker.
 
 describe("egressTarget", () => {
   test("routes by source", () => {
     expect(egressTarget("telegram")).toBe("telegram");
     expect(egressTarget("discord")).toBe("discord");
+    expect(egressTarget("mattermost")).toBe("mattermost");
+  });
+
+  // The pre-2026/09 shape was `source === "telegram" ? "telegram" : "discord"`,
+  // so a third platform would have inherited the Discord path in silence — a
+  // 26-char Mattermost channel id POSTed at discord.com, 404, reply swallowed.
+  test("a non-telegram source is NOT automatically discord", () => {
+    expect(egressTarget("mattermost")).not.toBe("discord");
   });
 });
 
@@ -27,13 +41,28 @@ describe("egressTarget", () => {
 // here (not imported) because the selection is a one-liner the call-sites inline;
 // the contract under test is "egressTarget chooses the right function reference".
 function selectTypingSend(source: MessageSource) {
-  return egressTarget(source) === "telegram" ? brokerTelegramSendTyping : brokerSendTyping;
+  const t = egressTarget(source);
+  return t === "telegram"
+    ? brokerTelegramSendTyping
+    : t === "mattermost"
+      ? brokerMattermostSendTyping
+      : brokerSendTyping;
 }
 function selectProgress(source: MessageSource) {
-  return egressTarget(source) === "telegram" ? brokerTelegramProgress : brokerProgress;
+  const t = egressTarget(source);
+  return t === "telegram"
+    ? brokerTelegramProgress
+    : t === "mattermost"
+      ? brokerMattermostProgress
+      : brokerProgress;
 }
 function selectStatusClear(source: MessageSource) {
-  return egressTarget(source) === "telegram" ? clearTelegramStatus : clearBrokerStatus;
+  const t = egressTarget(source);
+  return t === "telegram"
+    ? clearTelegramStatus
+    : t === "mattermost"
+      ? clearMattermostStatus
+      : clearBrokerStatus;
 }
 
 describe("source-aware egress selection", () => {
@@ -50,6 +79,12 @@ describe("source-aware egress selection", () => {
   test("workflow-watch progress: telegram → TG progress, discord → Discord progress (FIX 3)", () => {
     expect(selectProgress("telegram")).toBe(brokerTelegramProgress);
     expect(selectProgress("discord")).toBe(brokerProgress);
+  });
+
+  test("mattermost picks its own helpers, never Discord's (2026/09)", () => {
+    expect(selectTypingSend("mattermost")).toBe(brokerMattermostSendTyping);
+    expect(selectProgress("mattermost")).toBe(brokerMattermostProgress);
+    expect(selectStatusClear("mattermost")).toBe(clearMattermostStatus);
   });
 
   test("the once-dead Telegram helpers are importable (now live)", () => {

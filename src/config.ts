@@ -55,6 +55,7 @@ const DEFAULT_SETTINGS: Settings = {
   },
   telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, groupRespondToAll: {}, streamChannels: [], workingIndicator: true },
   discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
+  mattermost: { baseUrl: "", token: "", allowedUserIds: [], channelDirectories: {}, teamDirectories: {}, laneTeamIds: [], respondToAllChannelMessages: false, channelRespondToAll: {}, workingIndicator: true },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "", language: "", prompt: "" },
   plugins: { preflightOnStart: false },
@@ -206,6 +207,39 @@ export interface DiscordConfig {
   workingIndicator?: boolean;
 }
 
+/**
+ * Mattermost bridge (2026-09). A THIRD chat platform beside Telegram/Discord,
+ * shaped after DiscordConfig because the unit is a channel, not a chat id.
+ * Off unless `token` is non-empty.
+ */
+export interface MattermostConfig {
+  /** e.g. https://mm.example.com — no trailing slash, no /api/v4. */
+  baseUrl: string;
+  /** Bot personal access token. Keep it out of git: keychain → settings at deploy. */
+  token: string;
+  /** Mattermost user ids allowed to drive the bot. Empty = nobody (fail-closed). */
+  allowedUserIds: string[];
+  /** channel_id → cwd. */
+  channelDirectories: Record<string, string>;
+  /**
+   * team_id → cwd. One entry covers every channel in the team, including ones
+   * created after boot, which a per-channel map cannot.
+   */
+  teamDirectories: Record<string, string>;
+  /**
+   * Teams scanned at start-up for mirrored-lane markers, so a Mattermost channel
+   * answers in the SAME lane as the Discord thread it mirrors.
+   */
+  laneTeamIds: string[];
+  /** Answer every message in these channels, not just @-mentions. */
+  respondToAllChannelMessages: boolean;
+  /** Per-channel override of the flag above; only real booleans are honoured. */
+  channelRespondToAll: Record<string, boolean>;
+  userLanes?: Record<string, string[]>;
+  /** Post-final "⏳ working" indicator; same off-switch as the other platforms. */
+  workingIndicator?: boolean;
+}
+
 export type SecurityLevel =
   | "locked"
   | "strict"
@@ -249,6 +283,12 @@ export interface Settings {
   heartbeat: HeartbeatConfig;
   telegram: TelegramConfig;
   discord: DiscordConfig;
+  /**
+   * Optional in the type so existing fixtures stay typecheck-green; always
+   * populated at runtime by `parseSettings`. An empty `token` means the bridge
+   * is off, which is the default.
+   */
+  mattermost?: MattermostConfig;
   security: SecurityConfig;
   stt: SttConfig;
   plugins: PluginsConfig;
@@ -523,6 +563,16 @@ function parseAgenticConfig(raw: any): AgenticConfig {
  * Returns undefined when nothing usable was configured, so `isLaneAllowedForUser`
  * can take its cheap "no ACL at all" path.
  */
+/** id → path map, dropping any entry whose value is not a string. */
+function parseStringMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object") return {};
+  return Object.fromEntries(
+    Object.entries(raw as Record<string, unknown>)
+      .filter(([, v]) => typeof v === "string")
+      .map(([k, v]) => [String(k), String(v)]),
+  );
+}
+
 function parseUserLanes(raw: unknown): Record<string, string[]> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const out: Record<string, string[]> = {};
@@ -670,6 +720,37 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
       workingIndicator: raw.telegram?.workingIndicator !== false,
       // TEMPORARY strangler config (macmini fleet migration) — absent → [].
       legacyBots: parseLegacyBots(raw.telegram?.legacyBots),
+    },
+    mattermost: {
+      // Same #91 hygiene as telegram: a trailing newline from a keychain paste
+      // breaks every Authorization header, and a trailing slash doubles the
+      // slash in every /api/v4 URL.
+      baseUrl:
+        typeof raw.mattermost?.baseUrl === "string"
+          ? raw.mattermost.baseUrl.trim().replace(/\/+$/, "")
+          : "",
+      token: typeof raw.mattermost?.token === "string" ? raw.mattermost.token.trim() : "",
+      // Mattermost ids are 26-char strings, so no Number() coercion here — but
+      // still String()-map, since a YAML-ish edit can yield non-strings.
+      allowedUserIds: Array.isArray(raw.mattermost?.allowedUserIds)
+        ? raw.mattermost.allowedUserIds.map(String).filter((v: string) => v.length > 0)
+        : [],
+      channelDirectories: parseStringMap(raw.mattermost?.channelDirectories),
+      teamDirectories: parseStringMap(raw.mattermost?.teamDirectories),
+      laneTeamIds: Array.isArray(raw.mattermost?.laneTeamIds)
+        ? raw.mattermost.laneTeamIds.map(String).filter((v: string) => v.length > 0)
+        : [],
+      respondToAllChannelMessages: raw.mattermost?.respondToAllChannelMessages === true,
+      channelRespondToAll:
+        raw.mattermost?.channelRespondToAll && typeof raw.mattermost.channelRespondToAll === "object"
+          ? Object.fromEntries(
+              Object.entries(raw.mattermost.channelRespondToAll as Record<string, unknown>)
+                .filter(([, v]) => typeof v === "boolean")
+                .map(([k, v]) => [String(k), v as boolean]),
+            )
+          : {},
+      userLanes: parseUserLanes(raw.mattermost?.userLanes),
+      workingIndicator: raw.mattermost?.workingIndicator !== false,
     },
     discord: {
       token: typeof raw.discord?.token === "string" ? raw.discord.token.trim() : "",

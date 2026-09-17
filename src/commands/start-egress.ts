@@ -4,8 +4,13 @@
  * The IPC reply/progress callbacks carry no platform discriminator — start.ts
  * resolves the inbound row's source via `latestChatSource(inboxDb, sessionKey,
  * chatId)` and then asks this pure helper which egress path to take. Telegram
- * goes to the Bot API egress (telegram-egress.ts); everything else takes the
- * existing, unchanged Discord path.
+ * goes to the Bot API egress (telegram-egress.ts), Mattermost to its REST
+ * egress (mattermost-egress.ts); everything else takes the existing,
+ * unchanged Discord path.
+ *
+ * Deliberately an exhaustive match rather than `!== "telegram"`: the old
+ * two-value shape made "not telegram" mean "discord", so adding a third
+ * platform would have silently POSTed Mattermost channel ids at discord.com.
  *
  * Kept as a tiny pure function (no I/O, no config) so the routing decision is
  * unit-testable in isolation from the live broker.
@@ -15,8 +20,10 @@ import { createHash } from "node:crypto";
 
 import type { MessageSource } from "../broker/inbox";
 
-export function egressTarget(source: MessageSource): "discord" | "telegram" {
-  return source === "telegram" ? "telegram" : "discord";
+export function egressTarget(source: MessageSource): "discord" | "telegram" | "mattermost" {
+  if (source === "telegram") return "telegram";
+  if (source === "mattermost") return "mattermost";
+  return "discord";
 }
 
 /**

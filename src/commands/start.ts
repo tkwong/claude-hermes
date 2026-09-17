@@ -657,6 +657,10 @@ export async function start(args: string[] = []) {
   // a second same-machine daemon must not double-poll a legacy token either.
   // Released on shutdown alongside the main Telegram lock.
   const legacyTelegramGatewayLockPaths: string[] = [];
+  // Same #79 hazard on Mattermost: a websocket does not 409 like getUpdates, so
+  // two daemons on one PAT would BOTH receive every post and BOTH answer it.
+  // The token-scoped lock is the only thing stopping a double-serve.
+  let mattermostGatewayLockPath: string | null = null;
   // Phase-1 broker handle + supervisor shutdown. Null unless
   // discord.useBrokerSessions is true (default off = metered path only).
   let brokerIpc: BrokerIpc | null = null;
@@ -670,6 +674,7 @@ export async function start(args: string[] = []) {
     if (discordGatewayLockPath) releaseGatewayLock({ path: discordGatewayLockPath, selfPid: process.pid });
     if (telegramGatewayLockPath) releaseGatewayLock({ path: telegramGatewayLockPath, selfPid: process.pid });
     for (const p of legacyTelegramGatewayLockPaths) releaseGatewayLock({ path: p, selfPid: process.pid });
+    if (mattermostGatewayLockPath) releaseGatewayLock({ path: mattermostGatewayLockPath, selfPid: process.pid });
     if (brokerShutdown) await brokerShutdown().catch(() => {});
     await teardownStatusline();
     await unregisterDaemon(process.pid).catch(() => {});
@@ -951,6 +956,16 @@ export async function start(args: string[] = []) {
       clearTelegramStatus,
       telegramFeedTransport,
     } = await import("./telegram-egress");
+    // Mattermost egress (2026/09). Same source-router shape as Telegram: every
+    // branch below is a three-way match, never "not telegram ⇒ discord" — that
+    // shortcut would POST a 26-char Mattermost channel id at discord.com.
+    const {
+      brokerMattermostReply,
+      brokerMattermostProgress,
+      brokerMattermostSendTyping,
+      clearMattermostStatus,
+      mattermostFeedTransport,
+    } = await import("./mattermost-egress");
     const {
       startTelegramGateway,
       buildLegacyGatewayConfigs,
@@ -984,10 +999,13 @@ export async function start(args: string[] = []) {
       // path threads the lane's sessionKey through so a legacyBots lane's
       // typing rides its own bot's token (the main bot isn't in a legacy team
       // group — its chat action would 400 and the indicator silently vanish).
+      const target = egressTarget(source);
       const sendTypingFor =
-        egressTarget(source) === "telegram"
+        target === "telegram"
           ? (id: string) => brokerTelegramSendTyping(id, sessionKey)
-          : brokerSendTyping;
+          : target === "mattermost"
+            ? (id: string) => brokerMattermostSendTyping(id, sessionKey)
+            : brokerSendTyping;
       typingDeadline.set(chatId, Date.now() + TYPING_MAX_MS);
       void sendTypingFor(chatId);
       if (typingTimers.has(chatId)) return;
@@ -1056,6 +1074,9 @@ export async function start(args: string[] = []) {
     // discordStatusTransport helper) so no new Discord surface is introduced.
     const statusTransport = discordStatusTransport(currentSettings.discord.token ?? "");
     const tgFeedTx = telegramFeedTransport(currentSettings.telegram.token ?? "");
+    // No fallback arg: the Mattermost transport resolves baseUrl+token live per
+    // call from settings, so a rotated PAT can't strand the feed (#81).
+    const mmFeedTx = mattermostFeedTransport();
     const statusPoster = makeStatusPoster({
       now: () => Date.now(),
       debounceMs: 2500,
@@ -1078,9 +1099,12 @@ export async function start(args: string[] = []) {
         del: (c: string, id: string) => statusTransport.deleteMessage(c, id),
       },
       telegram: { post: tgFeedTx.post, edit: tgFeedTx.edit, del: tgFeedTx.del },
+      mattermost: { post: mmFeedTx.post, edit: mmFeedTx.edit, del: mmFeedTx.del },
     };
-    const feedFor = (source: MessageSource) =>
-      egressTarget(source) === "telegram" ? feedTx.telegram : feedTx.discord;
+    const feedFor = (source: MessageSource) => {
+      const t = egressTarget(source);
+      return t === "telegram" ? feedTx.telegram : t === "mattermost" ? feedTx.mattermost : feedTx.discord;
+    };
     const feedMsg = new Map<string, { id: string; source: MessageSource }>();
     // #67: per-chat serialization + generation guard for the feed.
     //  - inFlight: a watcher tick that fires while the previous post/edit is
@@ -1153,8 +1177,10 @@ export async function start(args: string[] = []) {
           return pane ? parsePaneStatus(pane) : null;
         },
         postActivity: (t) => void feedStatus(chatId, t, source),
-        // Telegram editMessageText is flood-limited tighter than Discord → poll slower.
-        pollMs: egressTarget(source) === "telegram" ? 5000 : 3000,
+        // Telegram editMessageText is flood-limited tighter than Discord → poll
+        // slower. Mattermost's PUT /posts is self-hosted but every edit
+        // broadcasts to every websocket client in the channel, so keep it slow too.
+        pollMs: egressTarget(source) === "discord" ? 3000 : 5000,
       }));
     }
     // 2026-08-23 (#browser-pool): Claude Code asks "Is this a project you
@@ -1319,8 +1345,11 @@ export async function start(args: string[] = []) {
         const chatId = latestChatFor(inboxDb, sk);
         if (!chatId) return;
         const src = latestChatSource(inboxDb, sk, chatId);
-        if (egressTarget(src) === "telegram") {
+        const t = egressTarget(src);
+        if (t === "telegram") {
           if (telegramSend) void telegramSend(Number(chatId), text).catch(() => {});
+        } else if (t === "mattermost") {
+          void brokerMattermostReply(sk, chatId, text).catch(() => {});
         } else if (discordSendToChannel) {
           void discordSendToChannel(chatId, text).catch(() => {});
         }
@@ -1342,10 +1371,13 @@ export async function start(args: string[] = []) {
           return;
         }
         const src = latestChatSource(inboxDb, sk, chatId);
+        const wt = egressTarget(src);
         const enabled =
-          egressTarget(src) === "telegram"
+          wt === "telegram"
             ? currentSettings.telegram.workingIndicator !== false
-            : currentSettings.discord.workingIndicator !== false;
+            : wt === "mattermost"
+              ? currentSettings.mattermost?.workingIndicator !== false
+              : currentSettings.discord.workingIndicator !== false;
         if (!enabled) return;
         // A live activity feed (streamChannels) already shows richer status —
         // don't fight it for the same chat's feed message slot.
@@ -1365,8 +1397,13 @@ export async function start(args: string[] = []) {
           `⚠️ ${promptText}\n` +
           options.map((o, i) => `${i + 1}. ${o.label}`).join("\n") +
           "\n— 答我會打返落去 / reply to answer";
-        if (egressTarget(src) === "telegram") {
+        const pt = egressTarget(src);
+        if (pt === "telegram") {
           if (telegramSend) void telegramSend(Number(chatId), textForm).catch(() => {});
+        } else if (pt === "mattermost") {
+          // No interactive buttons wired for Mattermost yet, so the text form is
+          // the only surface — same reason the Telegram branch uses it (#72).
+          void brokerMattermostReply(sk, chatId, textForm).catch(() => {});
         } else if (discordPostButtons) {
           void discordPostButtons(chatId, sk, promptText, options, armedAt).catch(() => {
             if (discordSendToChannel) void discordSendToChannel(chatId, textForm).catch(() => {});
@@ -1414,8 +1451,11 @@ export async function start(args: string[] = []) {
           // came from — mirrors how onProgress branches. A Telegram-origin workflow
           // must edit its TG status line, not POST to discord.com with a TG chat id.
           const wfSource = latestChatSource(inboxDb, wfSessionKey, cid);
-          if (egressTarget(wfSource) === "telegram") {
+          const wfTarget = egressTarget(wfSource);
+          if (wfTarget === "telegram") {
             void brokerTelegramProgress(wfSessionKey, cid, text).catch(() => {});
+          } else if (wfTarget === "mattermost") {
+            void brokerMattermostProgress(wfSessionKey, cid, text).catch(() => {});
           } else {
             void brokerProgress(wfSessionKey, cid, text).catch(() => {});
           }
@@ -1500,10 +1540,18 @@ export async function start(args: string[] = []) {
         // capture-pane-polling forever and its stale feed message never cleared.
         // disarmFeed/feedClear are source-aware via feedMsg's stored source.
         if (plan.teardown) disarmFeed(chatId);
-        if (egressTarget(source) === "telegram") {
+        const replyTarget = egressTarget(source);
+        if (replyTarget === "telegram") {
           if (plan.teardown) clearTelegramStatus(chatId);
           try {
             if (send) await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
+          } finally {
+            if (plan.teardown) stopTyping(chatId);
+          }
+        } else if (replyTarget === "mattermost") {
+          if (plan.teardown) clearMattermostStatus(chatId);
+          try {
+            if (send) await brokerMattermostReply(sessionKey, chatId, text, replyTo, files);
           } finally {
             if (plan.teardown) stopTyping(chatId);
           }
@@ -1584,8 +1632,11 @@ export async function start(args: string[] = []) {
         // un-finalized turn, so this turn's first progress call posts a FRESH
         // message at the bottom instead of editing one far up-thread (#34).
         const source = latestChatSource(inboxDb, sessionKey, chatId);
-        if (egressTarget(source) === "telegram") {
+        const inTarget = egressTarget(source);
+        if (inTarget === "telegram") {
           clearTelegramStatus(chatId);
+        } else if (inTarget === "mattermost") {
+          clearMattermostStatus(chatId);
         } else {
           clearBrokerStatus(chatId);
         }
@@ -1599,8 +1650,12 @@ export async function start(args: string[] = []) {
         // Same source split as onReply: a Telegram chat's status line is edited
         // in place by brokerTelegramProgress; Discord keeps its existing path.
         const source = latestChatSource(inboxDb, sessionKey, chatId);
-        if (egressTarget(source) === "telegram") {
+        const pgTarget = egressTarget(source);
+        if (pgTarget === "telegram") {
           return brokerTelegramProgress(sessionKey, chatId, text);
+        }
+        if (pgTarget === "mattermost") {
+          return brokerMattermostProgress(sessionKey, chatId, text);
         }
         return brokerProgress(sessionKey, chatId, text);
       },
@@ -1835,6 +1890,51 @@ export async function start(args: string[] = []) {
             });
           });
         }
+      }
+    }
+
+    // --- Mattermost inbound gateway (broker-only, 2026/09) ---
+    // Same shape as Telegram above: fired-and-forget (the websocket loop never
+    // returns), gated on a non-empty token, and holding a token-scoped lock so a
+    // second daemon cannot double-serve the same bot. Unlike Telegram there is
+    // no metered legacy path to strangle — Mattermost was broker-only from day
+    // one. `discordChannelDirectories` is passed purely as the channel-vs-thread
+    // discriminator when decoding a mirrored lane's `purpose` marker, so a
+    // Mattermost channel answers in the SAME lane as its mirrored Discord thread.
+    {
+      const mm = currentSettings.mattermost;
+      if (mm?.token && mm.baseUrl) {
+        const mmLockPath = gatewayLockFile(mm.token);
+        const mmClaim = claimGatewayLock({ path: mmLockPath, selfPid: process.pid });
+        if (!mmClaim.ok) {
+          console.error(
+            `[${ts()}] [broker] [FATAL-SUPPRESSED] Mattermost gateway already served by live daemon pid ${mmClaim.heldBy} (token lock ${mmLockPath}) — NOT opening a second websocket (would double-answer every post). Staying up without Mattermost.`,
+          );
+        } else {
+          mattermostGatewayLockPath = mmLockPath;
+          const { startMattermostGateway } = await import("./mattermost");
+          console.log(`[${ts()}] [broker] starting Mattermost inbound gateway`);
+          void startMattermostGateway(
+            {
+              baseUrl: mm.baseUrl,
+              token: mm.token,
+              allowedUserIds: mm.allowedUserIds,
+              userLanes: mm.userLanes,
+              channelDirectories: mm.channelDirectories ?? {},
+              teamDirectories: mm.teamDirectories ?? {},
+              laneTeamIds: mm.laneTeamIds ?? [],
+              respondToAllChannelMessages: mm.respondToAllChannelMessages === true,
+              channelRespondToAll: mm.channelRespondToAll ?? {},
+              discordChannelDirectories: currentSettings.discord.channelDirectories ?? {},
+            },
+            (sessionKey, content, meta) => ipc.sendInbound(sessionKey, content, meta),
+            inboxDb,
+          ).catch((err) => {
+            console.error(`[${ts()}] [broker] Mattermost gateway exited: ${String(err)}`);
+          });
+        }
+      } else {
+        console.log("  Mattermost: not configured");
       }
     }
 

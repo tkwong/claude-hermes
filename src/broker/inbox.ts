@@ -51,7 +51,7 @@ export interface InboxRow {
   answeredAt: number | null;
 }
 
-export type MessageSource = "discord" | "telegram";
+export type MessageSource = "discord" | "telegram" | "mattermost";
 
 export interface InboxMeta {
   chat_id: string;
@@ -79,7 +79,9 @@ export interface InboxMeta {
 
 /** Read an InboxMeta's source, defaulting a legacy (sourceless) row to discord. */
 export function metaSource(meta: { source?: MessageSource } | null | undefined): MessageSource {
-  return meta?.source === "telegram" ? "telegram" : "discord";
+  if (meta?.source === "telegram") return "telegram";
+  if (meta?.source === "mattermost") return "mattermost";
+  return "discord";
 }
 
 /**
