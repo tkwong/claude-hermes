@@ -107,8 +107,22 @@ export function getBrokerIpc(): BrokerIpc | null {
 // down via provider claude", which matched nothing — so the configured fallback
 // model never fired on the exact outage it exists for. Alternatives are kept
 // error-shaped (not a bare \b429\b) so ordinary transcript text can't trip them.
+//
+// Widened again 2026-09-19 for the SAME failure in cliproxy's OTHER wording. A
+// credential that is drained or expired (not merely cooling down) leaves the
+// proxy with nothing to route to, and it answers
+// "API Error: 503 auth_unavailable: no auth available (providers=claude,...)".
+// None of the 429 alternatives above match that, so the 2026-09-18 stall kept
+// retrying the dead primary instead of hopping to settings.fallback.model.
+// Deliberately NOT a bare /503/: the discord/telegram/mattermost egress paths
+// already carry 503 in their RETRYABLE_STATUS, and Envoy's generic "503 Service
+// Unavailable upstream connect error" appears in our own daemon.log — matching
+// that shape would drag a lane onto the fallback model over a chat-transport
+// hiccup. Anchored instead on cliproxy's own tokens, plus "API Error: 503" at
+// line start only (the CLI's error envelope), so prose that merely discusses a
+// 503 cannot trip it.
 const RATE_LIMIT_PATTERN =
-  /you.ve hit your limit|out of extra usage|are cooling down|request rejected \(429\)|rate[_ -]?limit(?:_error|ed)?\b|overloaded_error|overloaded errors?\b|api is at capacity|too many requests|quota (?:exceeded|exhausted)/i;
+  /you.ve hit your limit|out of extra usage|are cooling down|request rejected \(429\)|rate[_ -]?limit(?:_error|ed)?\b|overloaded_error|overloaded errors?\b|api is at capacity|too many requests|quota (?:exceeded|exhausted)|(?:^|[\n\r])\s*api error:\s*503\b|\b503\s+auth_unavailable\b|auth_unavailable:\s*no auth available/i;
 
 // Serial queue — prevents concurrent --resume on the same session
 // Global queue for non-thread messages (backward compatible)

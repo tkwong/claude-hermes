@@ -36,6 +36,49 @@ describe("extractRateLimitMessage", () => {
     expect(extractRateLimitMessage("", "Request rejected (429)")).not.toBeNull();
   });
 
+  /**
+   * 2026-09-18: the same hole, one wording later. A drained/expired credential
+   * makes cliproxy answer 503 `auth_unavailable` instead of the 429 above, so
+   * the metered path retried the dead primary instead of using fallback.model.
+   */
+  test("detects the cliproxy 503 raised by a drained credential", () => {
+    expect(
+      detected("API Error: 503 auth_unavailable: no auth available (providers=claude,codex)")
+    ).toBe(true);
+  });
+
+  test("detects that 503 when it arrives embedded in the JSON envelope", () => {
+    expect(
+      detected(
+        '{"type":"result","is_error":true,"result":"API Error: 503 auth_unavailable: no auth available (providers=claude)"}'
+      )
+    ).toBe(true);
+    expect(
+      extractRateLimitMessage("", "API Error: 503 auth_unavailable: no auth available")
+    ).not.toBeNull();
+  });
+
+  /**
+   * The reason this is anchored on cliproxy's tokens and not a bare /503/:
+   * discord-api.ts / telegram-egress.ts / mattermost-egress.ts all treat 503 as
+   * a retryable transport status, and Envoy's generic wording shows up verbatim
+   * in daemon.log. Matching it would move a lane onto the fallback model over a
+   * chat-transport hiccup.
+   */
+  test("does NOT fire on a transport-level 503", () => {
+    expect(
+      detected(
+        "Discord API GET /guilds/123/threads/active: 503 Service Unavailable upstream connect error or disconnect/reset before headers"
+      )
+    ).toBe(false);
+    expect(detected("503 Service Unavailable no healthy upstream")).toBe(false);
+  });
+
+  test("does NOT fire on prose that merely discusses a 503", () => {
+    expect(detected("Earlier today cliproxy returned a 503 and we alerted on it")).toBe(false);
+    expect(detected("The run took 503 ms and the auth check passed")).toBe(false);
+  });
+
   test("does NOT fire on ordinary output that merely mentions numbers or limits", () => {
     expect(detected("Processed 429 records in 3.2s")).toBe(false);
     expect(detected("The rate of change is limited by the disk")).toBe(false);
