@@ -42,9 +42,9 @@ describe("extractRateLimitMessage", () => {
    * the metered path retried the dead primary instead of using fallback.model.
    */
   test("detects the cliproxy 503 raised by a drained credential", () => {
-    expect(
-      detected("API Error: 503 auth_unavailable: no auth available (providers=claude,codex)")
-    ).toBe(true);
+    expect(detected("API Error: 503 auth_unavailable: no auth available (providers=claude,codex)")).toBe(
+      true
+    );
   });
 
   test("detects that 503 when it arrives embedded in the JSON envelope", () => {
@@ -53,9 +53,7 @@ describe("extractRateLimitMessage", () => {
         '{"type":"result","is_error":true,"result":"API Error: 503 auth_unavailable: no auth available (providers=claude)"}'
       )
     ).toBe(true);
-    expect(
-      extractRateLimitMessage("", "API Error: 503 auth_unavailable: no auth available")
-    ).not.toBeNull();
+    expect(extractRateLimitMessage("", "API Error: 503 auth_unavailable: no auth available")).not.toBeNull();
   });
 
   /**
