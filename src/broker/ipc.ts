@@ -28,7 +28,7 @@
 
 import { createServer, type Server, Socket } from "node:net";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -1665,6 +1665,40 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   // fresh on every boot so a stale copy cannot authenticate against a new daemon.
   writeFileSync(producerTokenFile(sockPath), producerToken, { mode: 0o600 });
 
+  /**
+   * Keep that credential file alive for as long as the daemon is.
+   *
+   * Writing it once at boot is not enough: the socket dir lives under
+   * `/var/folders/.../T` on macOS, and that tree is swept by the system temp
+   * reaper, which judges by ACCESS time. The socket survives (it is held open);
+   * the token file is written once and then never read on a daemon where no
+   * producer happens to connect, so its atime stays frozen at boot and it is
+   * eventually deleted underneath us. Observed 2026-09-21: a daemon up since
+   * 09-19 had `broker.sock` plus both boot-written sidecar files intact, no
+   * `producer.token`, and a socket-dir mtime of that morning — i.e. removed
+   * after boot, not never written.
+   *
+   * The failure is silent and total: every producer inbound (voice gateway,
+   * out-of-band lane pokes) fails `verifyProducerToken` and the only trace is
+   * one `inbound rejected: bad producer token` line. So touch it on each
+   * heartbeat — cheap, idempotent — and rewrite it if it has already gone, so
+   * the in-memory token stays the one on disk.
+   */
+  function refreshProducerToken(): void {
+    const path = producerTokenFile(sockPath);
+    try {
+      if (existsSync(path)) {
+        const stamp = new Date();
+        utimesSync(path, stamp, stamp);
+      } else {
+        writeFileSync(path, producerToken, { mode: 0o600 });
+        logErr(`producer token file was missing; rewrote ${path}`);
+      }
+    } catch (e) {
+      logErr(`refreshProducerToken failed: ${String(e)}`);
+    }
+  }
+
   // ---- heartbeat loop: ping all bound lanes; recycle wedged ones ----
   // Liveness is judged by ELAPSED TIME since the last pong, not a counter that
   // is incremented before any ping is sent. Time-based liveness is immune to
@@ -1682,6 +1716,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   let suspendGraceUntil = 0;
   const heartbeat = setInterval(() => {
     const beatNow = now();
+    refreshProducerToken();
     // Suspend grace: a beat that arrives far later than the cadence means the
     // MACHINE slept — every lane's pong timestamp is frozen, not evidence of a
     // wedge. Open a reconnect window and judge after it passes (2026-06-12
