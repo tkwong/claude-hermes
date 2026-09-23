@@ -931,6 +931,7 @@ export async function start(args: string[] = []) {
     const { watchTranscriptActivity, parsePaneStatus } = await import("../broker/transcript-activity");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
     const { countEnabledSchedules, fireDueSchedules } = await import("../broker/schedules");
+    const { fireDueDeadlines } = await import("../broker/subscriptions");
     const {
       brokerReply,
       brokerCreateThread,
@@ -1967,6 +1968,17 @@ export async function start(args: string[] = []) {
         Date.now(),
         (m) => console.log(`[${ts()}] ${m}`),
       ).catch((e) => console.error(`[${ts()}] [broker] schedule sweep failed: ${String(e)}`));
+      // Watch deadlines ride the same tick (spec 2026-09-23). A watch is fired
+      // by an out-of-process watcher, so its deadline is the ONLY thing that
+      // guarantees a lane which dropped its daily poll still gets woken —
+      // separate catch so a deadline failure can never take the sweep down with
+      // it, and vice versa.
+      void fireDueDeadlines(
+        inboxDb,
+        (sk, content, meta) => ipc.sendInbound(sk, content, meta),
+        Date.now(),
+        (m) => console.log(`[${ts()}] ${m}`),
+      ).catch((e) => console.error(`[${ts()}] [broker] watch deadline sweep failed: ${String(e)}`));
     };
     const scheduleTimer = setInterval(runScheduleSweep, SCHEDULE_SWEEP_MS);
     scheduleTimer.unref?.();

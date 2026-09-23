@@ -37,6 +37,16 @@ import type { InboxMeta, InboxRow } from "./inbox";
 import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markCompleted, validateCompletionScope, metaSource, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 import { mirrorMessage } from "../state/message-mirror";
 import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
+import {
+  cancelSubscription,
+  createSubscription,
+  describeMatch,
+  isSubscriptionKind,
+  listSubscriptions,
+  normaliseEmailMatch,
+  resolveDeadline,
+  SUBSCRIPTION_KINDS,
+} from "./subscriptions";
 
 /**
  * Credential file for inbound producers that are not lanes — currently the voice
@@ -729,6 +739,10 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       replayCount: rows.length,
       completionScope: "exact-v1",
       scheduleCreationVersion: 1,
+      // Watch support (event subscriptions). Absent on an older broker, which
+      // lets the shim fail a watch_task fast instead of hanging on an ack that
+      // is never coming.
+      watchVersion: 1,
     });
     for (const row of rows) {
       deliverRow(conn, sessionKey, row, { replayed: true });
@@ -1435,6 +1449,163 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     }
   }
 
+  // ---- event subscriptions (spec 2026-09-23): watch_task / list_watches /
+  // cancel_watch ----
+  // Same auth model and ownership route as the schedule handlers above. The
+  // difference that matters: a watch is fired by an out-of-process WATCHER, so
+  // creation must never succeed in a shape that can only ever time out — the
+  // kind is checked against the kinds that have a watcher, and the match
+  // predicate is validated here rather than at match time, where a typo would
+  // surface as silence.
+
+  function handleWatchTask(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`watch_task from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    if (rpcId === null) {
+      logErr(`watch_task from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    const fail = (error: string) => safeWrite(c, { type: "watch_task_ack", sessionKey, rpcId, ok: false, error });
+
+    const kind = asString(msg.kind) ?? "";
+    if (!isSubscriptionKind(kind)) {
+      fail(`unsupported watch kind "${kind}" (supported: ${SUBSCRIPTION_KINDS.join(", ")})`);
+      return;
+    }
+    const prompt = (asString(msg.prompt) ?? "").trim();
+    if (!prompt) {
+      fail("prompt required");
+      return;
+    }
+    const matched = normaliseEmailMatch(msg.match);
+    if ("error" in matched) {
+      fail(matched.error);
+      return;
+    }
+    const requested = parseExpiresAt(msg.deadline);
+    if (requested === undefined) {
+      fail("deadline must be epoch milliseconds or an ISO date string");
+      return;
+    }
+    const deadline = resolveDeadline(requested, now());
+    if ("error" in deadline) {
+      fail(deadline.error);
+      return;
+    }
+    try {
+      const route = latestRouteFor(db, sessionKey);
+      if (!route) {
+        fail("no chat ownership for this lane yet");
+        return;
+      }
+      const row = createSubscription(
+        db,
+        {
+          sessionKey,
+          chatId: route.chatId,
+          source: route.source,
+          cwd: route.cwd,
+          kind,
+          match: matched.match,
+          prompt,
+          note: asString(msg.note),
+          deadlineAt: deadline.at,
+          creationKey: msg.creation_key as string | undefined,
+        },
+        now(),
+      );
+      safeWrite(c, {
+        type: "watch_task_ack",
+        sessionKey,
+        rpcId,
+        ok: true,
+        id: row.id,
+        deadlineAt: row.deadlineAt,
+        match: describeMatch(row.match),
+      });
+    } catch (e) {
+      const error = e instanceof Error ? e.message : `watch_task failed: ${String(e)}`;
+      logErr(`watch_task for ${sessionKey} failed: ${String(e)}`);
+      fail(error);
+    }
+  }
+
+  function handleListWatches(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`list_watches from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    if (rpcId === null) {
+      logErr(`list_watches from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    try {
+      const watches = listSubscriptions(db, sessionKey).map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        match: describeMatch(s.match),
+        prompt: s.prompt,
+        note: s.note,
+        createdAt: s.createdAt,
+        deadlineAt: s.deadlineAt,
+      }));
+      safeWrite(c, { type: "list_watches_ack", sessionKey, rpcId, ok: true, watches });
+    } catch (e) {
+      logErr(`list_watches for ${sessionKey} failed: ${String(e)}`);
+      safeWrite(c, {
+        type: "list_watches_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: `list_watches failed: ${String(e)}`,
+      });
+    }
+  }
+
+  function handleCancelWatch(c: Conn, msg: Record<string, unknown>): void {
+    if (c.sessionKey === null) {
+      logErr(`cancel_watch from unauthenticated socket (no hello); dropping`);
+      return;
+    }
+    const sessionKey = c.sessionKey;
+    const rpcId = asString(msg.rpcId);
+    if (rpcId === null) {
+      logErr(`cancel_watch from ${sessionKey} missing rpcId; dropping`);
+      return;
+    }
+    const id = asNumber(msg.id);
+    if (id === null) {
+      safeWrite(c, { type: "cancel_watch_ack", sessionKey, rpcId, ok: false, error: "id required" });
+      return;
+    }
+    try {
+      // Owner-scoped, and only over OPEN rows: an already-fired watch reads as
+      // not-found, so cancelling one is never mistaken for preventing its wake.
+      const ok = cancelSubscription(db, sessionKey, id);
+      safeWrite(
+        c,
+        ok
+          ? { type: "cancel_watch_ack", sessionKey, rpcId, ok: true }
+          : { type: "cancel_watch_ack", sessionKey, rpcId, ok: false, error: `watch ${id} not found (or not yours)` },
+      );
+    } catch (e) {
+      logErr(`cancel_watch for ${sessionKey} failed: ${String(e)}`);
+      safeWrite(c, {
+        type: "cancel_watch_ack",
+        sessionKey,
+        rpcId,
+        ok: false,
+        error: `cancel_watch failed: ${String(e)}`,
+      });
+    }
+  }
+
   // ---- pong: heartbeat liveness ----
   function handlePong(c: Conn, msg: Record<string, unknown>): void {
     void msg;
@@ -1575,6 +1746,18 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
             case "cancel_schedule":
               // Owner-scoped delete; synchronous (error acks ok:false).
               handleCancelSchedule(conn, msg);
+              break;
+            case "watch_task":
+              // Durable one-shot watch create (inbox DB write); synchronous store call.
+              handleWatchTask(conn, msg);
+              break;
+            case "list_watches":
+              // Read-only own-rows view; synchronous (error acks ok:false).
+              handleListWatches(conn, msg);
+              break;
+            case "cancel_watch":
+              // Owner-scoped delete over OPEN rows only; synchronous (error acks ok:false).
+              handleCancelWatch(conn, msg);
               break;
             case "pong":
               handlePong(conn, msg);

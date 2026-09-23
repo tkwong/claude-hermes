@@ -351,6 +351,99 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
+    {
+      name: "watch_task",
+      // Load-bearing like schedule_task's: this is the only thing that steers a
+      // lane away from "register a daily check and hope", which is what waiting
+      // for an email currently degrades into.
+      description:
+        "Wait for something to ARRIVE, event-driven, instead of polling for it. When this lane " +
+        "is blocked on an inbound item — a reply to an email you sent, a confirmation from an " +
+        "agent/accountant/supplier, a document someone owes you — register the wait HERE rather " +
+        "than registering a daily schedule_task to go and re-check. The broker wakes you within " +
+        "seconds of the item landing, by injecting `prompt` into this chat as a new message. " +
+        "ONE-SHOT: it fires once and is then spent; if you still need to wait afterwards, " +
+        "register a new one. A `deadline` is ALWAYS set (default 72h, max 90 days) and fires the " +
+        "same prompt with an explicit 'nothing arrived' marker — so the worst case is a single " +
+        "late check, never silence. Use schedule_task instead for genuinely recurring duties " +
+        "(digests, sweeps, 'every hour check X'). Check list_watches first to avoid duplicates; " +
+        "cancel with cancel_watch. ALWAYS pass creation_key — a stable descriptive key, reused " +
+        "unchanged after a timeout or retry, so the same wait is never registered twice.",
+      inputSchema: {
+        type: "object",
+        required: ["kind", "match", "prompt"],
+        properties: {
+          kind: {
+            type: "string",
+            enum: ["email"],
+            description: "What to watch. Only kinds with a live watcher are accepted.",
+          },
+          match: {
+            type: "object",
+            description:
+              "Which arrivals count. At least one of from / subject / thread_id is required " +
+              "(account alone would match every message). from and subject are " +
+              "case-insensitive substring matches; thread_id is exact.",
+            properties: {
+              account: {
+                type: "string",
+                description: "Mailbox to watch, e.g. benjamin@huskydata.com. Omit to watch all of them.",
+              },
+              from: { type: "string", description: "Sender substring, e.g. vodich.com" },
+              subject: { type: "string", description: "Subject substring, e.g. AGM" },
+              thread_id: { type: "string", description: "Exact provider thread id — the tightest match" },
+            },
+          },
+          prompt: {
+            type: "string",
+            description:
+              "The task text injected into this chat when it fires — write it as an instruction " +
+              "to your future self (it arrives with no other context), and make it correct for " +
+              "BOTH outcomes: the item arrived, or the deadline passed with nothing.",
+          },
+          deadline: {
+            type: "string",
+            description:
+              "When to give up and wake anyway (ISO date or epoch ms). Default 72h from now, " +
+              "min 60s, max 90 days.",
+          },
+          note: { type: "string", description: "Optional free-text note for list_watches" },
+          creation_key: {
+            type: "string",
+            minLength: 1,
+            maxLength: 256,
+            description:
+              "Stable lane-scoped identity for this wait; reuse it across retries and replay so " +
+              "the same watch is never registered twice. New key only for a genuinely distinct wait.",
+          },
+        },
+      },
+    },
+    {
+      name: "list_watches",
+      description:
+        "List YOUR OWN open (not yet fired) event watches — id, kind, what it matches, prompt, " +
+        "deadline. Call it before watch_task to avoid duplicates, or to find the id to cancel. " +
+        "Other lanes' watches are never visible. No arguments needed.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
+    {
+      name: "cancel_watch",
+      description:
+        "Cancel one of YOUR OWN open event watches by id (from list_watches or the watch_task " +
+        "result). Only the owning session can cancel its watches; an already-fired watch reads " +
+        "as not found.",
+      inputSchema: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "number", description: "Watch id to cancel" },
+        },
+      },
+    },
   ],
 }));
 
@@ -434,6 +527,81 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return { isError: true, content: [{ type: "text", text: ack.error ?? "cancel_schedule failed" }] };
     }
     return { content: [{ type: "text", text: `schedule #${a.id} cancelled` }] };
+  }
+  if (req.params.name === "watch_task") {
+    const a = req.params.arguments as {
+      kind: string;
+      match: Record<string, unknown>;
+      prompt: string;
+      deadline?: string | number;
+      note?: string;
+      creation_key?: string;
+    };
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "watch_task requires broker mode" }] };
+    }
+    const prompt = (a.prompt ?? "").trim();
+    if (!a.kind || !prompt) {
+      return { isError: true, content: [{ type: "text", text: "kind and prompt are required" }] };
+    }
+    if (!a.match || typeof a.match !== "object" || Array.isArray(a.match)) {
+      return { isError: true, content: [{ type: "text", text: "match must be an object" }] };
+    }
+    // Same contract as schedule_task: a SUPPLIED key must be well-formed, a
+    // missing one is accepted and warned about rather than costing the lane its
+    // watch during a version skew.
+    if (a.creation_key !== undefined && (typeof a.creation_key !== "string" || !a.creation_key.trim() || a.creation_key.length > 256)) {
+      return { isError: true, content: [{ type: "text", text: "creation_key must be a stable nonblank string of at most 256 characters; reuse it on retries and replay" }] };
+    }
+    if (a.creation_key === undefined) {
+      process.stderr.write(`[shim ${SESSION_KEY}] watch_task called without creation_key; creation is UNGUARDED against retry/replay duplicates\n`);
+    }
+    const ack = await rpcWatchTask({
+      kind: a.kind,
+      match: a.match,
+      prompt,
+      deadline: a.deadline,
+      note: a.note,
+      creation_key: a.creation_key,
+    });
+    if (!ack.ok || ack.id === undefined) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "watch_task failed" }] };
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `watch #${ack.id} armed (${a.kind}: ${ack.match ?? "?"}) — fires as soon as it arrives, ` +
+            `or at the deadline ${ack.deadlineAt !== undefined ? new Date(ack.deadlineAt).toISOString() : "unknown"} if nothing does. ` +
+            "One-shot: it is spent once it fires. Cancel with cancel_watch.",
+        },
+      ],
+    };
+  }
+  if (req.params.name === "list_watches") {
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "list_watches requires broker mode" }] };
+    }
+    const ack = await rpcListWatches();
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "list_watches failed" }] };
+    }
+    return { content: [{ type: "text", text: renderWatches(ack.watches ?? []) }] };
+  }
+  if (req.params.name === "cancel_watch") {
+    const a = req.params.arguments as { id: number };
+    if (!BROKER_MODE) {
+      return { isError: true, content: [{ type: "text", text: "cancel_watch requires broker mode" }] };
+    }
+    if (typeof a.id !== "number" || !Number.isFinite(a.id)) {
+      return { isError: true, content: [{ type: "text", text: "id (number) is required" }] };
+    }
+    const ack = await rpcCancelWatch({ id: a.id });
+    if (!ack.ok) {
+      return { isError: true, content: [{ type: "text", text: ack.error ?? "cancel_watch failed" }] };
+    }
+    return { content: [{ type: "text", text: `watch #${a.id} cancelled` }] };
   }
   if (req.params.name === "workflow_watch") {
     const a = req.params.arguments as { run_dir: string; chat_id: string; label?: string };
@@ -860,6 +1028,37 @@ interface CancelScheduleAck {
 }
 const pendingCancelSchedule = new Map<string, (ack: CancelScheduleAck) => void>();
 
+interface WatchTaskAck {
+  ok: boolean;
+  id?: number;
+  deadlineAt?: number;
+  match?: string;
+  error?: string;
+}
+const pendingWatchTask = new Map<string, (ack: WatchTaskAck) => void>();
+
+interface WatchInfo {
+  id: number;
+  kind: string;
+  match: string;
+  prompt: string;
+  note: string | null;
+  createdAt: number;
+  deadlineAt: number;
+}
+interface ListWatchesAck {
+  ok: boolean;
+  watches?: WatchInfo[];
+  error?: string;
+}
+const pendingListWatches = new Map<string, (ack: ListWatchesAck) => void>();
+
+interface CancelWatchAck {
+  ok: boolean;
+  error?: string;
+}
+const pendingCancelWatch = new Map<string, (ack: CancelWatchAck) => void>();
+
 /**
  * Render history rows as readable tool-result text, oldest-first (the broker
  * returns them oldest-first for chronological reading). One line per message:
@@ -910,6 +1109,25 @@ function renderSchedules(schedules: ScheduleInfo[]): string {
       const last = s.lastFiredAt === null ? "never fired" : `last fired ${new Date(s.lastFiredAt).toISOString()}`;
       const expiry = s.expiresAt === null ? "" : ` · expires ${new Date(s.expiresAt).toISOString()}`;
       return `- #${s.id} ${s.spec} [${s.enabled ? "on" : "off"}] · next ${new Date(s.nextFireAt).toISOString()} · ${last}${expiry} · "${head}"`;
+    })
+    .join("\n");
+}
+
+/**
+ * Render open watch rows as readable tool-result text, one per line. Deadline as
+ * ISO so the lane can reason about it; the prompt is truncated to keep the
+ * result scannable. An explicit "none" marker keeps a blank result from reading
+ * as an error.
+ */
+function renderWatches(watches: WatchInfo[]): string {
+  if (!watches || watches.length === 0) {
+    return "no open watches for this session";
+  }
+  return watches
+    .map((w) => {
+      const head = w.prompt.length > 80 ? `${w.prompt.slice(0, 77)}...` : w.prompt;
+      const note = w.note ? ` · ${w.note}` : "";
+      return `- #${w.id} ${w.kind} ${w.match} · deadline ${new Date(w.deadlineAt).toISOString()}${note} · "${head}"`;
     })
     .join("\n");
 }
@@ -1236,11 +1454,96 @@ function rpcCancelSchedule(args: { id: number }): Promise<CancelScheduleAck> {
   });
 }
 
+let watchVersion: unknown;
+
+function rpcWatchTask(args: {
+  kind: string;
+  match: Record<string, unknown>;
+  prompt: string;
+  deadline?: string | number;
+  note?: string;
+  creation_key?: string;
+}): Promise<WatchTaskAck> {
+  // Unlike schedule_task, refuse outright on version skew: an older broker logs
+  // watch_task as an unknown frame and never acks, so proceeding would hang the
+  // turn for the full ack timeout and then fail anyway — with the lane having
+  // meanwhile believed it was covered.
+  if (watchVersion !== 1) {
+    return Promise.resolve({
+      ok: false,
+      error: "this broker has no watch support; use schedule_task for a periodic check instead",
+    });
+  }
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<WatchTaskAck>((resolve) => {
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingWatchTask, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    writeFrame({
+      type: "watch_task",
+      sessionKey: SESSION_KEY,
+      rpcId,
+      kind: args.kind,
+      match: args.match,
+      prompt: args.prompt,
+      deadline: args.deadline,
+      note: args.note,
+      creation_key: args.creation_key,
+    });
+  });
+}
+
+function rpcListWatches(): Promise<ListWatchesAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<ListWatchesAck>((resolve) => {
+    if (watchVersion !== 1) {
+      resolve({ ok: false, error: "this broker has no watch support" });
+      return;
+    }
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingListWatches, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    // No scoping argument on purpose: the broker lists under the AUTHED
+    // sessionKey only (hello-bound), same model as list_schedules.
+    writeFrame({ type: "list_watches", sessionKey: SESSION_KEY, rpcId });
+  });
+}
+
+function rpcCancelWatch(args: { id: number }): Promise<CancelWatchAck> {
+  const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return new Promise<CancelWatchAck>((resolve) => {
+    if (watchVersion !== 1) {
+      resolve({ ok: false, error: "this broker has no watch support" });
+      return;
+    }
+    if (!sock || sock.destroyed) {
+      resolve({ ok: false, error: "broker socket not connected" });
+      return;
+    }
+    registerWithDeadline(pendingCancelWatch, rpcId, resolve, {
+      ok: false,
+      error: "broker ack timeout",
+    });
+    writeFrame({ type: "cancel_watch", sessionKey: SESSION_KEY, rpcId, id: args.id });
+  });
+}
+
 function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
       exactCompletionSupported = msg.completionScope === "exact-v1";
       scheduleCreationVersion = msg.scheduleCreationVersion;
+      watchVersion = msg.watchVersion;
       // Reset backoff ONLY after the broker has VERIFIED our token (hello_ack),
       // not on bare TCP connect. A shim holding a rotated/stale token connects
       // fine but is rejected at hello (socket destroyed); resetting on connect
@@ -1458,6 +1761,59 @@ function handleFrame(msg: Record<string, unknown>): void {
       }
       break;
     }
+    case "watch_task_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingWatchTask.get(rpcId);
+      if (resolve) {
+        pendingWatchTask.delete(rpcId);
+        resolve({
+          ok: msg.ok === true,
+          id: typeof msg.id === "number" ? msg.id : undefined,
+          deadlineAt: typeof msg.deadlineAt === "number" ? msg.deadlineAt : undefined,
+          match: typeof msg.match === "string" ? msg.match : undefined,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
+    case "list_watches_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingListWatches.get(rpcId);
+      if (resolve) {
+        pendingListWatches.delete(rpcId);
+        const watches = Array.isArray(msg.watches)
+          ? (msg.watches as unknown[])
+              .filter((w): w is Record<string, unknown> => !!w && typeof w === "object")
+              .map((w) => ({
+                id: typeof w.id === "number" ? w.id : 0,
+                kind: typeof w.kind === "string" ? w.kind : "",
+                match: typeof w.match === "string" ? w.match : "",
+                prompt: typeof w.prompt === "string" ? w.prompt : "",
+                note: typeof w.note === "string" ? w.note : null,
+                createdAt: typeof w.createdAt === "number" ? w.createdAt : 0,
+                deadlineAt: typeof w.deadlineAt === "number" ? w.deadlineAt : 0,
+              }))
+          : undefined;
+        resolve({
+          ok: msg.ok === true,
+          watches,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
+    case "cancel_watch_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingCancelWatch.get(rpcId);
+      if (resolve) {
+        pendingCancelWatch.delete(rpcId);
+        resolve({
+          ok: msg.ok === true,
+          error: typeof msg.error === "string" ? msg.error : undefined,
+        });
+      }
+      break;
+    }
     case "ping": {
       const ts = typeof msg.ts === "number" ? msg.ts : Date.now();
       writeFrame({ type: "pong", sessionKey: SESSION_KEY, ts });
@@ -1526,6 +1882,18 @@ function failAllPending(reason: string): void {
     pendingCancelSchedule.delete(rpcId);
     resolve({ ok: false, error: reason });
   }
+  for (const [rpcId, resolve] of pendingWatchTask) {
+    pendingWatchTask.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingListWatches) {
+    pendingListWatches.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
+  for (const [rpcId, resolve] of pendingCancelWatch) {
+    pendingCancelWatch.delete(rpcId);
+    resolve({ ok: false, error: reason });
+  }
 }
 
 function connectBroker(): void {
@@ -1560,6 +1928,7 @@ function connectBroker(): void {
     sock = null;
     exactCompletionSupported = false;
     scheduleCreationVersion = undefined;
+    watchVersion = undefined;
     failAllPending("broker socket closed");
     scheduleReconnect();
   });
