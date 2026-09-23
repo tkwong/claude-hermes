@@ -141,6 +141,10 @@ export interface UpstreamBlock {
   kind: UpstreamBlockKind;
   /** The matched pane line, trimmed — quoted back in the operator alert. */
   line: string;
+  /** cliproxy `model_cooldown` (2026-09-23): the model its 429 names, lower-cased.
+   *  Only ever set on a "rate-limit" block. The sweep hops the lane along
+   *  fallback.chain on it instead of holding — see modelHop in sessions.ts. */
+  cooldownModel?: string;
 }
 
 /** Tier 1 — distinctive full-sentence renderings. Claude Code prints these as
@@ -184,6 +188,26 @@ const BLOCK_FRAGMENTS: Array<[RegExp, UpstreamBlockKind]> = [
  *  "⎿ Error: overloaded_error", allowing for tmux box/bullet glyphs. */
 const ERROR_SHAPED = /^[\s⎿│┃>·✗✘×●⏺*+-]*(?:api\s+)?error\b/i;
 
+/** cliproxy rewrites its `model_cooldown` 429 into an Anthropic rate_limit_error,
+ *  so the code itself never reaches the CLI — only this sentence does. An 80-col
+ *  lane wraps it mid-sentence, hence matched on the block line joined with the
+ *  two lines under it. A wrap inside the model id matches nothing: that lane
+ *  just holds, as before. */
+const MODEL_COOLDOWN = /all credentials for model\s+(\S+)\s+are cooling down/i;
+
+function upstreamBlockAt(tail: string[], i: number, kind: UpstreamBlockKind): UpstreamBlock {
+  const block: UpstreamBlock = { kind, line: truncateSurrogateSafe(tail[i].trim(), 200) };
+  if (kind === "rate-limit") {
+    const joined = tail
+      .slice(i, i + 3)
+      .map((l) => l.trim())
+      .join(" ");
+    const m = MODEL_COOLDOWN.exec(joined);
+    if (m) block.cooldownModel = m[1].toLowerCase();
+  }
+  return block;
+}
+
 /**
  * Detect that a lane is blocked UPSTREAM (rate limit / quota / logged out)
  * rather than merely idle. Pure function over captured tmux pane text.
@@ -212,11 +236,11 @@ export function paneUpstreamBlock(paneText: string): UpstreamBlock | null {
   for (let i = tail.length - 1; i >= 0; i--) {
     const line = tail[i];
     for (const [re, kind] of BLOCK_SENTENCES) {
-      if (re.test(line)) return { kind, line: truncateSurrogateSafe(line.trim(), 200) };
+      if (re.test(line)) return upstreamBlockAt(tail, i, kind);
     }
     if (ERROR_SHAPED.test(line)) {
       for (const [re, kind] of BLOCK_FRAGMENTS) {
-        if (re.test(line)) return { kind, line: truncateSurrogateSafe(line.trim(), 200) };
+        if (re.test(line)) return upstreamBlockAt(tail, i, kind);
       }
       if (unknownLine === null) unknownLine = line;
     }

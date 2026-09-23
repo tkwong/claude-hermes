@@ -2190,6 +2190,185 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // --- model_cooldown hop along fallbackChain (2026-09-23) ------------------
+  // cliproxy latches every credential for ONE model ("All credentials for model
+  // X are cooling down") for as long as its reset_seconds says — hours, days —
+  // and Claude Code's own fallbackModel never switches on a rate-limit error. So
+  // the SLA sweep respawns the lane on the next fallbackChain entry instead of
+  // holding it. Same harness as the rate-limit hold test above, plus a chain.
+  const HOP_KEY = "workspace:hop";
+  const coolingPane = (model: string) =>
+    `  ⏺ working\n  ⎿  API Error: Request rejected (429) · All credentials for model ${model} are cooling down via provider claude\n❯ `;
+
+  function makeHopSup(pane: string) {
+    const lane = { clock: 9_000_000, pane, owed: 1 as number | null };
+    const txFrozen = lane.clock;
+    const alerts: string[] = [];
+    const statuses: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => lane.clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => lane.owed,
+      onAlert: (_sk, msg) => alerts.push(msg),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => lane.pane,
+      sendKeys: () => true,
+      claudeSessionExists: () => true, // a transcript on disk: every spawn --resume's it
+      model: "claude-opus-5",
+      fallbackChain: ["claude-sonnet-5", "gpt-6-sol"],
+    });
+    const start = async () => {
+      await sup.ensureSession(HOP_KEY, "/tmp/p");
+      sup.markPong(HOP_KEY);
+      await sup.sweep(); // baseline — the transcript was just touched
+    };
+    // One sweep past replySlaMs of silence, then the (respawned) lane's pong.
+    const breach = async () => {
+      lane.clock += 80_000;
+      await sup.sweep();
+      sup.markPong(HOP_KEY);
+    };
+    const spawns = () => calls.filter((c) => c.args[0] === "new-session").map((c) => c.args.join(" "));
+    const kills = () => calls.filter((c) => c.args[0] === "kill-session").length;
+    const hops = () => alerts.filter((a) => a.startsWith("lane hopped on model_cooldown")).length;
+    const holds = () => alerts.filter((a) => /blocked upstream \(rate-limit\)/.test(a)).length;
+    return { sup, lane, alerts, statuses, start, breach, spawns, kills, hops, holds };
+  }
+
+  test("model_cooldown hop: a lane whose own model is cooling respawns on the next chain entry, same session, one notice + one alert", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5"));
+    await h.start();
+    expect(h.spawns()).toHaveLength(1);
+    expect(h.spawns()[0]).toContain("--model claude-opus-5");
+    const killsBefore = h.kills();
+
+    await h.breach();
+    expect(h.kills() - killsBefore).toBe(1);
+    const [first, hopped] = h.spawns();
+    expect(h.spawns()).toHaveLength(2);
+    expect(hopped).toContain("--model claude-sonnet-5");
+    expect(hopped).not.toContain("--model claude-opus-5");
+    // The hop keeps the conversation: the same deterministic session, resumed.
+    const resumeArg = `--resume ${sessionUuidFor(HOP_KEY)}`;
+    expect(first).toContain(resumeArg);
+    expect(hopped).toContain(resumeArg);
+    expect(h.statuses.filter((t) => t.startsWith("🔀"))).toEqual([
+      "🔀 claude-opus-5 上游 cooling down（429），轉用 claude-sonnet-5 再試 / claude-opus-5 cooling down upstream — retrying on claude-sonnet-5",
+    ]);
+    expect(h.hops()).toBe(1);
+    expect(h.holds()).toBe(0); // hopped instead of holding
+    expect(h.statuses.filter((t) => t.includes("🚦"))).toHaveLength(0);
+    // Automated, like context-relief — its own bucket, never the operator's "manual".
+    expect(h.sup.recycleTally()).toEqual({ "model-hop": 1 });
+    expect(h.sup.get(HOP_KEY)?.modelHop).toEqual({
+      owedAt: 1,
+      model: "claude-sonnet-5",
+      left: ["claude-opus-5"],
+    });
+    await h.sup.shutdown();
+  });
+
+  test("model_cooldown hop: walks the chain through the decoy id, then an exhausted chain holds exactly as before", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5"));
+    await h.start();
+    const killsBefore = h.kills();
+    await h.breach(); // opus-5 cooling → claude-sonnet-5
+    h.lane.pane = coolingPane("claude-sonnet-5");
+    await h.breach(); // sonnet-5 cooling too → the foreign entry, via its decoy id
+    expect(h.kills() - killsBefore).toBe(2);
+    expect(h.spawns()[2]).toContain("--model claude-sonnet-4-6"); // modelOverrides rewrites it to gpt-6-sol
+    expect(h.statuses.filter((t) => t.startsWith("🔀"))[1]).toBe(
+      "🔀 claude-sonnet-5 上游 cooling down（429），轉用 gpt-6-sol 再試 / claude-sonnet-5 cooling down upstream — retrying on gpt-6-sol"
+    );
+    expect(h.sup.get(HOP_KEY)?.modelHop).toEqual({
+      owedAt: 1,
+      model: "claude-sonnet-4-6",
+      left: ["claude-opus-5", "claude-sonnet-5"],
+    });
+
+    // The proxy names the WIRE id once the override has rewritten it. Nothing is
+    // left past it, so this row gets the rate-limit hold, one alert, no recycle.
+    h.lane.pane = coolingPane("gpt-6-sol");
+    for (let i = 0; i < 4; i++) await h.breach();
+    expect(h.kills() - killsBefore).toBe(2);
+    expect(h.spawns()).toHaveLength(3);
+    expect(h.hops()).toBe(2);
+    expect(h.holds()).toBe(1);
+    expect(h.statuses.filter((t) => t.includes("🚦")).length).toBeGreaterThanOrEqual(1);
+    await h.sup.shutdown();
+  });
+
+  test("model_cooldown hop: a stale render of the model already hopped away from never hops twice — it holds", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5"));
+    await h.start();
+    const killsBefore = h.kills();
+    await h.breach(); // → claude-sonnet-5
+    // The respawned lane still shows the PRIMARY's cooldown (the resumed
+    // transcript re-renders it) — an error about a model it is no longer on.
+    for (let i = 0; i < 3; i++) await h.breach();
+    expect(h.kills() - killsBefore).toBe(1);
+    expect(h.spawns()).toHaveLength(2);
+    expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-sonnet-5");
+    expect(h.hops()).toBe(1);
+    expect(h.holds()).toBe(1);
+    await h.sup.shutdown();
+  });
+
+  test("model_cooldown hop: sticky for its owed row only — the next row's spawn is back on the lane's own model", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5"));
+    await h.start();
+    await h.breach(); // → claude-sonnet-5, for owed row 1
+    // Any respawn while row 1 is still owed stays on the fallback…
+    await h.sup.recycleSession(HOP_KEY, "operator /recycle", true);
+    expect(h.spawns()[2]).toContain("--model claude-sonnet-5");
+    // …but once a DIFFERENT row is owed, the next spawn launches on the primary.
+    h.lane.owed = 2;
+    await h.sup.recycleSession(HOP_KEY, "operator /recycle", true);
+    expect(h.spawns()[3]).toContain("--model claude-opus-5");
+    expect(h.sup.get(HOP_KEY)?.modelHop).toBeUndefined();
+    expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-opus-5");
+    await h.sup.shutdown();
+  });
+
+  // Only the model_cooldown sentence names a model; every other upstream block
+  // keeps today's path (auth/overload hold, unknown bounded hold) with a chain set.
+  for (const [label, pane, kind] of [
+    ["401 auth", "  ⎿  API Error: 401 authentication_error · Please run /login\n❯ ", "auth"],
+    [
+      "403 auth",
+      '  ⎿  API Error: 403 {"type":"error","error":{"type":"permission_error","message":"OAuth token has been revoked."}} · Please run /login\n❯ ',
+      "auth",
+    ],
+    [
+      "529 overload",
+      "  ⎿  API Error: Repeated 529 Overloaded errors. The API is at capacity\n❯ ",
+      "overload",
+    ],
+    [
+      "503 auth_unavailable",
+      "  ⎿  API Error: 503 auth_unavailable: no auth available (providers=claude)\n❯ ",
+      "unknown",
+    ],
+  ]) {
+    test(`model_cooldown hop: ${label} never hops, even with a chain`, async () => {
+      const h = makeHopSup(pane);
+      await h.start();
+      for (let i = 0; i < 3; i++) await h.breach();
+      // The SLA arm did engage — on today's hold for this kind, not a hop.
+      expect(h.alerts.some((a) => a.startsWith(`lane blocked upstream (${kind})`))).toBe(true);
+      expect(h.hops()).toBe(0);
+      expect(h.spawns().some((s) => s.includes("--model claude-sonnet-5"))).toBe(false);
+      expect(h.sup.recycleTally()["model-hop"]).toBeUndefined();
+      await h.sup.shutdown();
+    });
+  }
+
   // --- reply-SLA × autocompact thrashing (2026-08-14) -----------------------
   // A thrashing lane defeats every existing branch at once: the compacts keep
   // the transcript moving (so the mtime looks like "it answered"), and they
@@ -3888,12 +4067,15 @@ describe("session supervisor (stubbed spawn)", () => {
     // A context-relief reset is manual=true (rides resetLane) but AUTOMATED —
     // it must land in its own bucket, not "manual".
     await sup.recycleSession("workspace:tally", "context-relief reset", true);
+    // So is a model_cooldown hop (2026-09-23): manual=true, automated, own bucket.
+    await sup.recycleSession("workspace:tally", "model_cooldown hop to claude-sonnet-5 (sweep)", true);
 
     expect(sup.recycleTally()).toEqual({
       "reply-sla": 1,
       "pong-wedge": 1,
       manual: 1,
       "context-relief": 1,
+      "model-hop": 1,
     });
     await sup.shutdown();
   });
@@ -4625,6 +4807,8 @@ test("#84: recycleReasonCategory buckets each known recycle reason to a stable c
   // A context-relief reset rides resetLane (manual machinery) but is AUTOMATED —
   // its own bucket keeps the operator-action evidence honest.
   expect(recycleReasonCategory("context-relief reset")).toBe("context-relief");
+  // Same for the model_cooldown hop along fallbackChain (2026-09-23).
+  expect(recycleReasonCategory("model_cooldown hop to gpt-6-sol (sweep)")).toBe("model-hop");
   expect(recycleReasonCategory("some novel wedge nobody bucketed")).toBe("other");
 });
 
