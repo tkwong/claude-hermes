@@ -12,19 +12,25 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  argv0Summary,
   buildChannelOnlyMcpConfig,
   channelPluginDir,
+  claudeCommandTreeRoots,
   compareVersionDirs,
   composerText,
   createSessionSupervisor,
+  descendantPids,
   distillFrame,
   hasInteractiveSelector,
+  parsePsTable,
   parseSelectorOptions,
+  parseTopMem,
   recycleReasonCategory,
   sanitizeTmuxName,
   sessionUuidFor,
   transcriptMtimeMs,
   transcriptPathFor,
+  type ProcRow,
   type SessionSupervisor,
   type TmuxResult,
 } from "./sessions";
@@ -161,6 +167,11 @@ function makeSpawn(opts?: {
   return { spawn, calls };
 }
 
+/** A Claude Code Bash-tool shell as ps shows it (see CLAUDE_SNAPSHOT_SHELL). */
+function snapshotShell(cmd: string): string {
+  return `/bin/zsh -c source /Users/x/.claude/shell-snapshots/snapshot-zsh-1.sh && eval '${cmd}'`;
+}
+
 describe("session supervisor (stubbed spawn)", () => {
   let dir: string;
   let registryPath: string;
@@ -202,6 +213,9 @@ describe("session supervisor (stubbed spawn)", () => {
       connectTimeoutMs: 10_000,
       nudgeBootGraceMs: 0, // most tests exercise the nudge right after ensureSession
       relayVerifyDelayMs: 0, // no real sleeps in tests
+      // Never read the host's real process table / memory from a test.
+      listProcesses: () => [],
+      readProcessMemory: () => new Map(),
       ...supExtra,
     });
     return { sup, calls, live };
@@ -2493,8 +2507,273 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(iList).toBeLessThan(iKill);
     // Negative pid = the pane's process GROUP. tmux setsid()s each pane, so
     // pane_pid is the group leader (verified: pane_pid 95231 -> PGID 95231),
-    // which takes out claude AND anything it spawned.
+    // which takes out claude and its MCP servers. Its Bash-tool commands run in
+    // groups of their own — see the next test.
     expect(killed).toContain(-4242);
+    await sup.shutdown();
+  });
+
+  test("tearing a lane down also kills the commands its claude spawned (2026-09-24 mini swap thrash)", async () => {
+    // Live on the mini: every Bash-tool command runs in a zsh that setpgid()s
+    // itself, so killpg(pane) never reaches it. A recycled lane left its
+    // `ugrep -r` behind, reparented to launchd, and the orphans grew to 12 GB
+    // each within minutes — twice in one evening. The pane tree is read BEFORE
+    // kill-session (afterwards the pids are reparented and the tree is gone).
+    const rows: ProcRow[] = [
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 4242, ppid: 1, pgid: 4242, command: "claude --resume x" },
+      { pid: 4243, ppid: 4242, pgid: 4242, command: "bun run server.ts" },
+      { pid: 5000, ppid: 4242, pgid: 5000, command: snapshotShell("ugrep -r foo .") },
+      { pid: 5001, ppid: 5000, pgid: 5000, command: "ugrep -r foo ." },
+      { pid: 6000, ppid: 5000, pgid: 6000, command: "sleep 999" },
+      { pid: 7000, ppid: 1, pgid: 7000, command: "/usr/sbin/sshd" },
+    ];
+    const killed: number[] = [];
+    const psAt: number[] = [];
+    let calls: SpawnCall[] = [];
+    const made = makeSup({
+      panePids: [4242],
+      killPid: (pid: number) => {
+        killed.push(pid);
+      },
+      listProcesses: () => {
+        psAt.push(calls.length);
+        return rows;
+      },
+    });
+    calls = made.calls;
+    const { sup } = made;
+    await sup.ensureSession("workspace:tree", "/tmp/p");
+    const before = calls.length;
+    const k0 = killed.length;
+    await sup.recycleSession("workspace:tree", "test", true);
+    const iKill = calls.findIndex((c, i) => i >= before && c.args[0] === "kill-session");
+    expect(iKill).toBeGreaterThanOrEqual(0);
+    expect(psAt[0]).toBeGreaterThanOrEqual(before);
+    expect(psAt[0]).toBeLessThanOrEqual(iKill);
+    // Pane group + pane first (as before), then each group lying wholly inside
+    // the tree (5000, 6000 — not 4242, which the tree shares with the pane), then
+    // every pid in it.
+    expect(killed.slice(k0)).toEqual([-4242, 4242, -5000, -6000, 4243, 5000, 5001, 6000]);
+    for (const pid of [7000, -7000, 1, -1, 0, process.pid, -process.pid]) {
+      expect(killed).not.toContain(pid);
+    }
+    await sup.shutdown();
+  });
+
+  test("a failing ps still kills the session and the pane group", async () => {
+    const killed: number[] = [];
+    const { sup, calls } = makeSup({
+      panePids: [4242],
+      killPid: (pid: number) => {
+        killed.push(pid);
+      },
+      listProcesses: () => {
+        throw new Error("ps: spawn EAGAIN");
+      },
+    });
+    await sup.ensureSession("workspace:nops", "/tmp/p");
+    const before = calls.length;
+    await sup.recycleSession("workspace:nops", "test", true);
+    expect(calls.slice(before).some((c) => c.args[0] === "kill-session")).toBe(true);
+    expect(killed).toContain(-4242);
+    expect(killed).toContain(4242);
+    await sup.shutdown();
+  });
+
+  // Memory guard: a supervisor with the guard on (2 GiB), a fake clock, and
+  // recorders for kills, alerts and how often ps / top were read.
+  function makeGuardSup(
+    rows: ProcRow[],
+    mem: Array<[number, number]>,
+    extra?: Parameters<typeof makeSup>[0]
+  ) {
+    let clock = 9_000_000;
+    const killed: number[] = [];
+    const alerts: Array<[string, string]> = [];
+    const counts = { ps: 0, mem: 0 };
+    const made = makeSup({
+      now: () => clock,
+      memGuardBytes: 2 * 1024 ** 3,
+      onAlert: (key: string, msg: string) => {
+        alerts.push([key, msg]);
+      },
+      killPid: (pid: number) => {
+        killed.push(pid);
+      },
+      listProcesses: () => {
+        counts.ps++;
+        return rows;
+      },
+      readProcessMemory: () => {
+        counts.mem++;
+        return new Map(mem);
+      },
+      ...extra,
+    });
+    const tick = (ms: number) => {
+      clock += ms;
+    };
+    return { ...made, killed, alerts, counts, tick };
+  }
+
+  test("memory guard: kills a command tree over the limit and alerts without its command line", async () => {
+    const rows: ProcRow[] = [
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 5000, ppid: 1, pgid: 5000, command: snapshotShell("API_KEY=FAKE-KEY-123 grep -r needle .") },
+      { pid: 5001, ppid: 5000, pgid: 5000, command: "ugrep -r needle ." },
+    ];
+    const { sup, killed, alerts, tick } = makeGuardSup(rows, [
+      [5000, 4 * 1024 ** 2],
+      [5001, 3 * 1024 ** 3],
+    ]);
+    tick(60_000);
+    await sup.sweep();
+    // Root first (stops it forking more), then its group, then every pid.
+    expect(killed).toEqual([5000, -5000, 5000, 5001]);
+    expect(alerts).toHaveLength(1);
+    const [owner, msg] = alerts[0];
+    expect(owner).toBe("(orphan)");
+    for (const s of ["3.0 GB", "2.0 GB", "root pid 5000", "2 個 process", "zsh, ugrep"]) {
+      expect(msg).toContain(s);
+    }
+    // Only argv0 basenames reach the DM — a command line can carry a secret.
+    expect(msg).not.toContain("FAKE-KEY-123");
+    expect(msg).not.toContain("needle");
+    await sup.shutdown();
+  });
+
+  test("memory guard: a tree under the limit is left alone", async () => {
+    const rows: ProcRow[] = [
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 5000, ppid: 1, pgid: 5000, command: snapshotShell("ugrep -r needle .") },
+      { pid: 5001, ppid: 5000, pgid: 5000, command: "ugrep -r needle ." },
+    ];
+    const { sup, killed, alerts, counts, tick } = makeGuardSup(rows, [[5001, 1024 ** 3]]);
+    tick(60_000);
+    await sup.sweep();
+    expect(counts.mem).toBe(1);
+    expect(killed).toEqual([]);
+    expect(alerts).toEqual([]);
+    await sup.shutdown();
+  });
+
+  test("memory guard: without a Bash-tool shell it never reads memory", async () => {
+    // claude and its MCP servers are not command trees — the guard only looks
+    // below a shell-snapshot zsh.
+    const rows: ProcRow[] = [
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 4242, ppid: 1, pgid: 4242, command: "claude --resume x" },
+      { pid: 4243, ppid: 4242, pgid: 4242, command: "bun run server.ts" },
+    ];
+    const { sup, killed, counts, tick } = makeGuardSup(rows, [[4243, 10 * 1024 ** 3]]);
+    tick(60_000);
+    await sup.sweep();
+    expect(counts.ps).toBe(1);
+    expect(counts.mem).toBe(0);
+    expect(killed).toEqual([]);
+    await sup.shutdown();
+  });
+
+  test("memory guard: runs at most once a minute", async () => {
+    const { sup, counts, tick } = makeGuardSup([], []);
+    await sup.sweep();
+    expect(counts.ps).toBe(0);
+    tick(60_000);
+    await sup.sweep();
+    expect(counts.ps).toBe(1);
+    tick(30_000);
+    await sup.sweep();
+    expect(counts.ps).toBe(1);
+    tick(30_000);
+    await sup.sweep();
+    expect(counts.ps).toBe(2);
+    await sup.shutdown();
+  });
+
+  test("memory guard: off unless memGuardBytes is set", async () => {
+    let clock = 9_000_000;
+    let ps = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      listProcesses: () => {
+        ps++;
+        return [];
+      },
+    });
+    clock += 120_000;
+    await sup.sweep();
+    expect(ps).toBe(0);
+    await sup.shutdown();
+  });
+
+  test("memory guard: stops at a nested claude — its own commands are a tree of their own", async () => {
+    // A ralph loop: a Bash-tool shell running `claude -p` over and over. The
+    // inner claude's commands are judged (and killed) on their own; the inner
+    // claude itself, and the loop's group it shares, are never touched.
+    const rows: ProcRow[] = [
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 4242, ppid: 1, pgid: 4242, command: "claude --resume x" },
+      { pid: 5000, ppid: 4242, pgid: 5000, command: snapshotShell("while true; do claude -p work; done") },
+      { pid: 5001, ppid: 5000, pgid: 5000, command: "jq . big.json" },
+      { pid: 5100, ppid: 5000, pgid: 5000, command: "claude -p work" },
+      { pid: 5200, ppid: 5100, pgid: 5200, command: snapshotShell("ugrep -r x .") },
+      { pid: 5201, ppid: 5200, pgid: 5200, command: "ugrep -r x ." },
+    ];
+    expect(claudeCommandTreeRoots(rows)).toEqual([5000, 5200]);
+    expect(descendantPids(rows, [5000], { stopAtAgents: true })).toEqual([5000, 5001]);
+    const { sup, killed, alerts, tick } = makeGuardSup(rows, [
+      [5001, 3 * 1024 ** 3],
+      [5100, 10 * 1024 ** 3],
+      [5201, 3 * 1024 ** 3],
+    ]);
+    tick(60_000);
+    await sup.sweep();
+    // Group 5000 also holds the inner claude, so it is killed pid by pid.
+    expect(killed).toEqual([5000, 5000, 5001, 5200, -5200, 5200, 5201]);
+    for (const pid of [-5000, 5100, -5100, 4242, -4242]) {
+      expect(killed).not.toContain(pid);
+    }
+    expect(alerts.map(([key]) => key)).toEqual(["(non-hermes claude)", "(non-hermes claude)"]);
+    for (const s of ["root pid 5000", "2 個 process", "zsh, jq"]) {
+      expect(alerts[0][1]).toContain(s);
+    }
+    await sup.shutdown();
+  });
+
+  test("memory guard: never kills the tree hermes itself runs in", async () => {
+    // hermes started from a claude's Bash tool (a dev run) sits under a
+    // shell-snapshot zsh too; that tree is skipped whatever it weighs.
+    const rows: ProcRow[] = [
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 4242, ppid: 1, pgid: 4242, command: "claude --resume x" },
+      { pid: 5000, ppid: 4242, pgid: 5000, command: snapshotShell("bun run src/index.ts start") },
+      { pid: process.pid, ppid: 5000, pgid: 5000, command: "bun run src/index.ts start" },
+    ];
+    const { sup, killed, alerts, counts, tick } = makeGuardSup(rows, [[process.pid, 10 * 1024 ** 3]]);
+    tick(60_000);
+    await sup.sweep();
+    expect(counts.mem).toBe(0);
+    expect(killed).toEqual([]);
+    expect(alerts).toEqual([]);
+    await sup.shutdown();
+  });
+
+  test("memory guard: names the hermes lane whose claude spawned the tree", async () => {
+    const rows: ProcRow[] = [
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 4242, ppid: 1, pgid: 4242, command: "claude --resume x" },
+      { pid: 5000, ppid: 4242, pgid: 5000, command: snapshotShell("ugrep -r x .") },
+      { pid: 5001, ppid: 5000, pgid: 5000, command: "ugrep -r x ." },
+    ];
+    const { sup, killed, alerts, tick } = makeGuardSup(rows, [[5001, 3 * 1024 ** 3]], { panePids: [4242] });
+    await sup.ensureSession("workspace:hog", "/tmp/p");
+    tick(60_000);
+    sup.markPong("workspace:hog");
+    await sup.sweep();
+    expect(alerts.map(([key]) => key)).toEqual(["workspace:hog"]);
+    // The lane's claude (the pane) is not part of the tree and survives.
+    expect(killed).toEqual([5000, -5000, 5000, 5001]);
     await sup.shutdown();
   });
 
@@ -4572,4 +4851,89 @@ test("#74/#8: bordered dialog lines (│ ❯ 1. Yes │) parse as options", () =
   expect(result!.options[0]).toEqual({ label: "Yes, proceed", keys: "1", enter: false });
   expect(result!.options[1]).toEqual({ label: "No, exit", keys: "2", enter: false });
   expect(result!.prompt).toContain("Do you trust this folder?");
+});
+
+describe("process-tree helpers (memory guard + lane teardown)", () => {
+  test("claudeCommandTreeRoots: outermost Bash-tool shells only, cycle- and gap-safe", () => {
+    const rows: ProcRow[] = [
+      { pid: 4242, ppid: 1, pgid: 4242, command: "/Users/x/.local/bin/claude --resume x" },
+      { pid: 5000, ppid: 4242, pgid: 5000, command: snapshotShell("bash run.sh") },
+      { pid: 5001, ppid: 5000, pgid: 5000, command: "bash run.sh" },
+      // A snapshot shell under another one's command is part of that tree.
+      { pid: 5002, ppid: 5001, pgid: 5000, command: snapshotShell("ls") },
+      // Orphaned (claude gone): reparented to launchd, still a root.
+      { pid: 6000, ppid: 1, pgid: 6000, command: snapshotShell("ugrep -r x .") },
+      // Parent missing from the snapshot (exited between fork and ps).
+      { pid: 7000, ppid: 6999, pgid: 7000, command: snapshotShell("sleep 9") },
+      // A ppid cycle (pid reuse mid-ps) must not hang the walk.
+      { pid: 8000, ppid: 8001, pgid: 8000, command: "bash a" },
+      { pid: 8001, ppid: 8000, pgid: 8000, command: "bash b" },
+      { pid: 8002, ppid: 8000, pgid: 8002, command: snapshotShell("true") },
+    ];
+    expect(claudeCommandTreeRoots(rows)).toEqual([5000, 6000, 7000, 8002]);
+  });
+
+  test("parsePsTable: pid/ppid/pgid + the full command, junk lines dropped", () => {
+    const out = [
+      "    1     0     1 /sbin/launchd",
+      "",
+      "  527     1   527 /usr/libexec/logd -x  --flag",
+      "garbage line",
+      "  900     1   900",
+      "  901   900   900 ",
+    ].join("\n");
+    expect(parsePsTable(out)).toEqual([
+      { pid: 1, ppid: 0, pgid: 1, command: "/sbin/launchd" },
+      { pid: 527, ppid: 1, pgid: 527, command: "/usr/libexec/logd -x  --flag" },
+      { pid: 900, ppid: 1, pgid: 900, command: "" },
+      { pid: 901, ppid: 900, pgid: 900, command: "" },
+    ]);
+  });
+
+  test("parseTopMem: macOS top's MEM column in bytes (K/M/G suffixes, +/- trend marks)", () => {
+    const out = [
+      "  100 5G", // before the header: top's summary lines, never a process row
+      "PID    MEM",
+      "527    9665K",
+      "8123   12G+",
+      "44     1.5M-",
+      "7      512B",
+      "9      2048",
+      "x      1K",
+    ].join("\n");
+    const mem = parseTopMem(out);
+    expect(mem.get(527)).toBe(9_896_960);
+    expect(mem.get(8123)).toBe(12_884_901_888);
+    expect(mem.get(44)).toBe(1_572_864);
+    expect(mem.get(7)).toBe(512);
+    expect(mem.get(9)).toBe(2048);
+    expect(mem.has(100)).toBe(false);
+    expect(mem.size).toBe(5);
+  });
+
+  test("argv0Summary: basenames only, counted, capped", () => {
+    const rows: ProcRow[] = [
+      { pid: 10, ppid: 1, pgid: 10, command: "/bin/zsh -c x" },
+      { pid: 11, ppid: 10, pgid: 10, command: "ugrep -r a ." },
+      { pid: 12, ppid: 10, pgid: 10, command: "/usr/bin/ugrep -r b ." },
+      { pid: 13, ppid: 10, pgid: 10, command: "" },
+    ];
+    expect(argv0Summary(rows, [10, 11, 12, 13, 99])).toBe("zsh, ugrep×2, ?");
+
+    const many: ProcRow[] = Array.from({ length: 10 }, (_, i) => ({
+      pid: 20 + i,
+      ppid: 1,
+      pgid: 20,
+      command: `/bin/cmd${i}`,
+    }));
+    expect(
+      argv0Summary(
+        many,
+        many.map((r) => r.pid)
+      )
+    ).toBe("cmd0, cmd1, cmd2, cmd3, cmd4, cmd5, cmd6, cmd7, …");
+
+    const long: ProcRow[] = [{ pid: 30, ppid: 1, pgid: 30, command: `/opt/${"a".repeat(40)} --x` }];
+    expect(argv0Summary(long, [30])).toBe("a".repeat(32));
+  });
 });

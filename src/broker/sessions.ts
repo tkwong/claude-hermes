@@ -509,6 +509,30 @@ export interface SessionSupervisorOptions {
    */
   killPid?: (pid: number, signal?: NodeJS.Signals) => void;
   /**
+   * Snapshot the host process table (pid, ppid, pgid, command). Defaults to one
+   * `ps -axww` call. A lane teardown uses it to find every command the lane's
+   * claude spawned, and the memory guard uses it to find Claude-spawned command
+   * trees. Injected so tests never read — let alone signal — real processes.
+   */
+  listProcesses?: () => ProcRow[];
+  /**
+   * Memory footprint in bytes for each of these pids (a missing pid = gone).
+   * Defaults to `top -l 1 -stats pid,mem` — top's MEM (phys_footprint), NOT ps
+   * RSS: on 2026-09-24 the runaway greps showed 1–9 MB RSS while top put them at
+   * 6–18 GB each, so an RSS check would have seen nothing. Injectable for tests.
+   */
+  readProcessMemory?: (pids: number[]) => Map<number, number>;
+  /**
+   * Memory guard: once a minute, SIGKILL any command tree a claude on this host
+   * spawned (a Bash-tool command and everything under it — including a tree
+   * whose claude is already gone) whose combined footprint exceeds this many
+   * bytes, then fire onAlert. 0 / absent = off (the default, so tests and
+   * non-mac hosts never reap); start.ts turns it on. Added after 2026-09-24,
+   * when orphaned greps grew to 6–18 GB each, pushed the mini into 11 GB of
+   * swap and starved the daemon long enough to wedge-recycle 14 lanes twice.
+   */
+  memGuardBytes?: number;
+  /**
    * Path to the `claude` binary the lane runs. Defaults to "claude" (resolved
    * via PATH inside tmux). Exposed mainly so tests can point at a fake.
    */
@@ -734,6 +758,7 @@ const DEFAULT_FLEET_SILENCE_MS = 5 * 60_000; // no pong from ANY lane this long 
 const DEFAULT_SUSPEND_GRACE_MS = 30_000; // post-wake reconnect window before the wedge recycle re-arms
 const DEFAULT_CONN_LOST_GRACE_MS = 30_000; // how long a dropped shim socket may stay disconnected before the conn-count recycle
 const DEFAULT_SLA_MAX_RECYCLES = 5; // give up SLA-recycling a forever-owed row after this many (don't loop infinitely)
+const MEM_GUARD_INTERVAL_MS = 60_000; // memory guard runs at most once a minute (the sweep ticks every 30s; top costs ~0.3s)
 /**
  * tmux is RESOLVED, never hard-coded. Homebrew's prefix is /opt/homebrew on
  * Apple Silicon but /usr/local on Intel, so a fixed "/opt/homebrew/bin/tmux"
@@ -944,6 +969,201 @@ function realSpawn(
     stdout: r.stdout ?? "",
     stderr: r.stderr ?? "",
   };
+}
+
+/** One row of the host process table — see `listProcesses`. */
+export interface ProcRow {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  command: string;
+}
+
+/**
+ * Parse `ps -axww -o pid=,ppid=,pgid=,command=`. ps escapes a newline inside an
+ * argument as `\012`, so every line is exactly one process; a line that doesn't
+ * parse is skipped.
+ */
+export function parsePsTable(stdout: string): ProcRow[] {
+  const rows: ProcRow[] = [];
+  for (const line of stdout.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)(?:\s(.*))?$/.exec(line);
+    if (!m) continue;
+    rows.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), command: m[4] ?? "" });
+  }
+  return rows;
+}
+
+function realListProcesses(): ProcRow[] {
+  // spawnSync blocks the event loop, so every host probe carries a timeout (a
+  // timed-out run comes back with status null = an empty table = no action).
+  const r = spawnSync("/bin/ps", ["-axww", "-o", "pid=,ppid=,pgid=,command="], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (r.status !== 0 || typeof r.stdout !== "string") return [];
+  return parsePsTable(r.stdout);
+}
+
+const TOP_MEM_UNITS: Record<string, number> = { B: 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4 };
+
+/**
+ * Parse `top -l 1 -stats pid,mem` into pid → bytes: skip the summary block down
+ * to the `PID MEM` column header, then read rows like `527 9665K` / `8123 12G+`
+ * (top appends +/- to a value that moved since its previous sample).
+ */
+export function parseTopMem(stdout: string): Map<number, number> {
+  const out = new Map<number, number>();
+  let inTable = false;
+  for (const line of stdout.split("\n")) {
+    if (!inTable) {
+      inTable = /^\s*PID\s+MEM\b/.test(line);
+      continue;
+    }
+    const m = /^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])?[+-]?\s*$/.exec(line);
+    if (!m) continue;
+    const bytes = Number(m[2]) * (TOP_MEM_UNITS[m[3] ?? "B"] ?? 1);
+    if (Number.isFinite(bytes)) out.set(Number(m[1]), Math.round(bytes));
+  }
+  return out;
+}
+
+function realReadProcessMemory(pids: number[]): Map<number, number> {
+  const out = new Map<number, number>();
+  if (pids.length === 0) return out;
+  // One full sample, filtered here: narrowing it with `-pid` saves nothing (on
+  // the Air the whole table — all 1044 processes, same count as ps — took
+  // ~0.33s) and a pid that exits mid-call can't fail the read.
+  const r = spawnSync("/usr/bin/top", ["-l", "1", "-stats", "pid,mem"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 15_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (r.status !== 0 || typeof r.stdout !== "string") return out;
+  const all = parseTopMem(r.stdout);
+  for (const pid of pids) {
+    const bytes = all.get(pid);
+    if (bytes !== undefined) out.set(pid, bytes);
+  }
+  return out;
+}
+
+/**
+ * In the command line of the shell every Claude Code Bash-tool call runs in:
+ * `/bin/zsh -c source ~/.claude/shell-snapshots/snapshot-zsh-….sh … && eval …`.
+ * claude starts each one as its own process-group leader with no tty, which is
+ * why killing a lane's pane group never reached them.
+ */
+const CLAUDE_SNAPSHOT_SHELL = ".claude/shell-snapshots/snapshot-";
+
+function isSnapshotShell(row: ProcRow): boolean {
+  return row.command.includes(CLAUDE_SNAPSHOT_SHELL);
+}
+
+/** Basename of a ps command line's first word: `/bin/zsh -c …` → `zsh`. */
+function argv0Base(command: string): string {
+  const argv0 = command.trimStart().split(/\s/, 1)[0] ?? "";
+  return argv0.slice(argv0.lastIndexOf("/") + 1);
+}
+
+/**
+ * A claude process — a lane, or a `claude -p` worker some loop started: argv0's
+ * basename is `claude` however it was launched. (Claude's embedded grep/find
+ * run the same binary under argv0 `ugrep` / `bfs` / `rg`, so they don't count.)
+ */
+function isAgent(row: ProcRow): boolean {
+  return argv0Base(row.command) === "claude";
+}
+
+/**
+ * `zsh, ugrep×2` — what a tree is made of, for an operator alert. argv0
+ * basenames only, never arguments: a command line can carry a token.
+ */
+export function argv0Summary(rows: ProcRow[], pids: number[]): string {
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  const counts = new Map<string, number>();
+  for (const pid of pids) {
+    const row = byPid.get(pid);
+    if (!row) continue;
+    const name = argv0Base(row.command).slice(0, 32) || "?";
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const parts = Array.from(counts, ([name, n]) => (n > 1 ? `${name}×${n}` : name));
+  return parts.length > 8 ? `${parts.slice(0, 8).join(", ")}, …` : parts.join(", ");
+}
+
+/**
+ * The Bash-tool shells the memory guard measures: a snapshot shell whose nearest
+ * ancestor that is itself a snapshot shell or an agent is an agent — or doesn't
+ * exist, which is how an ORPHANED command looks once its lane is gone (ppid 1).
+ * A snapshot shell under another one is part of that outer command, not a root.
+ */
+export function claudeCommandTreeRoots(rows: ProcRow[]): number[] {
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  const roots: number[] = [];
+  for (const row of rows) {
+    if (!isSnapshotShell(row)) continue;
+    let nested = false;
+    const seen = new Set<number>([row.pid]);
+    let cur = byPid.get(row.ppid);
+    // seen-set: pid 0 is its own parent, and a pid reused mid-snapshot could loop.
+    while (cur && !seen.has(cur.pid) && !isAgent(cur)) {
+      if (isSnapshotShell(cur)) {
+        nested = true;
+        break;
+      }
+      seen.add(cur.pid);
+      cur = byPid.get(cur.ppid);
+    }
+    if (!nested) roots.push(row.pid);
+  }
+  return roots;
+}
+
+/**
+ * `roots` plus every process under them, from one process-table snapshot. With
+ * `stopAtAgents` an agent child is left out together with its subtree: a
+ * `claude -p` worker a loop started is a session of its own (hundreds of MB that
+ * are not a runaway command), and its Bash calls are roots of their own.
+ */
+export function descendantPids(
+  rows: ProcRow[],
+  roots: number[],
+  walkOpts: { stopAtAgents?: boolean } = {},
+): number[] {
+  const children = new Map<number, ProcRow[]>();
+  for (const r of rows) {
+    if (r.pid === r.ppid) continue;
+    const list = children.get(r.ppid);
+    if (list) list.push(r);
+    else children.set(r.ppid, [r]);
+  }
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const queue = [...roots];
+  for (let pid = queue.shift(); pid !== undefined; pid = queue.shift()) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    out.push(pid);
+    for (const child of children.get(pid) ?? []) {
+      if (walkOpts.stopAtAgents && isAgent(child)) continue;
+      queue.push(child.pid);
+    }
+  }
+  return out;
+}
+
+/** `pid`, its parent, grandparent… up to launchd — never signal any of these. */
+function ancestorPids(rows: ProcRow[], pid: number): Set<number> {
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  const out = new Set<number>();
+  for (let cur: number | undefined = pid; cur !== undefined && !out.has(cur); cur = byPid.get(cur)?.ppid) {
+    out.add(cur);
+  }
+  return out;
 }
 
 const SELECTOR_SIGNATURES: RegExp[] = [
@@ -1259,6 +1479,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         // must never take the broker down.
       }
     });
+  const listProcessesFn = opts.listProcesses ?? realListProcesses;
+  const readProcessMemoryFn = opts.readProcessMemory ?? realReadProcessMemory;
+  const memGuardBytes = opts.memGuardBytes ?? 0;
   const claudeBin = opts.claudeBin ?? "claude";
   const channelPlugin = opts.channelPlugin ?? "discord@claude-plugins-official";
   // Model/effort the lane runs at. Without these a lane silently ran claude's
@@ -1388,6 +1611,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const recycleCounts = new Map<string, number>();
   // Wall-clock of the last tally summary the sweep emitted (throttled ~1/hour).
   let lastTallyLogAt = now();
+  // Wall-clock of the last memory-guard pass (throttled to MEM_GUARD_INTERVAL_MS).
+  let lastMemGuardAt = now();
 
   function log(msg: string): void {
     console.error(`[${new Date().toLocaleTimeString()}] [broker/sessions] ${msg}`);
@@ -1562,17 +1787,67 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // So read the pane pids FIRST — afterwards tmux can no longer tell us — then
     // signal them ourselves.
     const panePids = tmuxPanePids(tmuxName);
+    // …and, while claude is still their parent, everything it spawned. The pane
+    // group below does NOT cover that: claude runs every Bash-tool command as a
+    // process group of its own, so those commands outlived the lane, reparented
+    // to launchd. 2026-09-24 on the mini: greps left behind by recycled lanes
+    // grew to 6–18 GB each — 11 GB of swap, 14 lanes wedge-recycled twice. One
+    // ps snapshot, taken BEFORE kill-session: once claude is gone nothing ties a
+    // command to this lane any more.
+    let rows: ProcRow[] = [];
+    let spawned: number[] = [];
+    try {
+      if (panePids.length > 0) {
+        rows = listProcessesFn();
+        spawned = descendantPids(rows, panePids).filter((pid) => !panePids.includes(pid));
+      }
+    } catch (err) {
+      // Never let the snapshot stop the kill itself; the memory guard is the backstop.
+      log(`kill: ${tmuxName} — ps failed, killing the pane group only: ${err instanceof Error ? err.message : String(err)}`);
+    }
     // Best-effort: a missing session returns non-zero, which is fine for reap.
     tmux(["kill-session", "-t", tmuxName]);
     for (const pid of panePids) {
       // Negative pid = the pane's process GROUP. tmux setsid()s each pane, so
       // pane_pid IS the group leader (verified live: pane_pid 95231 -> PGID
-      // 95231), which takes out claude and anything it spawned. SIGKILL rather
-      // than SIGTERM because the live orphans sat through SIGTERM for 3s and
-      // only -9 landed.
+      // 95231), which takes out claude and whatever stayed in its group (its
+      // MCP servers). SIGKILL rather than SIGTERM because the live orphans sat
+      // through SIGTERM for 3s and only -9 landed.
       killPidFn(-pid, "SIGKILL");
       killPidFn(pid, "SIGKILL");
     }
+    const groups = killProcessTree(rows, spawned);
+    if (groups > 0) log(`kill: ${tmuxName} — also killed ${groups} process group(s) its claude had spawned`);
+  }
+
+  /**
+   * SIGKILL `tree` (pids read from the one `rows` snapshot), never touching the
+   * broker, anything it runs under, or their process groups. A group is
+   * signalled whole only when every member of it is inside `tree` — a
+   * `claude -p` worker a loop started shares the loop shell's group, and the
+   * memory guard leaves workers out of a tree — then every pid on its own,
+   * which also reaches a member that setsid()'d away. Returns the number of
+   * groups signalled.
+   */
+  function killProcessTree(rows: ProcRow[], tree: number[]): number {
+    if (tree.length === 0) return 0;
+    const self = ancestorPids(rows, process.pid);
+    const selfGroups = new Set(rows.filter((r) => self.has(r.pid)).map((r) => r.pgid));
+    const inTree = new Set(tree);
+    const touched = new Set<number>(); // groups with a member inside the tree
+    const straddling = new Set<number>(); // groups with a member outside it
+    for (const r of rows) (inTree.has(r.pid) ? touched : straddling).add(r.pgid);
+    let groups = 0;
+    for (const pgid of touched) {
+      // pgid > 1 is the same hard guard as tmuxPanePids': kill(-0) is our own group.
+      if (pgid <= 1 || straddling.has(pgid) || selfGroups.has(pgid)) continue;
+      killPidFn(-pgid, "SIGKILL");
+      groups++;
+    }
+    for (const pid of tree) {
+      if (pid > 1 && !self.has(pid)) killPidFn(pid, "SIGKILL");
+    }
+    return groups;
   }
 
   function tmuxCapturePane(tmuxName: string): string {
@@ -2459,6 +2734,66 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     }
   }
 
+  /** Who a memory-guard tree belongs to, for the log line + alert: the lane
+   *  whose pane it runs under, else whether some other claude still owns it. */
+  function treeOwner(rows: ProcRow[], root: number): string {
+    const chain = ancestorPids(rows, root);
+    for (const entry of registry.values()) {
+      if (tmuxPanePids(entry.tmuxName).some((pane) => chain.has(pane))) return entry.sessionKey;
+    }
+    const underClaude = rows.some((r) => r.pid !== root && chain.has(r.pid) && isAgent(r));
+    return underClaude ? "(non-hermes claude)" : "(orphan)";
+  }
+
+  /**
+   * Memory guard (2026-09-24), throttled to MEM_GUARD_INTERVAL_MS: SIGKILL any
+   * command tree a claude on this host spawned whose summed memory (top's MEM —
+   * the footprint Activity Monitor shows, swap included — not RSS) is over
+   * memGuardBytes, then alert the operator. Silent otherwise. It is the
+   * backstop for what tmuxKillSession cannot reach: a runaway command under a
+   * lane that is still alive, and trees already orphaned (before that fix, or
+   * by a daemon restart). A tree = one Bash-tool command: its snapshot shell
+   * and everything under it, minus any nested claude and that claude's own
+   * subtree (the guard judges those separately). The alert names the argv0s
+   * only — a full command line can carry a secret.
+   */
+  function sweepMemoryGuard(): void {
+    if (memGuardBytes <= 0 || now() - lastMemGuardAt < MEM_GUARD_INTERVAL_MS) return;
+    lastMemGuardAt = now();
+    try {
+      const rows = listProcessesFn();
+      const roots = claudeCommandTreeRoots(rows);
+      if (roots.length === 0) return;
+      // Never judge a tree the broker itself runs inside (a daemon started from
+      // a Bash-tool command during development).
+      const self = ancestorPids(rows, process.pid);
+      const trees = roots
+        .map((root) => ({ root, pids: descendantPids(rows, [root], { stopAtAgents: true }) }))
+        .filter((t) => !t.pids.some((pid) => self.has(pid)));
+      if (trees.length === 0) return;
+      const mem = readProcessMemoryFn(trees.flatMap((t) => t.pids));
+      const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+      for (const tree of trees) {
+        const bytes = tree.pids.reduce((sum, pid) => sum + (mem.get(pid) ?? 0), 0);
+        if (bytes <= memGuardBytes) continue;
+        const owner = treeOwner(rows, tree.root);
+        const names = argv0Summary(rows, tree.pids);
+        // Root first: it is typically the loop that would start the next grep.
+        if (tree.root > 1 && !self.has(tree.root)) killPidFn(tree.root, "SIGKILL");
+        killProcessTree(rows, tree.pids);
+        const msg = `memory guard: kill 咗一棵食緊 ${gb(bytes)} GB 嘅 command tree(上限 ${gb(memGuardBytes)} GB)— root pid ${tree.root}, ${tree.pids.length} 個 process: ${names}`;
+        log(`memguard: ${owner}: ${msg}`);
+        try {
+          onAlert?.(owner, msg);
+        } catch {
+          /* never crash the sweep */
+        }
+      }
+    } catch (err) {
+      log(`memguard error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   /**
    * Idle context-relief cycle (spec 2026-08-05), one lane per call — driven from
    * the sweep loop. Two halves:
@@ -2740,6 +3075,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // ~1/hour). Runs before the per-lane loop so the logged snapshot reflects the
     // tally as-of sweep-start, independent of any recycle this same sweep triggers.
     maybeLogRecycleTally();
+    // Memory guard (2026-09-24): kill a runaway command tree before it drives the
+    // host into swap and wedges every lane on it. Off unless memGuardBytes is set.
+    sweepMemoryGuard();
     const pending: Promise<void>[] = [];
     for (const entry of registry.values()) {
       // Context-relief cycle (spec 2026-08-05): monitor an in-flight distill for

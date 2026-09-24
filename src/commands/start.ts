@@ -1233,6 +1233,10 @@ export async function start(args: string[] = []) {
       // Default 4h — a reaped lane cold-starts (slow resume) on its next message,
       // so enabling is a RAM-vs-latency tradeoff the operator picks.
       idleReapMs: (currentSettings.discord.idleReapMinutes ?? 240) * 60_000,
+      // Memory guard: SIGKILL + DM for any command tree a claude spawned that
+      // grows past 2 GB (2026-09-24: orphaned greps swapped the mini into
+      // wedging every lane). macOS only — it reads memory through top's flags.
+      memGuardBytes: process.platform === "darwin" ? 2 * 1024 ** 3 : 0,
       // Wait this long for a fresh lane's hello before recycling it as a failed
       // boot (config: discord.connectTimeoutSeconds, default 120). Large-session
       // resumes under load need well over the old 30s.
