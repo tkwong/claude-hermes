@@ -29,6 +29,7 @@ import {
   snowflakeAt,
   snowflakeTime,
   sweepChannelIds,
+  sweptGuildId,
   threadTaskFrameLine,
   trackKnownThread,
   discordLaneAcl,
@@ -925,6 +926,49 @@ describe("selectMissedMessages — #40 deaf-gateway predicate", () => {
   test("returns oldest first so replies keep the user's order", () => {
     const [a, b, c] = [msg(300_000, "me"), msg(120_000, "me"), msg(200_000, "me")];
     expect(selectMissedMessages([a, b, c], opts).map((m) => m.id)).toEqual([a.id, c.id, b.id]);
+  });
+});
+
+// REST message payloads carry no guild_id, so a swept message's guild has to come
+// from what the gateway told us — without it every swept guild message read as a
+// DM, failed verifyDmChannel and was dropped for good.
+describe("sweptGuildId — guild of a swept channel", () => {
+  const known = {
+    dmChannelIds: new Set(["dm-1"]),
+    channelGuilds: new Map<string, string | null>([
+      ["chan-a", "guild-1"],
+      ["dm-looked-up", null],
+    ]),
+    threads: new Map([
+      ["thread-in-a", { parentId: "chan-a" }],
+      ["thread-orphan", { parentId: "chan-unknown" }],
+    ]),
+  };
+
+  test("a verified DM is guildless", () => {
+    expect(sweptGuildId("dm-1", known)).toBeNull();
+  });
+
+  test("a known channel carries its guild", () => {
+    expect(sweptGuildId("chan-a", known)).toBe("guild-1");
+  });
+
+  test("a cached guildless lookup stays null — known, not unknown", () => {
+    expect(sweptGuildId("dm-looked-up", known)).toBeNull();
+  });
+
+  test("a thread inherits its parent's guild", () => {
+    expect(sweptGuildId("thread-in-a", known)).toBe("guild-1");
+  });
+
+  test("unknown → undefined, so the caller looks it up instead of assuming a DM", () => {
+    expect(sweptGuildId("chan-zzz", known)).toBeUndefined();
+    expect(sweptGuildId("thread-orphan", known)).toBeUndefined();
+  });
+
+  test("the DM set wins over a stale guild entry", () => {
+    const channelGuilds = new Map([["dm-1", "guild-1"]]);
+    expect(sweptGuildId("dm-1", { ...known, channelGuilds })).toBeNull();
   });
 });
 

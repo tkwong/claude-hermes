@@ -308,12 +308,19 @@ const THREAD_RECONCILE_INTERVAL_MS = 120_000;
 //
 // Messages sent while the daemon is DOWN (deploy restart, crash) or during a
 // non-resumable gateway gap never reach MESSAGE_CREATE — without a REST sweep
-// they are lost forever. The recovery is deliberately simple: a heartbeat-driven
-// "last alive" timestamp on disk, and on the first GUILD_CREATE of a FRESH
-// IDENTIFY (a resume replays missed events by itself) one GET
+// they are lost forever. The recovery is deliberately simple: a "last alive"
+// timestamp on disk, written on every HEARTBEAT_ACK (a heartbeat merely SENT on a
+// dead socket proves nothing), and on the first GUILD_CREATE of a FRESH IDENTIFY
+// (a resume replays missed events by itself) one GET
 // /channels/{id}/messages?after=<snowflake(lastAlive)> per watched channel/thread,
 // feeding any allowlisted-author messages through the normal handleMessageCreate
 // path. The inbox's discord_msg_id dedup makes boundary overlaps a no-op.
+// lastAlive is snapshotted when a socket says HELLO, before its heartbeat starts:
+// that socket's own first (jittered, possibly sub-second) ACK can land before
+// GUILD_CREATE — or before a failed RESUME falls back to IDENTIFY — and reading
+// it then would start the window AFTER the gap it is meant to cover. The
+// snapshot survives failed attempts and is dropped once a RESUMED replay or the
+// backfill itself has accounted for the gap.
 // DM channels aren't discoverable via REST, but a DM channel id we have already
 // verified IS queryable — so verified DM ids are persisted (sweepDmChannels) and
 // swept like any other channel.
@@ -342,20 +349,32 @@ let consecutiveDeafSweeps = 0;
 let gatewayReadyAt = 0;
 
 // Message ids this socket actually delivered (bounded, insertion-ordered).
-// Swept ids are added too — once recovered a message is accounted for and must
-// not re-trigger on the next, overlapping, window.
+// Swept ids are added too, but only once handleMessageCreate ACCEPTED them — a
+// recovered message is accounted for and must not re-trigger on the next,
+// overlapping, window, whereas one the handler declined stays unmarked so that
+// window retries it instead of dropping it for good.
 const gatewayDeliveredIds = new Set<string>();
 const GATEWAY_DELIVERED_MAX = 500;
 
-/** Record a message id as accounted for (gateway-delivered or swept). */
-function noteGatewayDelivered(id: string): void {
-  gatewayDeliveredIds.add(id);
-  while (gatewayDeliveredIds.size > GATEWAY_DELIVERED_MAX) {
-    const oldest = gatewayDeliveredIds.values().next().value as string | undefined;
+/** Insert into an insertion-ordered set, evicting the oldest entries past `max`. */
+function addBounded(set: Set<string>, id: string, max: number): void {
+  set.add(id);
+  while (set.size > max) {
+    const oldest = set.values().next().value as string | undefined;
     if (oldest === undefined) break;
-    gatewayDeliveredIds.delete(oldest);
+    set.delete(oldest);
   }
 }
+
+/** Record a message id as accounted for (gateway-delivered or swept + accepted). */
+function noteGatewayDelivered(id: string): void {
+  addBounded(gatewayDeliveredIds, id, GATEWAY_DELIVERED_MAX);
+}
+
+// Ids a sweep has already counted. A declined message stays out of
+// gatewayDeliveredIds so the next window retries it; this keeps that retry from
+// counting a second time as proof of a deaf socket.
+const sweptIds = new Set<string>();
 
 // DM channel ids already verified as real allowlisted DMs, persisted so a restart
 // can still sweep them. Deliberately SEPARATE from knownDMs: that set authorizes
@@ -390,9 +409,16 @@ function gatewayAlivePath(): string {
   return join(hermesDir(), "gateway-last-alive.json");
 }
 
-/** Best-effort heartbeat-cadence record of "the gateway was alive at ts". */
+// Last HEARTBEAT_ACK (seeded from disk at boot), and the start of the gap not yet
+// accounted for: snapshotted at HELLO, cleared by RESUMED, consumed by the
+// IDENTIFY backfill.
+let lastGatewayAlive: number | null = null;
+let backfillFromAlive: number | null = null;
+
+/** Best-effort ACK-cadence record of "the gateway was alive at ts". */
 function recordGatewayAlive(): void {
-  void writeFile(gatewayAlivePath(), JSON.stringify({ ts: Date.now() }), "utf8").catch(() => {});
+  lastGatewayAlive = Date.now();
+  void writeFile(gatewayAlivePath(), JSON.stringify({ ts: lastGatewayAlive }), "utf8").catch(() => {});
 }
 
 async function readGatewayAlive(): Promise<number | null> {
@@ -402,6 +428,11 @@ async function readGatewayAlive(): Promise<number | null> {
   } catch {
     return null;
   }
+}
+
+/** Seed lastGatewayAlive from the previous run, before the first IDENTIFY. */
+async function loadGatewayAlive(): Promise<void> {
+  lastGatewayAlive = await readGatewayAlive();
 }
 
 /** Discord snowflake whose timestamp is `epochMs` — for `after=` queries. */
@@ -461,13 +492,59 @@ export function selectMissedMessages(
     .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
 }
 
+// Channel/thread id → guild id (null = a guildless channel, i.e. a DM). A channel
+// never changes guild, so this outlives a reconnect (NOT cleared in
+// resetGatewayState). Seeded from GUILD_CREATE; anything else costs one lookup.
+const channelGuildIds = new Map<string, string | null>();
+
+/**
+ * Guild of a swept channel from what the gateway already told us: null for a
+ * verified DM, the guild of a known channel or of a thread's parent, undefined
+ * when unknown. REST message payloads carry no guild_id, so without this every
+ * swept guild message read as a DM, failed verifyDmChannel and was dropped.
+ * Pure so the lookup order is unit-testable.
+ */
+export function sweptGuildId(
+  channelId: string,
+  known: {
+    dmChannelIds: ReadonlySet<string>;
+    channelGuilds: ReadonlyMap<string, string | null>;
+    threads: ReadonlyMap<string, { parentId: string }>;
+  },
+): string | null | undefined {
+  if (known.dmChannelIds.has(channelId)) return null;
+  if (known.channelGuilds.has(channelId)) return known.channelGuilds.get(channelId) ?? null;
+  const parentId = known.threads.get(channelId)?.parentId;
+  if (parentId !== undefined && known.channelGuilds.has(parentId)) {
+    return known.channelGuilds.get(parentId) ?? null;
+  }
+  return undefined;
+}
+
+/** sweptGuildId, falling back to one GET /channels/{id} (cached) when unknown. */
+async function resolveSweptGuildId(token: string, channelId: string): Promise<string | null> {
+  const known = sweptGuildId(channelId, {
+    dmChannelIds: sweepDmChannels,
+    channelGuilds: channelGuildIds,
+    threads: knownThreads,
+  });
+  if (known !== undefined) return known;
+  const channel = await discordApi<{ guild_id?: string }>(token, "GET", `/channels/${channelId}`);
+  const guildId = channel.guild_id ?? null;
+  channelGuildIds.set(channelId, guildId);
+  return guildId;
+}
+
 /**
  * REST sweep for messages the gateway never delivered. Two callers:
- *  - boot / fresh IDENTIFY (#18): window starts at the heartbeat-recorded "alive"
- *    timestamp, no age floor — recover everything from the gap.
+ *  - boot / fresh IDENTIFY (#18): window starts at the "alive" timestamp that
+ *    HELLO snapshotted (the last HEARTBEAT_ACK before the gap), no age floor —
+ *    recover everything from the gap. Consumes that snapshot.
  *  - the periodic deaf-sweep (#40): its own window (the sweep interval) plus an
  *    age floor, so an in-flight message isn't mistaken for a dead socket.
- * Returns how many messages were recovered.
+ * A swept message is marked delivered only once handleMessageCreate accepts it;
+ * one it declines (or that throws) is logged and left for the next window.
+ * Returns how many undelivered messages were newly found.
  */
 async function backfillMissedMessages(
   token: string,
@@ -475,9 +552,10 @@ async function backfillMissedMessages(
 ): Promise<number> {
   let from = opts.from;
   if (from === undefined) {
-    const lastAlive = await readGatewayAlive();
-    if (lastAlive === null) return 0; // first boot — nothing to recover
-    from = lastAlive - BACKFILL_SKEW_MS;
+    const gapFrom = backfillFromAlive;
+    backfillFromAlive = null; // consumed — the next gap is snapshotted at its own HELLO
+    if (gapFrom === null) return 0; // first boot — nothing to recover
+    from = gapFrom - BACKFILL_SKEW_MS;
   }
   from = Math.max(from, Date.now() - BACKFILL_MAX_WINDOW_MS);
   const after = snowflakeAt(from);
@@ -485,6 +563,7 @@ async function backfillMissedMessages(
   const channels = sweepChannelIds(cfg, knownThreads, sweepDmChannels);
 
   let found = 0;
+  let declined = 0;
   for (const channelId of channels) {
     let msgs: DiscordMessage[];
     try {
@@ -501,20 +580,52 @@ async function backfillMissedMessages(
       delivered: gatewayDeliveredIds,
       minAgeMs: opts.minAgeMs,
     });
+    if (missed.length === 0) continue;
     for (const m of missed) {
+      if (sweptIds.has(m.id)) continue; // a retry — already counted once
+      addBounded(sweptIds, m.id, GATEWAY_DELIVERED_MAX);
       found++;
-      noteGatewayDelivered(m.id); // accounted for — don't re-count next window
-      // The normal inbound path; the inbox dedup makes already-seen ids a no-op.
-      await handleMessageCreate(token, m).catch((err) =>
+    }
+
+    // Never guess DM from a missing guild_id: REST payloads never carry one.
+    let guildId: string | null;
+    try {
+      guildId = await resolveSweptGuildId(token, channelId);
+    } catch (err) {
+      declined += missed.length;
+      console.warn(
+        `[Discord] backfill: can't resolve the guild of ${channelId} (${err instanceof Error ? err.message : err}) — ${missed.length} message(s) left for a retry`,
+      );
+      continue;
+    }
+
+    for (const m of missed) {
+      let accepted = false;
+      try {
+        // The normal inbound path; the inbox dedup makes already-seen ids a no-op.
+        accepted = await handleMessageCreate(
+          token,
+          guildId ? { ...m, guild_id: m.guild_id ?? guildId } : m,
+        );
+      } catch (err) {
         console.error(
           `[Discord] backfill handle failed for ${m.id}: ${err instanceof Error ? err.message : err}`,
-        ),
+        );
+      }
+      if (accepted) {
+        noteGatewayDelivered(m.id); // accounted for — don't re-count next window
+        continue;
+      }
+      declined++;
+      console.warn(
+        `[Discord] backfill: message ${m.id} in ${channelId} not handled — left unmarked for a retry`,
       );
     }
   }
   if (found > 0) {
     console.log(
-      `[Discord] ${opts.label ?? "gateway-gap backfill"}: recovered ${found} missed message(s)`,
+      `[Discord] ${opts.label ?? "gateway-gap backfill"}: recovered ${found} missed message(s)` +
+        (declined > 0 ? ` (${declined} not handled — left for a retry)` : ""),
     );
   }
   return found;
@@ -1980,11 +2091,17 @@ async function noteDiscordAccessRequest(
 
 // --- Message handler ---
 
-async function handleMessageCreate(token: string, message: DiscordMessage): Promise<void> {
+/**
+ * Returns false only when the message was dropped as a guildless non-DM
+ * (not_real_dm) — the one outcome a REST sweep must leave for a retry, since a
+ * transient channel lookup failure lands there too. Every other path (handled,
+ * or deliberately ignored) returns true.
+ */
+async function handleMessageCreate(token: string, message: DiscordMessage): Promise<boolean> {
   const config = getSettings().discord;
 
   // Ignore bot messages
-  if (message.author.bot) return;
+  if (message.author.bot) return true;
 
   // #62: only DEFAULT (0) and REPLY (19) messages are user content. System
   // messages — THREAD_CREATED (18) in the parent channel, THREAD_STARTER_MESSAGE
@@ -1996,7 +2113,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   const msgType = (message as { type?: number }).type;
   if (typeof msgType === "number" && msgType !== 0 && msgType !== 19) {
     debugLog(`Skip system message type=${msgType} channel=${message.channel_id} id=${message.id}`);
-    return;
+    return true;
   }
 
   const userId = message.author.id;
@@ -2033,7 +2150,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       // noteDiscordAccessRequest re-checks the allowlist, so the group-DM
       // (type 3) arm of this same branch cannot record an allowed user.
       await noteDiscordAccessRequest(message, config);
-      return;
+      return false;
     }
     // It IS a real DM — fall through to the normal DM processing path below.
   }
@@ -2059,7 +2176,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   if (isGuild && !triggerReason) {
     const threadInfo = knownThreads.get(channelId);
     debugLog(`DIAG SKIP channel=${channelId} guild=${message.guild_id} inKnown=${knownThreads.has(channelId)} threadInfo=${JSON.stringify(threadInfo)} knownSize=${knownThreads.size} listenCh=${JSON.stringify(config.listenChannels)} text="${content.slice(0, 40)}"`);
-    return;
+    return true;
   }
   debugLog(
     `Handle message channel=${channelId} from=${userId} reason=${triggerReason} text="${content.slice(0, 80)}"`,
@@ -2072,7 +2189,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     } else {
       debugLog(`Skip guild message channel=${channelId} reason=no_allowlist_configured`);
     }
-    return;
+    return true;
   }
   if (!config.allowedUserIds.includes(userId)) {
     if (isDM) {
@@ -2084,7 +2201,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     // watches. (A stranger's DM was already caught at the verifyDmChannel gate
     // above; the upsert makes a double-record harmless either way.)
     await noteDiscordAccessRequest(message, config);
-    return;
+    return true;
   }
 
   // Per-user lane ACL (src/user-lanes.ts) — the Discord twin of the Telegram
@@ -2103,7 +2220,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       debugLog(`Skip guild message channel=${channelId} reason=lane_scope from=${userId}`);
     }
     console.error(`[Discord] dropped message: ${laneDenialReason(userId, aclCwd)}`);
-    return;
+    return true;
   }
 
   // Authorized inbound DM — pre-warm the verified-DM cache so broker egress
@@ -2151,7 +2268,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     !hasPoll &&
     !hasSticker
   ) {
-    return;
+    return true;
   }
 
   // Strip bot mention from content for cleaner prompt
@@ -2288,7 +2405,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
           }
         }
         await sendMessage(config.token, channelId, results.join("\n"));
-        return;
+        return true;
       }
 
       if (intent && intent.action === "fire" && intent.names.length > 0) {
@@ -2321,7 +2438,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
           }
         }
         await sendMessage(config.token, channelId, results.join("\n"));
-        return;
+        return true;
       }
     }
 
@@ -2480,6 +2597,7 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   } finally {
     clearInterval(typingInterval);
   }
+  return true;
 }
 
 // --- Interaction handler (slash commands + button acks) ---
@@ -3053,9 +3171,6 @@ function sendWs(data: unknown): void {
 function sendHeartbeat(): void {
   sendWs({ op: GatewayOp.HEARTBEAT, d: lastSequence });
   heartbeatAcked = false;
-  // Heartbeat-cadence "gateway alive" marker — the backfill window starts here
-  // after a restart (#18).
-  recordGatewayAlive();
 }
 
 function startHeartbeat(): void {
@@ -3161,6 +3276,9 @@ function sendIdentify(token: string): void {
   // Fresh IDENTIFY = the gateway did NOT replay missed events (a resume would) —
   // sweep for messages sent during the gap once GUILD_CREATE fills knownThreads.
   needsGatewayBackfill = true;
+  // HELLO normally snapshotted the gap start already; a mid-session
+  // INVALID_SESSION re-IDENTIFYs on the same socket without a new HELLO.
+  if (backfillFromAlive === null) backfillFromAlive = lastGatewayAlive;
   sendWs({
     op: GatewayOp.IDENTIFY,
     d: {
@@ -3228,6 +3346,9 @@ function handleDispatch(token: string, eventName: string, data: any): void {
     case "RESUMED":
       reconnectAttempts = 0;
       gatewayReadyAt = Date.now();
+      // Discord replayed everything since lastSequence, so this gap is covered —
+      // unless an earlier IDENTIFY's backfill is still pending (#18).
+      if (!needsGatewayBackfill) backfillFromAlive = null;
       console.log("[Discord] Session resumed — rejoining threads");
       rejoinThreads(token).catch((err) =>
         console.error(`[Discord] Failed to rejoin threads on RESUMED: ${err}`),
@@ -3251,6 +3372,14 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       break;
 
     case "GUILD_CREATE":
+      // Which guild each channel/thread belongs to — the sweep's REST payloads
+      // don't say, so it has to know. Seeded before the backfill below runs.
+      if (data.id) {
+        for (const list of [data.channels, data.threads]) {
+          if (!Array.isArray(list)) continue;
+          for (const ch of list) if (ch?.id) channelGuildIds.set(ch.id, data.id);
+        }
+      }
       // Cache active threads for multi-session support
       if (data.threads) {
         debugLog(`GUILD_CREATE: ${data.threads.length} active threads in guild ${data.id}`);
@@ -3281,6 +3410,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
     case "THREAD_CREATE":
       if (data.id && data.parent_id) {
         trackKnownThread(data.id, data.parent_id, data.name);
+        if (data.guild_id) channelGuildIds.set(data.id, data.guild_id);
         debugLog(`Thread tracked: ${data.id} (parent: ${data.parent_id})`);
         // A bot only receives a thread's MESSAGE_CREATE once it's a MEMBER. Join
         // any thread under a channel we watch (listenChannels / channelDirectories)
@@ -3351,6 +3481,7 @@ function handleDispatch(token: string, eventName: string, data: any): void {
       if (data.threads) {
         for (const thread of data.threads) {
           trackKnownThread(thread.id, thread.parent_id, thread.name);
+          if (data.guild_id) channelGuildIds.set(thread.id, data.guild_id);
         }
       }
       break;
@@ -3366,6 +3497,11 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
       // deadline (#17).
       clearHelloDeadline();
       heartbeatIntervalMs = payload.d.heartbeat_interval;
+      // Where this connection's gap began (#18): the last ACK before it. Taken
+      // before startHeartbeat — this socket's own first (jittered, possibly
+      // sub-second) ACK would otherwise move it — and kept across failed attempts
+      // until a RESUMED replay or the IDENTIFY backfill accounts for the gap.
+      if (backfillFromAlive === null) backfillFromAlive = lastGatewayAlive;
       startHeartbeat();
       if (gatewaySessionId && lastSequence !== null) {
         sendResume(token);
@@ -3376,6 +3512,9 @@ function handleGatewayPayload(token: string, payload: GatewayPayload): void {
 
     case GatewayOp.HEARTBEAT_ACK:
       heartbeatAcked = true;
+      // "Gateway alive" marker (#18): an ACK, not a heartbeat merely sent — a
+      // dead socket still sends heartbeats, only a live one gets them ACKed.
+      recordGatewayAlive();
       break;
 
     case GatewayOp.HEARTBEAT:
@@ -3563,6 +3702,7 @@ export function startGateway(debug = false): void {
   (async () => {
     await ensureProjectClaudeMd();
     await loadSweepDmChannels();
+    await loadGatewayAlive();
     connectGateway(config.token);
     startGatewaySweep(config.token);
   })().catch((err) => {
@@ -3586,6 +3726,7 @@ export async function discord() {
   if (discordDebug) console.log("  Debug: enabled");
 
   await loadSweepDmChannels();
+  await loadGatewayAlive();
   connectGateway(config.token);
   startGatewaySweep(config.token);
   // Keep process alive

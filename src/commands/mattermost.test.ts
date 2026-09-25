@@ -2,12 +2,15 @@ import { describe, expect, it } from "bun:test";
 import {
   channelTriggerReason,
   isMattermostAllowed,
+  mattermostPingFrame,
   type MattermostPost,
   type MattermostPosted,
   type MattermostPostedEvent,
   mattermostPostToInbound,
   parsePostedEvent,
   resolveRespondToAll,
+  WS_IDLE_TIMEOUT_MS,
+  WS_PING_INTERVAL_MS,
 } from "./mattermost";
 
 const BOT = "botuserid00000000000000000";
@@ -172,5 +175,21 @@ describe("resolveRespondToAll", () => {
   it("falls back to the global flag", () => {
     expect(resolveRespondToAll(CH, { respondToAllChannelMessages: true })).toBe(true);
     expect(resolveRespondToAll(CH, {})).toBe(false);
+  });
+});
+
+// The runtime answers the server's protocol-level pings itself, so onmessage never
+// saw them: 316 of 317 reconnects on 2026-09-17 were a healthy socket that had
+// merely been quiet for 75s. Our own pings make the server send a frame.
+describe("websocket keepalive", () => {
+  it("pings often enough that one lost pong never trips the idle timeout", () => {
+    expect(WS_PING_INTERVAL_MS * 2).toBeLessThan(WS_IDLE_TIMEOUT_MS);
+  });
+  it("sends the web client's ping frame", () => {
+    expect(JSON.parse(mattermostPingFrame(7))).toEqual({ seq: 7, action: "ping" });
+  });
+  it("ignores the pong that comes back", () => {
+    const pong = { status: "OK", seq_reply: 7, data: { text: "pong" } } as unknown as MattermostPostedEvent;
+    expect(parsePostedEvent(pong)).toBeNull();
   });
 });
