@@ -35,8 +35,14 @@ import { isLaneAllowedForUser, laneDenialReason, type UserLanes } from "../user-
 
 const USER_AGENT = "hermes-mattermost/1.0";
 const API_TIMEOUT_MS = 25_000;
-/** Server pings every 30s; miss two and we treat the socket as dead. */
-const WS_IDLE_TIMEOUT_MS = 75_000;
+/** No frame for this long — two missed pongs plus margin — and we treat the socket as dead. */
+export const WS_IDLE_TIMEOUT_MS = 75_000;
+/**
+ * Application-level ping cadence, as Mattermost's own web client does. The
+ * server's protocol-level pings are answered by the runtime and never reach
+ * onmessage, so without these a quiet-but-healthy socket looked dead every 75s.
+ */
+export const WS_PING_INTERVAL_MS = 30_000;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
 /** How far back a cold start (no cursor file) is willing to look. */
@@ -720,6 +726,15 @@ async function isOurThread(
 }
 
 /**
+ * The keepalive frame, as Mattermost's own web client sends it. The server
+ * answers `{status: "OK", seq_reply, data: {text: "pong"}}` — a frame with no
+ * `event`, so it re-arms the idle timer and is otherwise ignored.
+ */
+export function mattermostPingFrame(seq: number): string {
+  return JSON.stringify({ seq, action: "ping" });
+}
+
+/**
  * One socket lifetime: connect, authenticate, back-fill the gap, then stream
  * until the socket closes or goes silent. Resolves on a clean stop; throws so
  * the caller's backoff handles anything else.
@@ -738,6 +753,9 @@ function runSocket(
     const ws = new WebSocket(wsUrl);
     let settled = false;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let pingTimer: ReturnType<typeof setInterval> | undefined;
+    // Client→server frame numbering, shared by the auth challenge and the pings.
+    let nextSeq = 1;
     // Serialise ingest: two overlapping handlers would interleave writeSince.
     let queue: Promise<void> = Promise.resolve();
 
@@ -745,6 +763,7 @@ function runSocket(
       if (settled) return;
       settled = true;
       if (idleTimer) clearTimeout(idleTimer);
+      if (pingTimer) clearInterval(pingTimer);
       try {
         ws.close();
       } catch {
@@ -765,7 +784,7 @@ function runSocket(
       // Header-free auth: the frame the Mattermost web client itself sends.
       ws.send(
         JSON.stringify({
-          seq: 1,
+          seq: nextSeq++,
           action: "authentication_challenge",
           data: { token: config.token },
         }),
@@ -786,6 +805,19 @@ function runSocket(
 
       if (raw.event === "hello") {
         console.log("  Mattermost websocket authenticated");
+        // Pings only once authenticated — the server rejects anything else
+        // before that. Each pong is a frame, which is the whole point.
+        if (!pingTimer) {
+          pingTimer = setInterval(() => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            try {
+              ws.send(mattermostPingFrame(nextSeq++));
+            } catch {
+              // A socket that cannot carry a ping will not carry a pong either;
+              // the idle timer notices.
+            }
+          }, WS_PING_INTERVAL_MS);
+        }
         // The gap: everything posted while we were disconnected. Do it here,
         // not at connect, so we only back-fill on a socket the server accepted.
         queue = queue.then(async () => {
