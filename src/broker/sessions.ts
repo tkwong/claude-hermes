@@ -62,7 +62,7 @@ import { laneProtocolError } from "./lane-protocol-error";
  * stops an off-by-a-few-ms miss from reading as "no evidence".
  */
 const PROTOCOL_LOOKBACK_MS = 60_000;
-import { planLaneFallback } from "./lane-fallback";
+import { type LaneFallbackPlan, planLaneFallback } from "./lane-fallback";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -154,6 +154,22 @@ export interface SessionEntry {
    * retry lands one full upstreamHoldRetryMs later.
    */
   upstreamHold?: { owedAt: number; lastRetryAt: number; count: number };
+  /** The fallback plan and the --model this lane was last spawned with — the
+   *  model_cooldown hop walks `fallbackPlan.fallbackModel` from `launchModel`.
+   *  Every spawn restamps both. */
+  fallbackPlan?: LaneFallbackPlan;
+  launchModel?: string;
+  /**
+   * model_cooldown hop (2026-09-23). Keyed by the owed row, like `upstreamHold`.
+   * `model` is the fallbackModel entry (possibly a decoy) the next spawn launches
+   * on; `left` the cooled models already hopped away from, so a stale render of
+   * the same error can never hop twice. Sticky until the lane's next spawn for a
+   * DIFFERENT owed row, which launches on the lane's own model again — as does the
+   * fresh entry after an idle-reap or a daemon restart (the registry snapshot
+   * carries it, but reconcileOnBoot never reads it back). Nothing recycles a lane
+   * back early: a lane that answered on the fallback keeps running on it.
+   */
+  modelHop?: { owedAt: number; model: string; left: string[] };
   /** The owedAt already announced by the busy-defer's ⏳ one-shot status, so a
    *  long busy stretch posts ONE notice per owed row, not one per 30s sweep. */
   deferNotedOwedAt?: number;
@@ -1390,6 +1406,9 @@ export function recycleReasonCategory(reason: string): string {
   // AUTOMATED — tested before the operator bucket so the #84 evidence separates
   // them from real operator /reset actions.
   if (r.includes("context-relief")) return "context-relief";
+  // The model_cooldown hop rides the same manual machinery (no backoff, no breaker)
+  // and is just as automated; its reason names a model, so it is tested this early.
+  if (r.includes("model_cooldown")) return "model-hop";
   // Operator-initiated (/reset, /recycle) — kept separate from the automatic
   // watchdog evidence. The tally-increment site also forces this via the `manual`
   // flag; matching the strings here keeps the pure function self-complete.
@@ -2053,6 +2072,26 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           `those entries are NOT in the chain`,
       );
     }
+    // model_cooldown hop (2026-09-23): the sweep picked a later chain entry for THIS
+    // owed row. Claude Code's own fallbackModel never switches on a rate-limit error,
+    // so the hop is a respawn. Any other row — or a fresh entry after an idle-reap or
+    // daemon restart — starts back on the lane's own model: the only way back.
+    if (
+      entry.modelHop &&
+      (oldestUnansweredAt?.(entry.sessionKey) !== entry.modelHop.owedAt ||
+        !fallbackPlan.fallbackModel?.includes(entry.modelHop.model))
+    ) {
+      entry.modelHop = undefined;
+    }
+    const launchModel = entry.modelHop?.model ?? spawnModel;
+    entry.fallbackPlan = fallbackPlan;
+    entry.launchModel = launchModel;
+    if (entry.modelHop) {
+      log(
+        `lane ${entry.sessionKey} spawning on fallback ` +
+          `${fallbackPlan.modelOverrides?.[launchModel] ?? launchModel} (model_cooldown hop)`,
+      );
+    }
     const enableSettings = JSON.stringify({
       tui: "default",
       enabledPlugins: { [channelPlugin]: true },
@@ -2135,7 +2174,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       "--channels",
       `plugin:${channelPlugin}`,
       ...resumeArgs,
-      ...(spawnModel ? ["--model", spawnModel] : []),
+      ...(launchModel ? ["--model", launchModel] : []),
       ...(spawnEffort ? ["--effort", spawnEffort] : []),
       "--settings",
       argFiles ? argFiles.settings : enableSettings,
@@ -2516,12 +2555,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // #84: count this committed recycle (entry exists → tmux is about to be
       // killed). A manual (/reset, /recycle) recycle is bucketed as "manual" via
       // the flag so it never inflates the automatic-watchdog evidence; every other
-      // recycle buckets by MECHANISM. A context-relief reset rides the manual
-      // machinery but is AUTOMATED — it keeps its own bucket. Observational only.
+      // recycle buckets by MECHANISM. A context-relief reset and a model_cooldown
+      // hop ride the manual machinery but are AUTOMATED — each keeps its own bucket.
+      // Observational only.
+      const category = recycleReasonCategory(reason);
       const tallyBucket =
-        manual && recycleReasonCategory(reason) !== "context-relief"
-          ? "manual"
-          : recycleReasonCategory(reason);
+        manual && category !== "context-relief" && category !== "model-hop" ? "manual" : category;
       recycleCounts.set(tallyBucket, (recycleCounts.get(tallyBucket) ?? 0) + 1);
       // Per-session isolation: kill ONLY this lane's tmux session. Rotate the
       // token FIRST (before any await) so a racing reconnect from the old/wedged
@@ -3286,6 +3325,25 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   unknownHoldMaxPokes <= 0 ||
                   (entry.upstreamHold?.owedAt === owedAt &&
                     entry.upstreamHold.count >= unknownHoldMaxPokes));
+              // model_cooldown hop (2026-09-23). cliproxy latched every credential for
+              // ONE model ("All credentials for model X are cooling down"), so another
+              // model can still answer. Only a model this lane is actually on counts —
+              // its launch model or a chain entry Claude Code's own fallback moved the
+              // turn to — and the next model is the chain entry past BOTH the one it was
+              // launched on and the one that cooled. A model already hopped away from
+              // is a stale render of the same error, never a second hop.
+              const cooled = upstreamBlock?.cooldownModel;
+              const hopChain = entry.fallbackPlan?.fallbackModel ?? [];
+              const wireOf = (m: string) => (entry.fallbackPlan?.modelOverrides?.[m] ?? m).toLowerCase();
+              const cooledAt = cooled === undefined ? -1 : hopChain.findIndex((m) => wireOf(m) === cooled);
+              const hopIndex = Math.max(hopChain.indexOf(entry.launchModel ?? ""), cooledAt) + 1;
+              const cooldownHop =
+                cooled !== undefined &&
+                (cooledAt >= 0 || (entry.launchModel !== undefined && wireOf(entry.launchModel) === cooled)) &&
+                !entry.modelHop?.left.includes(cooled) &&
+                hopIndex < hopChain.length
+                  ? hopChain[hopIndex]
+                  : undefined;
               if (armAndSurfacePrompt(entry, pane, `SLA breach, owed ${owedS}s`)) {
                 // Armed + surfaced. The unconditional bound-timeout above (#71) owns
                 // the deadline; nothing else to do this round.
@@ -3340,6 +3398,27 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                     /* never crash the sweep */
                   }
                 }
+              } else if (cooled !== undefined && cooldownHop !== undefined) {
+                // Claude Code's own fallbackModel never switches on a rate-limit error,
+                // and the hold below only waits out a latch that can last hours or days
+                // (cliproxy reset_seconds). Respawn on the next chain entry instead —
+                // once per entry (modelHop.left), so it cannot loop, and an exhausted
+                // chain falls through to the hold exactly as before. The lane stays on
+                // that model until its next spawn for a different owed row (see modelHop).
+                entry.modelHop = { owedAt, model: cooldownHop, left: [...(entry.modelHop?.left ?? []), cooled] };
+                const target = entry.fallbackPlan?.modelOverrides?.[cooldownHop] ?? cooldownHop;
+                log(`sweep: lane ${entry.sessionKey} SLA breach on a model cooldown (${cooled}: ${upstreamBlock?.line}); hopping to ${target} (${hopIndex + 1}/${hopChain.length}), owed ${owedS}s`);
+                try {
+                  onStatus?.(entry.sessionKey, `🔀 ${cooled} 上游 cooling down（429），轉用 ${target} 再試 / ${cooled} cooling down upstream — retrying on ${target}`);
+                } catch {
+                  /* never crash the sweep */
+                }
+                try {
+                  onAlert?.(entry.sessionKey, `lane hopped on model_cooldown — ${cooled} cooling down, respawning on ${target}: ${upstreamBlock?.line}`);
+                } catch {
+                  /* never crash the sweep */
+                }
+                pending.push(recycleSession(entry.sessionKey, `model_cooldown hop to ${target} (sweep)`, true).catch(() => undefined));
               } else if (upstreamBlock !== null && !unknownHoldExhausted) {
                 // Lane-level failover (2026-08-09): the lane is blocked UPSTREAM
                 // — rate limit / quota / logged out. It renders no spinner, so

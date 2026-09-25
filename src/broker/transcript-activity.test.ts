@@ -333,6 +333,78 @@ test("paneUpstreamBlock: ordinary idle pane / empty pane → null", () => {
   expect(paneUpstreamBlock("")).toBeNull();
 });
 
+// cliproxy model_cooldown (2026-09-23): the cooled model is what the sweep hops
+// away from, so it must survive the 80-col wrap every lane pane actually has.
+test("paneUpstreamBlock: cliproxy model_cooldown names the cooled model, single line", () => {
+  const hit = paneUpstreamBlock(
+    "  ⎿  API Error: Request rejected (429) · All credentials for model claude-fable-5 are cooling down via provider claude\n❯ "
+  );
+  expect(hit?.kind).toBe("rate-limit");
+  expect(hit?.cooldownModel).toBe("claude-fable-5");
+});
+
+test("paneUpstreamBlock: cliproxy model_cooldown wrapped at 80 cols still names the model", () => {
+  const pane = [
+    "  ⏺ working",
+    "  ⎿  API Error: Request rejected (429) · All credentials for model",
+    "     Claude-Opus-5-5 are cooling down via provider claude",
+    "❯ ",
+  ].join("\n");
+  const hit = paneUpstreamBlock(pane);
+  expect(hit?.kind).toBe("rate-limit");
+  expect(hit?.line).toContain("429");
+  expect(hit?.cooldownModel).toBe("claude-opus-5-5");
+});
+
+// The render live lanes actually show (Air daemon.log, 2026-09-23: 274 holds
+// matched exactly this first line): the model id wrapped onto the next line, and
+// cliproxy's "(last error: …)" suffix trailing after it.
+test("paneUpstreamBlock: cliproxy model_cooldown as a live lane renders it", () => {
+  const pane = [
+    "⏺ API Error: Request rejected (429) · All credentials for model",
+    "  claude-opus-5 are cooling down via provider claude (last error:",
+    "  rate_limit_error: This request would exceed your account's rate limit.",
+    "  Please try again later.)",
+    "❯ ",
+  ].join("\n");
+  const hit = paneUpstreamBlock(pane);
+  expect(hit?.kind).toBe("rate-limit");
+  expect(hit?.line).toBe("⏺ API Error: Request rejected (429) · All credentials for model");
+  expect(hit?.cooldownModel).toBe("claude-opus-5");
+});
+
+test("paneUpstreamBlock: a 429 that is not a model cooldown carries no cooldownModel", () => {
+  expect(
+    paneUpstreamBlock("  ⎿  API Error: Request rejected (429) · slow down\n❯ ")?.cooldownModel
+  ).toBeUndefined();
+  expect(
+    paneUpstreamBlock("  You've hit your limit · out of extra usage\n❯ ")?.cooldownModel
+  ).toBeUndefined();
+  // cliproxy's wording when the request carried no model names nothing to hop away from.
+  const noModel = paneUpstreamBlock(
+    "  ⎿  API Error: Request rejected (429) · All credentials for model requested model are cooling down\n❯ "
+  );
+  expect(noModel?.kind).toBe("rate-limit");
+  expect(noModel?.cooldownModel).toBeUndefined();
+});
+
+test("paneUpstreamBlock: auth blocks never carry a cooldownModel", () => {
+  const auth = paneUpstreamBlock("  ⎿  Error: authentication_error\n❯ ");
+  expect(auth?.kind).toBe("auth");
+  expect(auth?.cooldownModel).toBeUndefined();
+  const expired = paneUpstreamBlock("  Not logged in · run /login\n❯ ");
+  expect(expired?.kind).toBe("auth");
+  expect(expired?.cooldownModel).toBeUndefined();
+});
+
+test("paneUpstreamBlock: cliproxy 503 auth_unavailable stays unknown, no cooldownModel", () => {
+  const hit = paneUpstreamBlock(
+    "  ⎿  API Error: 503 auth_unavailable: no auth available (providers=claude)\n❯ "
+  );
+  expect(hit?.kind).toBe("unknown");
+  expect(hit?.cooldownModel).toBeUndefined();
+});
+
 // ── paneAutocompactThrash (context-relief item 2, 2026-08-13) ─────────────────
 // Claude Code trips its own autocompact circuit-breaker when the context refills
 // to the limit within 3 turns of a compact, 3 times running. The lane then just
