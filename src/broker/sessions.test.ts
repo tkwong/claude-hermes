@@ -2372,8 +2372,10 @@ describe("session supervisor (stubbed spawn)", () => {
   // straight to the first non-Claude chain entry. Live render, wrapped at 80 cols.
   const noAuthPane = (providers: string, model = "claude-opus-5") =>
     `  ⏺ API Error: 503 auth_unavailable: no auth available (providers=${providers},\n     model=${model})\n❯ `;
-  const noAuthHops = (alerts: string[]) => alerts.filter((a) => a.startsWith("lane hopped on auth_unavailable")).length;
-  const noAuthHolds = (alerts: string[]) => alerts.filter((a) => /blocked upstream \(no-auth\)/.test(a)).length;
+  const noAuthHops = (alerts: string[]) =>
+    alerts.filter((a) => a.startsWith("lane hopped on auth_unavailable")).length;
+  const noAuthHolds = (alerts: string[]) =>
+    alerts.filter((a) => /blocked upstream \(no-auth\)/.test(a)).length;
 
   test("auth_unavailable hop: providers=claude skips every Claude entry and respawns on the gpt fallback, same session, one notice + one alert", async () => {
     const h = makeHopSup(noAuthPane("claude"));
@@ -2418,7 +2420,11 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-sonnet-4-6");
     expect(noAuthHops(h.alerts)).toBe(1);
     expect(noAuthHolds(h.alerts)).toBe(1);
-    expect(h.statuses.some((t) => t.startsWith("🪪 上游 cliproxy 冇 credential 用得（503 auth_unavailable, providers=claude）"))).toBe(true);
+    expect(
+      h.statuses.some((t) =>
+        t.startsWith("🪪 上游 cliproxy 冇 credential 用得（503 auth_unavailable, providers=claude）")
+      )
+    ).toBe(true);
     await h.sup.shutdown();
   });
 
