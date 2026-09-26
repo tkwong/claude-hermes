@@ -2200,7 +2200,7 @@ describe("session supervisor (stubbed spawn)", () => {
   const coolingPane = (model: string) =>
     `  ⏺ working\n  ⎿  API Error: Request rejected (429) · All credentials for model ${model} are cooling down via provider claude\n❯ `;
 
-  function makeHopSup(pane: string) {
+  function makeHopSup(pane: string, fallbackChain: string[] = ["claude-sonnet-5", "gpt-6-sol"]) {
     const lane = { clock: 9_000_000, pane, owed: 1 as number | null };
     const txFrozen = lane.clock;
     const alerts: string[] = [];
@@ -2221,7 +2221,7 @@ describe("session supervisor (stubbed spawn)", () => {
       sendKeys: () => true,
       claudeSessionExists: () => true, // a transcript on disk: every spawn --resume's it
       model: "claude-opus-5",
-      fallbackChain: ["claude-sonnet-5", "gpt-6-sol"],
+      fallbackChain,
     });
     const start = async () => {
       await sup.ensureSession(HOP_KEY, "/tmp/p");
@@ -2350,11 +2350,6 @@ describe("session supervisor (stubbed spawn)", () => {
       "  ⎿  API Error: Repeated 529 Overloaded errors. The API is at capacity\n❯ ",
       "overload",
     ],
-    [
-      "503 auth_unavailable",
-      "  ⎿  API Error: 503 auth_unavailable: no auth available (providers=claude)\n❯ ",
-      "unknown",
-    ],
   ]) {
     test(`model_cooldown hop: ${label} never hops, even with a chain`, async () => {
       const h = makeHopSup(pane);
@@ -2368,6 +2363,108 @@ describe("session supervisor (stubbed spawn)", () => {
       await h.sup.shutdown();
     });
   }
+
+  // --- auth_unavailable hop off Claude (2026-09-26) -------------------------
+  // cliproxy answers 503 "no auth available (providers=claude)" once it holds no
+  // usable Claude credential at all (mini, 2026/09/26: every account banned or
+  // disabled). No Claude chain entry can answer that, and the lane used to read it
+  // as "unknown" — bounded hold, then recycled onto the same 503. It now jumps
+  // straight to the first non-Claude chain entry. Live render, wrapped at 80 cols.
+  const noAuthPane = (providers: string, model = "claude-opus-5") =>
+    `  ⏺ API Error: 503 auth_unavailable: no auth available (providers=${providers},\n     model=${model})\n❯ `;
+  const noAuthHops = (alerts: string[]) =>
+    alerts.filter((a) => a.startsWith("lane hopped on auth_unavailable")).length;
+  const noAuthHolds = (alerts: string[]) =>
+    alerts.filter((a) => /blocked upstream \(no-auth\)/.test(a)).length;
+
+  test("auth_unavailable hop: providers=claude skips every Claude entry and respawns on the gpt fallback, same session, one notice + one alert", async () => {
+    const h = makeHopSup(noAuthPane("claude"));
+    await h.start();
+    const killsBefore = h.kills();
+
+    await h.breach();
+    expect(h.kills() - killsBefore).toBe(1);
+    const [first, hopped] = h.spawns();
+    expect(h.spawns()).toHaveLength(2);
+    // Straight past claude-sonnet-5 to the decoy modelOverrides rewrites to gpt-6-sol.
+    expect(hopped).toContain("--model claude-sonnet-4-6");
+    expect(hopped).not.toContain("--model claude-sonnet-5");
+    const resumeArg = `--resume ${sessionUuidFor(HOP_KEY)}`;
+    expect(first).toContain(resumeArg);
+    expect(hopped).toContain(resumeArg);
+    expect(h.statuses.filter((t) => t.startsWith("🔀"))).toEqual([
+      "🔀 Claude 所有 credential 都用唔到（503 auth_unavailable），轉用 gpt-6-sol 再試 / no usable Claude credential upstream (503 auth_unavailable) — retrying on gpt-6-sol",
+    ]);
+    expect(noAuthHops(h.alerts)).toBe(1);
+    expect(h.hops()).toBe(0); // not a model_cooldown hop
+    expect(noAuthHolds(h.alerts)).toBe(0);
+    expect(h.sup.recycleTally()).toEqual({ "model-hop": 1 });
+    expect(h.sup.get(HOP_KEY)?.modelHop).toEqual({
+      owedAt: 1,
+      model: "claude-sonnet-4-6",
+      left: ["claude-opus-5"],
+    });
+    await h.sup.shutdown();
+  });
+
+  test("auth_unavailable hop: a stale render after the hop holds as no-auth — never a second hop", async () => {
+    const h = makeHopSup(noAuthPane("claude"));
+    await h.start();
+    const killsBefore = h.kills();
+    await h.breach(); // → gpt-6-sol via its decoy
+    // The respawned lane still shows the Claude 503 (the resumed transcript
+    // re-renders it) — it is on the foreign model now, so there is nowhere to go.
+    for (let i = 0; i < 3; i++) await h.breach();
+    expect(h.kills() - killsBefore).toBe(1);
+    expect(h.spawns()).toHaveLength(2);
+    expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-sonnet-4-6");
+    expect(noAuthHops(h.alerts)).toBe(1);
+    expect(noAuthHolds(h.alerts)).toBe(1);
+    expect(
+      h.statuses.some((t) =>
+        t.startsWith("🪪 上游 cliproxy 冇 credential 用得（503 auth_unavailable, providers=claude）")
+      )
+    ).toBe(true);
+    await h.sup.shutdown();
+  });
+
+  test("auth_unavailable hop: providers=codex (the gpt side itself has no credential) holds, no hop", async () => {
+    const h = makeHopSup(noAuthPane("codex", "gpt-6-sol"));
+    await h.start();
+    const killsBefore = h.kills();
+    for (let i = 0; i < 3; i++) await h.breach();
+    expect(h.kills() - killsBefore).toBe(0);
+    expect(noAuthHops(h.alerts)).toBe(0);
+    expect(noAuthHolds(h.alerts)).toBe(1);
+    expect(h.sup.recycleTally()["model-hop"]).toBeUndefined();
+    await h.sup.shutdown();
+  });
+
+  test("auth_unavailable hop: a chain with no non-Claude entry holds as no-auth — nothing to hop to", async () => {
+    const h = makeHopSup(noAuthPane("claude"), ["claude-sonnet-5"]);
+    await h.start();
+    const killsBefore = h.kills();
+    for (let i = 0; i < 3; i++) await h.breach();
+    expect(h.kills() - killsBefore).toBe(0);
+    expect(h.spawns().some((s) => s.includes("--model claude-sonnet-5"))).toBe(false);
+    expect(noAuthHops(h.alerts)).toBe(0);
+    expect(noAuthHolds(h.alerts)).toBe(1);
+    await h.sup.shutdown();
+  });
+
+  test("auth_unavailable hop: sticky for its owed row only — the next row's spawn is back on Claude", async () => {
+    const h = makeHopSup(noAuthPane("claude"));
+    await h.start();
+    await h.breach(); // → gpt-6-sol, for owed row 1
+    await h.sup.recycleSession(HOP_KEY, "operator /recycle", true);
+    expect(h.spawns()[2]).toContain("--model claude-sonnet-4-6");
+    h.lane.owed = 2;
+    await h.sup.recycleSession(HOP_KEY, "operator /recycle", true);
+    expect(h.spawns()[3]).toContain("--model claude-opus-5");
+    expect(h.sup.get(HOP_KEY)?.modelHop).toBeUndefined();
+    expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-opus-5");
+    await h.sup.shutdown();
+  });
 
   // --- reply-SLA × autocompact thrashing (2026-08-14) -----------------------
   // A thrashing lane defeats every existing branch at once: the compacts keep
@@ -4809,6 +4906,8 @@ test("#84: recycleReasonCategory buckets each known recycle reason to a stable c
   expect(recycleReasonCategory("context-relief reset")).toBe("context-relief");
   // Same for the model_cooldown hop along fallbackChain (2026-09-23).
   expect(recycleReasonCategory("model_cooldown hop to gpt-6-sol (sweep)")).toBe("model-hop");
+  // …and the auth_unavailable hop off Claude (2026-09-26).
+  expect(recycleReasonCategory("auth_unavailable hop to gpt-6-sol (sweep)")).toBe("model-hop");
   expect(recycleReasonCategory("some novel wedge nobody bucketed")).toBe("other");
 });
 

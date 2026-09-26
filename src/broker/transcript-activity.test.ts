@@ -397,12 +397,58 @@ test("paneUpstreamBlock: auth blocks never carry a cooldownModel", () => {
   expect(expired?.cooldownModel).toBeUndefined();
 });
 
-test("paneUpstreamBlock: cliproxy 503 auth_unavailable stays unknown, no cooldownModel", () => {
+// ── cliproxy 503 auth_unavailable (2026-09-26) ───────────────────────────────
+// "no auth available (providers=claude)": the proxy holds no usable credential for
+// that provider at all. Read as "unknown" until the mini hit it live 2026/09/26;
+// the sweep hops a lane off Claude on providers=claude (sessions.ts modelHop).
+
+test("paneUpstreamBlock: cliproxy 503 auth_unavailable (live wrapped render) is no-auth, providers=claude", () => {
+  const hit = paneUpstreamBlock(
+    "  ⏺ API Error: 503 auth_unavailable: no auth available (providers=claude,\n     model=claude-opus-5-5)\n❯ "
+  );
+  expect(hit?.kind).toBe("no-auth");
+  expect(hit?.noAuthProviders).toEqual(["claude"]);
+  expect(hit?.cooldownModel).toBeUndefined();
+  expect(hit?.line).toBe("⏺ API Error: 503 auth_unavailable: no auth available (providers=claude,");
+});
+
+test("paneUpstreamBlock: auth_unavailable on one line, no model= tail", () => {
   const hit = paneUpstreamBlock(
     "  ⎿  API Error: 503 auth_unavailable: no auth available (providers=claude)\n❯ "
   );
-  expect(hit?.kind).toBe("unknown");
-  expect(hit?.cooldownModel).toBeUndefined();
+  expect(hit?.kind).toBe("no-auth");
+  expect(hit?.noAuthProviders).toEqual(["claude"]);
+});
+
+test("paneUpstreamBlock: auth_unavailable lists every provider it names, and stops at model=", () => {
+  const hit = paneUpstreamBlock(
+    "  ⎿  API Error: 503 auth_unavailable: no auth available (providers=Claude, codex, model=x)\n❯ "
+  );
+  expect(hit?.kind).toBe("no-auth");
+  expect(hit?.noAuthProviders).toEqual(["claude", "codex"]);
+});
+
+test("paneUpstreamBlock: a wrap inside the provider name never reads as claude", () => {
+  const hit = paneUpstreamBlock(
+    "  ⎿  API Error: 503 auth_unavailable: no auth available (providers=cla\n     ude, model=claude-opus-5)\n❯ "
+  );
+  expect(hit?.kind).toBe("no-auth");
+  expect(hit?.noAuthProviders).not.toEqual(["claude"]);
+});
+
+test("paneUpstreamBlock: auth_unavailable in ordinary prose is not a block", () => {
+  expect(
+    paneUpstreamBlock("  cliproxy said no auth available (providers=claude) earlier today\n❯ ")
+  ).toBeNull();
+});
+
+test("paneUpstreamBlock: other kinds never carry noAuthProviders", () => {
+  expect(paneUpstreamBlock("  ⎿  Error: authentication_error\n❯ ")?.noAuthProviders).toBeUndefined();
+  expect(
+    paneUpstreamBlock(
+      "  ⎿  API Error: Request rejected (429) · All credentials for model claude-opus-5 are cooling down via provider claude\n❯ "
+    )?.noAuthProviders
+  ).toBeUndefined();
 });
 
 // ── paneAutocompactThrash (context-relief item 2, 2026-08-13) ─────────────────
