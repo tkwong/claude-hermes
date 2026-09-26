@@ -62,7 +62,7 @@ import { laneProtocolError } from "./lane-protocol-error";
  * stops an off-by-a-few-ms miss from reading as "no evidence".
  */
 const PROTOCOL_LOOKBACK_MS = 60_000;
-import { type LaneFallbackPlan, planLaneFallback } from "./lane-fallback";
+import { isNativeModelId, type LaneFallbackPlan, planLaneFallback } from "./lane-fallback";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -155,14 +155,15 @@ export interface SessionEntry {
    */
   upstreamHold?: { owedAt: number; lastRetryAt: number; count: number };
   /** The fallback plan and the --model this lane was last spawned with — the
-   *  model_cooldown hop walks `fallbackPlan.fallbackModel` from `launchModel`.
-   *  Every spawn restamps both. */
+   *  model_cooldown and auth_unavailable hops walk `fallbackPlan.fallbackModel`
+   *  from `launchModel`. Every spawn restamps both. */
   fallbackPlan?: LaneFallbackPlan;
   launchModel?: string;
   /**
-   * model_cooldown hop (2026-09-23). Keyed by the owed row, like `upstreamHold`.
+   * model_cooldown hop (2026-09-23), and the auth_unavailable hop off Claude
+   * (2026-09-26). Keyed by the owed row, like `upstreamHold`.
    * `model` is the fallbackModel entry (possibly a decoy) the next spawn launches
-   * on; `left` the cooled models already hopped away from, so a stale render of
+   * on; `left` the (wire) models already hopped away from, so a stale render of
    * the same error can never hop twice. Sticky until the lane's next spawn for a
    * DIFFERENT owed row, which launches on the lane's own model again — as does the
    * fresh entry after an idle-reap or a daemon restart (the registry snapshot
@@ -1408,7 +1409,8 @@ export function recycleReasonCategory(reason: string): string {
   if (r.includes("context-relief")) return "context-relief";
   // The model_cooldown hop rides the same manual machinery (no backoff, no breaker)
   // and is just as automated; its reason names a model, so it is tested this early.
-  if (r.includes("model_cooldown")) return "model-hop";
+  // So does the auth_unavailable hop off Claude (2026-09-26).
+  if (r.includes("model_cooldown") || r.includes("auth_unavailable")) return "model-hop";
   // Operator-initiated (/reset, /recycle) — kept separate from the automatic
   // watchdog evidence. The tally-increment site also forces this via the `manual`
   // flag; matching the strings here keeps the pure function self-complete.
@@ -2072,10 +2074,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           `those entries are NOT in the chain`,
       );
     }
-    // model_cooldown hop (2026-09-23): the sweep picked a later chain entry for THIS
-    // owed row. Claude Code's own fallbackModel never switches on a rate-limit error,
-    // so the hop is a respawn. Any other row — or a fresh entry after an idle-reap or
-    // daemon restart — starts back on the lane's own model: the only way back.
+    // model_cooldown / auth_unavailable hop (2026-09-23 / 09-26): the sweep picked a
+    // later chain entry for THIS owed row. Claude Code's own fallbackModel never
+    // switches on a rate-limit or a 503, so the hop is a respawn. Any other row — or
+    // a fresh entry after an idle-reap or daemon restart — starts back on the lane's
+    // own model: the only way back.
     if (
       entry.modelHop &&
       (oldestUnansweredAt?.(entry.sessionKey) !== entry.modelHop.owedAt ||
@@ -2089,7 +2092,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (entry.modelHop) {
       log(
         `lane ${entry.sessionKey} spawning on fallback ` +
-          `${fallbackPlan.modelOverrides?.[launchModel] ?? launchModel} (model_cooldown hop)`,
+          `${fallbackPlan.modelOverrides?.[launchModel] ?? launchModel} (model hop)`,
       );
     }
     const enableSettings = JSON.stringify({
@@ -3344,6 +3347,21 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 hopIndex < hopChain.length
                   ? hopChain[hopIndex]
                   : undefined;
+              // auth_unavailable hop (2026-09-26). cliproxy answered 503 "no auth
+              // available (providers=claude)": it holds NO usable Claude credential at
+              // all — every account banned, disabled or latched — so no Claude model
+              // can answer and walking the chain one Claude entry at a time would just
+              // re-hit the same 503. Jump straight to the first non-Claude entry (the
+              // gpt fallback). Only a lane still on Claude hops: one already on the
+              // foreign model that renders this is a stale render, or a 503 naming a
+              // provider a hop cannot route around, and holds as before.
+              const noAuthProviders = upstreamBlock?.noAuthProviders;
+              const claudeDown = noAuthProviders !== undefined && noAuthProviders.every((p) => p === "claude");
+              const onClaude = entry.launchModel === undefined || isNativeModelId(wireOf(entry.launchModel));
+              const noAuthHop =
+                claudeDown && onClaude
+                  ? hopChain.find((m) => !isNativeModelId(wireOf(m)) && !entry.modelHop?.left.includes(wireOf(m)))
+                  : undefined;
               if (armAndSurfacePrompt(entry, pane, `SLA breach, owed ${owedS}s`)) {
                 // Armed + surfaced. The unconditional bound-timeout above (#71) owns
                 // the deadline; nothing else to do this round.
@@ -3419,6 +3437,25 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   /* never crash the sweep */
                 }
                 pending.push(recycleSession(entry.sessionKey, `model_cooldown hop to ${target} (sweep)`, true).catch(() => undefined));
+              } else if (noAuthProviders !== undefined && noAuthHop !== undefined) {
+                // Same respawn as the cooldown hop, same once-per-entry guard. The lane
+                // comes back to Claude on its next spawn for a different owed row.
+                const leftWire = entry.launchModel !== undefined ? wireOf(entry.launchModel) : "default";
+                entry.modelHop = { owedAt, model: noAuthHop, left: [...(entry.modelHop?.left ?? []), leftWire] };
+                const target = entry.fallbackPlan?.modelOverrides?.[noAuthHop] ?? noAuthHop;
+                const providers = noAuthProviders.join(",");
+                log(`sweep: lane ${entry.sessionKey} SLA breach on auth_unavailable (${providers}: ${upstreamBlock?.line}); hopping to ${target}, owed ${owedS}s`);
+                try {
+                  onStatus?.(entry.sessionKey, `🔀 Claude 所有 credential 都用唔到（503 auth_unavailable），轉用 ${target} 再試 / no usable Claude credential upstream (503 auth_unavailable) — retrying on ${target}`);
+                } catch {
+                  /* never crash the sweep */
+                }
+                try {
+                  onAlert?.(entry.sessionKey, `lane hopped on auth_unavailable — no usable ${providers} credential, respawning on ${target}: ${upstreamBlock?.line}`);
+                } catch {
+                  /* never crash the sweep */
+                }
+                pending.push(recycleSession(entry.sessionKey, `auth_unavailable hop to ${target} (sweep)`, true).catch(() => undefined));
               } else if (upstreamBlock !== null && !unknownHoldExhausted) {
                 // Lane-level failover (2026-08-09): the lane is blocked UPSTREAM
                 // — rate limit / quota / logged out. It renders no spinner, so
@@ -3440,6 +3477,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                         upstreamBlock.line
                       : upstreamBlock.kind === "auth"
                       ? "🔑 部機要 /login（lane 上游登入過期），我重啟都冇用 / host needs /login"
+                      : upstreamBlock.kind === "no-auth"
+                      ? `🪪 上游 cliproxy 冇 credential 用得（503 auth_unavailable, providers=${upstreamBlock.noAuthProviders?.join(",") ?? "?"}）— 重啟冇用，要人手喺 cliproxy 救返 / 加 account / cliproxy has no usable credential — holding`
                       : upstreamBlock.kind === "overload"
                         ? "🚦 上游 API 過載（529 at capacity）— 唔係部機死咗，重啟都冇用，等佢回氣會自動接返 / upstream overloaded (529) — holding, resumes by itself"
                         : "🚦 撞正上游 limit / 429，唔重啟住，等佢回氣 / upstream rate-limited — holding";
@@ -3480,6 +3519,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                     const blockWhat =
                       upstreamBlock.kind === "unknown"
                         ? "一個 error"
+                        : upstreamBlock.kind === "no-auth"
+                        ? "上游冇 credential 用得（503 auth_unavailable）"
                         : "上游封鎖（529 / rate limit）";
                     const retryText =
                       `[hermes broker] 你頭先個 turn 撞正${blockWhat}掛咗,唔關你事。` +

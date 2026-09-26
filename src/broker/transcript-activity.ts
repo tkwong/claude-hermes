@@ -136,6 +136,13 @@ export type UpstreamBlockKind =
    * shim can. It comes from laneProtocolError, not from the pane.
    */
   | "protocol"
+  /**
+   * cliproxy's 503 `auth_unavailable: no auth available (providers=…)`
+   * (2026-09-26): the proxy holds NO usable credential for that provider at all —
+   * disabled after a ban, or every one latched. Not "auth": no /login on this
+   * host fixes it, and it read as "unknown" until now (mini, 2026/09/26).
+   */
+  | "no-auth"
   | "unknown";
 export interface UpstreamBlock {
   kind: UpstreamBlockKind;
@@ -145,6 +152,10 @@ export interface UpstreamBlock {
    *  Only ever set on a "rate-limit" block. The sweep hops the lane along
    *  fallback.chain on it instead of holding — see modelHop in sessions.ts. */
   cooldownModel?: string;
+  /** The providers a "no-auth" 503 names, lower-cased (e.g. ["claude"]). Only ever
+   *  set on a "no-auth" block. The sweep hops a lane off Claude on it — see
+   *  modelHop in sessions.ts. */
+  noAuthProviders?: string[];
 }
 
 /** Tier 1 — distinctive full-sentence renderings. Claude Code prints these as
@@ -182,6 +193,9 @@ const BLOCK_FRAGMENTS: Array<[RegExp, UpstreamBlockKind]> = [
   [/authentication_error/i, "auth"],
   [/invalid api key/i, "auth"],
   [/401 unauthori[sz]ed/i, "auth"],
+  // Live render (mini, 2026/09/26): "⏺ API Error: 503 auth_unavailable: no auth
+  // available (providers=claude," with " model=claude-opus-5-5)" wrapped below.
+  [/auth_unavailable|no auth available/i, "no-auth"],
 ];
 
 /** A rendered error line, e.g. "API Error: Request rejected (429) …" or
@@ -195,15 +209,32 @@ const ERROR_SHAPED = /^[\s⎿│┃>·✗✘×●⏺*+-]*(?:api\s+)?error\b/i;
  *  just holds, as before. */
 const MODEL_COOLDOWN = /all credentials for model\s+(\S+)\s+are cooling down/i;
 
+/** The provider list of cliproxy's auth_unavailable 503, read off the same joined
+ *  window. It ends at `)` or at the `model=` that follows it; a wrap inside a
+ *  provider name yields a name no rule knows, and that lane just holds. */
+const NO_AUTH_PROVIDERS = /no auth available\s*\(\s*providers=([^)]*)/i;
+
 function upstreamBlockAt(tail: string[], i: number, kind: UpstreamBlockKind): UpstreamBlock {
   const block: UpstreamBlock = { kind, line: truncateSurrogateSafe(tail[i].trim(), 200) };
+  if (kind !== "rate-limit" && kind !== "no-auth") return block;
+  const joined = tail
+    .slice(i, i + 3)
+    .map((l) => l.trim())
+    .join(" ");
   if (kind === "rate-limit") {
-    const joined = tail
-      .slice(i, i + 3)
-      .map((l) => l.trim())
-      .join(" ");
     const m = MODEL_COOLDOWN.exec(joined);
     if (m) block.cooldownModel = m[1].toLowerCase();
+    return block;
+  }
+  const m = NO_AUTH_PROVIDERS.exec(joined);
+  if (m) {
+    const providers: string[] = [];
+    for (const part of m[1].split(",")) {
+      const p = part.trim().toLowerCase();
+      if (p.includes("=")) break; // `model=…` — the provider list is over
+      if (p) providers.push(p);
+    }
+    if (providers.length > 0) block.noAuthProviders = providers;
   }
   return block;
 }
