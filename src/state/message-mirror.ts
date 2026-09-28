@@ -79,3 +79,34 @@ export async function mirrorMessage(input: MirrorInput): Promise<MirrorOutcome> 
     return "failed";
   }
 }
+
+/**
+ * Overwrite the recall copies of inbox rows the usage-policy guard quarantined
+ * (inbox.ts `quarantineOwed`), so a fresh session's recall_memory cannot pull
+ * the refused text back in. Keyed on the same (origin, origin_id) provenance the
+ * live mirror writes; the FTS update trigger re-indexes the new text. The
+ * backfill skips an existing (origin, origin_id), so the redaction sticks.
+ *
+ * Same contract as mirrorMessage: best-effort, never throws, and a row with no
+ * cwd is skipped rather than looked for in the daemon's own state.db.
+ */
+export async function redactMirrored(
+  rows: ReadonlyArray<{ seq: number; cwd: string | undefined }>,
+  text: string
+): Promise<void> {
+  const byCwd = new Map<string, string[]>();
+  for (const r of rows) {
+    if (!r.cwd) continue;
+    byCwd.set(r.cwd, [...(byCwd.get(r.cwd) ?? []), String(r.seq)]);
+  }
+  for (const [cwd, ids] of byCwd) {
+    try {
+      (await getSharedDb(cwd)).run(
+        `UPDATE messages SET content = ? WHERE origin = 'inbox' AND origin_id IN (${ids.map(() => "?").join(",")})`,
+        [text, ...ids]
+      );
+    } catch (err) {
+      console.error(`Failed to redact mirrored messages in ${cwd}:`, err);
+    }
+  }
+}

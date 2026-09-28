@@ -48,6 +48,7 @@ import { hermesDir } from "../paths";
 import {
   lastAssistantTextMs,
   paneAutocompactThrash,
+  panePolicyRefusal,
   paneUpstreamBlock,
   parseContextPct,
   parsePaneStatus,
@@ -187,6 +188,15 @@ export interface SessionEntry {
    *  row. Distinct from the relief-side `thrashAlerted`, which latches per
    *  episode on a lane that owes NOTHING. */
   thrashNotedOwedAt?: number;
+  /** Epoch-ms of each usage-policy auto-reset in the last hour — the loop guard.
+   *  A refusal that survives two resets is not coming from the owed rows (a
+   *  memory file, CLAUDE.md, a re-posted secret), and another reset would only
+   *  quarantine the next innocent message. Runtime-only: a daemon restart
+   *  forgets it, which costs at most two more resets. */
+  policyResets?: number[];
+  /** The owedAt already announced by the usage-policy hold (guard exhausted), so
+   *  a held lane raises ONE alert + ONE channel notice per owed row. */
+  policyNotedOwedAt?: number;
   /**
    * Post-final working-indicator burst (spec 2026-07-19): the lane owes nothing
    * but its pane/transcript show sustained autonomous work. Runtime-only —
@@ -340,6 +350,12 @@ export interface SessionSupervisorOptions {
    *  reply-egress nudge text. Injected from inbox (unansweredSince). Optional —
    *  without it the nudge omits the chat_id. */
   owedChatId?: (sessionKey: string) => string | null;
+  /** Mark every owed (pending/delivered) row of a session answered and return how
+   *  many it closed. Injected from inbox (quarantineOwed). The usage-policy guard
+   *  needs it BEFORE resetting: a fresh session replays owed rows, so without it
+   *  the reset would re-deliver the very message that got refused. Optional —
+   *  unwired, a refusal holds instead of resetting (fail-safe). */
+  quarantineOwed?: (sessionKey: string) => number;
   /** Epoch-ms of the last outbound this lane actually SENT in a chat, or null.
    *  Injected from inbox (lastOutbound). Durable, unlike `entry.lastEgressAt`,
    *  which a daemon restart wipes while the owed row survives. Optional — with
@@ -1411,6 +1427,8 @@ export function recycleReasonCategory(reason: string): string {
   // and is just as automated; its reason names a model, so it is tested this early.
   // So does the auth_unavailable hop off Claude (2026-09-26).
   if (r.includes("model_cooldown") || r.includes("auth_unavailable")) return "model-hop";
+  // The usage-policy auto-reset (2026-09-28) is resetLane too, and just as automated.
+  if (r.includes("usage-policy")) return "policy-refusal";
   // Operator-initiated (/reset, /recycle) — kept separate from the automatic
   // watchdog evidence. The tally-increment site also forces this via the `manual`
   // flag; matching the strings here keeps the pure function self-complete.
@@ -1533,6 +1551,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sendKeysFn = opts.sendKeys ?? tmuxSendKeysRaw;
   const oldestUnansweredAt = opts.oldestUnansweredAt;
   const owedChatId = opts.owedChatId;
+  const quarantineOwedFn = opts.quarantineOwed;
   const lastOutboundAt = opts.lastOutboundAt;
   const nudgeMaxCount = opts.nudgeMaxCount ?? 2;
   const nudgeCooldownMs = opts.nudgeCooldownMs ?? 120_000;
@@ -2563,7 +2582,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // Observational only.
       const category = recycleReasonCategory(reason);
       const tallyBucket =
-        manual && category !== "context-relief" && category !== "model-hop" ? "manual" : category;
+        manual && category !== "context-relief" && category !== "model-hop" && category !== "policy-refusal"
+          ? "manual"
+          : category;
       recycleCounts.set(tallyBucket, (recycleCounts.get(tallyBucket) ?? 0) + 1);
       // Per-session isolation: kill ONLY this lane's tmux session. Rotate the
       // token FIRST (before any await) so a racing reconnect from the old/wedged
@@ -3299,6 +3320,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // lane renders "✳ Compacting conversation…" nearly all the time, so
               // an idle-gated check here would be dead code (2026-08-14).
               const thrash = paneAutocompactThrash(pane);
+              // Idle-gated like upstreamBlock: the refusal is the lane's LAST act,
+              // so a live spinner means it has since moved on.
+              const policyRefusal = busyStatus === null ? panePolicyRefusal(pane) : null;
               // #76 busy-defer, hardened 2026-08-24: only a MOVING status line
               // counts as active work. A live one's elapsed counter ticks every
               // second, so the byte-identical string on two consecutive sweeps
@@ -3365,6 +3389,70 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               if (armAndSurfacePrompt(entry, pane, `SLA breach, owed ${owedS}s`)) {
                 // Armed + surfaced. The unconditional bound-timeout above (#71) owns
                 // the deadline; nothing else to do this round.
+              } else if (policyRefusal !== null) {
+                // Usage-policy refusal (2026-09-28, #alpha-capture): a third party
+                // posted credentials and Anthropic's classifier refused the turn.
+                // The error turn is not a reply, so the row stays owed, and every
+                // generic remedy re-feeds the same content: a nudge types into the
+                // poisoned transcript, a recycle --resumes it, and even /reset
+                // replays the owed row into the fresh session. So: close the owed
+                // rows FIRST (quarantineOwed), THEN reset — the only order that
+                // leaves nothing to replay. The content is never read or relayed;
+                // the channel is told to resend without the secret.
+                // Loop guard: two resets an hour. A refusal that survives them is
+                // coming from somewhere a reset does not clear (a memory file,
+                // CLAUDE.md, the same secret re-posted), and a third would only
+                // quarantine the next innocent message — hold for a human instead.
+                const hourAgo = now() - 3_600_000;
+                entry.policyResets = (entry.policyResets ?? []).filter((t) => t > hourAgo);
+                let closed: number | null = null;
+                if (quarantineOwedFn && entry.policyResets.length < 2) {
+                  try {
+                    closed = quarantineOwedFn(entry.sessionKey);
+                  } catch (e) {
+                    // A reset without the quarantine is the very replay loop this
+                    // guards against — skip it; the next sweep tries again.
+                    log(`sweep: lane ${entry.sessionKey} usage-policy quarantine failed, not resetting: ${e}`);
+                  }
+                }
+                if (closed !== null) {
+                  entry.policyResets.push(now());
+                  log(`sweep: lane ${entry.sessionKey} SLA breach on a usage-policy refusal (owed ${owedS}s); quarantined ${closed} owed row(s), resetting to a fresh session (${entry.policyResets.length}/2 this hour): ${policyRefusal.line}`);
+                  try {
+                    onStatus?.(
+                      entry.sessionKey,
+                      `🛑 Anthropic usage policy 拒答咗（多數係有人貼咗 password / credential）。已隔離 ${closed} 條未覆嘅 message 同開新 session — 要嘅話請重新 send，但唔好再貼 secret；貼咗出嚟嘅 credential 當已外洩，即刻 rotate / usage-policy refusal: quarantined ${closed} owed message(s) and reset the lane — resend without the secret, and rotate anything that was posted`,
+                    );
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                  try {
+                    onAlert?.(entry.sessionKey, `lane hit a usage-policy refusal — quarantined ${closed} owed row(s) and auto-reset (${entry.policyResets.length}/2 this hour); any posted credential must be rotated: ${policyRefusal.line}`);
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                  pending.push(resetLane(entry.sessionKey, "usage-policy refusal auto-reset").catch(() => undefined));
+                } else if (!quarantineOwedFn || entry.policyResets.length >= 2) {
+                  // (A quarantine that threw falls through both arms: logged above,
+                  // retried next sweep, never announced as a spent guard.)
+                  log(`sweep: lane ${entry.sessionKey} SLA breach on a usage-policy refusal (owed ${owedS}s); holding — ${quarantineOwedFn ? "loop guard spent (2 resets this hour)" : "no quarantine seam"}, a recycle would replay the same content`);
+                  if (entry.policyNotedOwedAt !== owedAt) {
+                    entry.policyNotedOwedAt = owedAt;
+                    try {
+                      onStatus?.(
+                        entry.sessionKey,
+                        "🛑 Anthropic usage policy 一路拒答，自動 reset 都救唔到 — 要人手清走嗰段內容（memory / CLAUDE.md / 再貼嘅 secret）再 /reset / usage-policy refusal persists after auto-reset — remove the content by hand, then /reset",
+                      );
+                    } catch {
+                      /* never crash the sweep */
+                    }
+                    try {
+                      onAlert?.(entry.sessionKey, `lane stuck on a usage-policy refusal — SLA holding, no recycle (${quarantineOwedFn ? "2 auto-resets this hour did not clear it" : "quarantine seam not wired"}): ${policyRefusal.line}`);
+                    } catch {
+                      /* never crash the sweep */
+                    }
+                  }
+                }
               } else if (thrash !== null) {
                 // Autocompact thrashing (2026-08-14): the context refills to the
                 // limit within a few turns of every compact, so the lane spends

@@ -343,6 +343,67 @@ export function paneAutocompactThrash(paneText: string): AutocompactThrash | nul
   return null;
 }
 
+/** How many trailing non-empty pane lines the policy-refusal scan may look at.
+ *  NOT UPSTREAM_BLOCK_TAIL_LINES: the refusal is a ~420-char error that an 80-col
+ *  lane wraps over 8 lines, and the real capture (mini #alpha-capture,
+ *  2026/09/28) put its "⏺ API Error" line 14 non-empty lines from the bottom —
+ *  outside the 12-line upstream-block tail, so paneUpstreamBlock returned null on
+ *  it and the SLA nudged and recycled a lane no recycle can help. Sized like
+ *  THRASH_TAIL_LINES for the same asymmetric-cost reason. */
+const POLICY_REFUSAL_TAIL_LINES = 30;
+
+/** An assistant/tool bullet — the start of the lane's latest visible act. */
+const ASSISTANT_BULLET = /^\s*[⏺●]/;
+
+/** Two phrases of the same CLI string; an 80-col wrap can split either, hence
+ *  matched on the bullet line joined with the lines under it. */
+const POLICY_REFUSAL_RE =
+  /violates?\s+our\s+usage\s+policy|blocked\s+under\s+anthropic['’]s\s+usage\s+policy/i;
+
+export interface PolicyRefusal {
+  /** The "⏺ API Error: …" line, trimmed — quoted back in the operator alert. */
+  line: string;
+}
+
+/**
+ * Detect that the lane's LATEST act was Anthropic's usage-policy refusal ("API
+ * Error: Claude Code is unable to respond to this request, which appears to
+ * violate our Usage Policy …"). Pure function over captured tmux pane text.
+ *
+ * Why this exists: the refusal is a deterministic wedge, not a blip. It lands in
+ * the transcript as an error turn, so the owed row never closes; the poisoned
+ * transcript is refused again on every later turn; a recycle or a daemon restart
+ * `--resume`s that same transcript; and even a fresh session is re-poisoned,
+ * because replayFor re-delivers the offending row (2026/09/28: a third party
+ * posted credentials into #alpha-capture and the lane refused 10 times running).
+ * Only "quarantine the owed rows, THEN reset" gets out, which is what the sweep
+ * does on this signal.
+ *
+ * Only the bottom-most bullet counts: a refusal the lane has since moved past
+ * (a later tool call or answer) is history, not a wedge. The ERROR_SHAPED gate
+ * is what keeps a lane that is merely quoting the text — this file, its tests,
+ * the channel conversation about them — from matching.
+ */
+export function panePolicyRefusal(paneText: string): PolicyRefusal | null {
+  const tail = paneText
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .slice(-POLICY_REFUSAL_TAIL_LINES);
+
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (!ASSISTANT_BULLET.test(tail[i])) continue;
+    if (!ERROR_SHAPED.test(tail[i])) return null;
+    const joined = tail
+      .slice(i, i + 4)
+      .map((l) => l.trim())
+      .join(" ");
+    return POLICY_REFUSAL_RE.test(joined)
+      ? { line: truncateSurrogateSafe(tail[i].trim(), 200) }
+      : null;
+  }
+  return null;
+}
+
 /** A transcript row only counts as "the lane answered" if the assistant emitted
  *  PROSE. tool_use-only and thinking-only rows are the lane *working*, which the
  *  busy-defer arm already owns; counting them here would re-create the very

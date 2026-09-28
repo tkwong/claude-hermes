@@ -2602,6 +2602,264 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // --- reply-SLA × usage-policy refusal (2026-09-28) ------------------------
+  // #alpha-capture: a third party posted credentials, Anthropic's classifier
+  // refused the turn, and every generic remedy re-fed the same content — the
+  // nudge typed into the poisoned transcript, the recycle --resumed it, and a
+  // plain /reset replayed the owed row into the fresh session. The only exit is
+  // quarantine the owed rows FIRST, then reset. The pane is the one captured that
+  // day, refusal down; the inbound content above it is deliberately not kept.
+  const SLA_POLICY_RULE = "─".repeat(80);
+  const slaPolicyPane = (status: string) =>
+    [
+      "⏺ API Error: Claude Code is unable to respond to this request, which",
+      "  appears to violate our Usage Policy",
+      "  (https://www.anthropic.com/legal/aup). This request triggered",
+      "  restrictions on violative cyber content and was blocked under",
+      "  Anthropic's Usage Policy. To learn more, see https://platform.claude.c",
+      "  om/docs/en/build-with-claude/refusals-and-fallback. Please double",
+      "  press esc to edit your last message or start a new session for Claude",
+      "  Code to assist with a different task.",
+      "",
+      status,
+      "",
+      SLA_POLICY_RULE,
+      "❯ ",
+      SLA_POLICY_RULE,
+      "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+      `${" ".repeat(61)}100% context used`,
+    ].join("\n");
+  const SLA_POLICY_IDLE = slaPolicyPane("✻ Sautéed for 2s");
+  const killCount = (calls: SpawnCall[]) => calls.filter((c) => c.args[0] === "kill-session").length;
+
+  test("reply-SLA usage-policy: quarantines the owed rows BEFORE the reset, then respawns on a fresh session — one notice, one alert, no nudge", async () => {
+    let clock = 9_000_000;
+    let owed: number | null = 9_000_000;
+    let killsAtQuarantine = -1;
+    const quarantined: string[] = [];
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const statuses: string[] = [];
+    const sent: Array<{ keys: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 1,
+      nudgeMaxCount: 2,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => owed,
+      quarantineOwed: (sk) => {
+        quarantined.push(sk);
+        killsAtQuarantine = killCount(calls);
+        owed = null; // the rows are answered now — nothing left to replay
+        return 2;
+      },
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => SLA_POLICY_IDLE,
+      sendKeys: (_n, keys) => {
+        sent.push({ keys });
+      },
+    });
+    await sup.ensureSession("workspace:aup", "/tmp/p");
+    sup.markPong("workspace:aup");
+    await sup.sweep(); // baseline
+    const killsBefore = killCount(calls);
+    const spawnsBefore = calls.filter((c) => c.args[0] === "new-session").length;
+
+    for (let i = 0; i < 4; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup");
+    }
+    expect(quarantined).toEqual(["workspace:aup"]); // once, for this lane
+    expect(killsAtQuarantine).toBe(killsBefore); // closed BEFORE the kill
+    expect(killCount(calls) - killsBefore).toBe(1);
+    // A reset, not a recycle: the respawn starts a fresh session instead of
+    // --resuming the transcript that holds the refused content.
+    const entry = sup.get("workspace:aup");
+    expect(entry?.freshSessionId).toBeDefined();
+    const respawn = (
+      calls.filter((c) => c.args[0] === "new-session").slice(spawnsBefore)[0]?.args ?? []
+    ).join(" ");
+    expect(respawn).toContain(`--session-id ${entry?.freshSessionId}`);
+    expect(respawn).not.toContain("--resume");
+    expect(sent.filter((s) => s.keys.includes("reply tool"))).toHaveLength(0); // never nudged
+    const notices = statuses.filter((t) => t.includes("🛑"));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("已隔離 2 條");
+    expect(notices[0]).toContain("rotate");
+    const aupAlerts = alerts.filter((a) => /usage-policy refusal/.test(a.msg));
+    expect(aupAlerts).toHaveLength(1);
+    expect(aupAlerts[0].msg).toContain("⏺ API Error: Claude Code is unable");
+    // Automated, so it keeps its own tally bucket instead of inflating "manual".
+    expect(sup.recycleTally()["policy-refusal"]).toBe(1);
+    expect(sup.recycleTally().manual).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: loop guard — two resets an hour, then it holds with one notice + one alert per owed row", async () => {
+    // A refusal that survives two resets is coming from something a reset does
+    // not clear (a memory file, CLAUDE.md, the same secret re-posted). A third
+    // reset would only quarantine the next innocent message.
+    let clock = 9_000_000;
+    let owed: number | null = 9_000_000;
+    const quarantinedAt: number[] = [];
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const statuses: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      idleReapMs: 0, // the hour below has no inbound to keep the lane from being reaped
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => owed,
+      quarantineOwed: () => {
+        quarantinedAt.push(clock);
+        owed = clock; // someone resends straight away, and it is refused again
+        return 1;
+      },
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => SLA_POLICY_IDLE,
+    });
+    await sup.ensureSession("workspace:aup-loop", "/tmp/p");
+    sup.markPong("workspace:aup-loop");
+    await sup.sweep();
+    const killsBefore = killCount(calls);
+
+    for (let i = 0; i < 10; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-loop");
+    }
+    expect(quarantinedAt).toHaveLength(2);
+    expect(killCount(calls) - killsBefore).toBe(2); // no third reset, and no generic recycle either
+    const holds = statuses.filter((t) => t.includes("自動 reset 都救唔到"));
+    expect(holds).toHaveLength(1); // one per owed row, not one per sweep
+    expect(alerts.filter((a) => /stuck on a usage-policy refusal/.test(a.msg))).toHaveLength(1);
+
+    // The guard is per hour, not forever: the first reset rolling out of the
+    // window gives the lane its auto-reset back. Walk the clock sweep by sweep —
+    // one hour-long jump would read as a laptop suspend instead.
+    for (let i = 0; i < 50 && quarantinedAt.length < 3; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-loop");
+    }
+    expect(quarantinedAt).toHaveLength(3);
+    expect(quarantinedAt[2] - quarantinedAt[0]).toBeGreaterThanOrEqual(3_600_000);
+    expect(quarantinedAt[2] - quarantinedAt[0]).toBeLessThan(3_600_000 + 80_000);
+    expect(killCount(calls) - killsBefore).toBe(3);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: with no quarantine seam wired it holds — a plain recycle would replay the refused row", async () => {
+    let clock = 9_000_000;
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 9_000_000,
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      capturePaneText: () => SLA_POLICY_IDLE,
+    });
+    await sup.ensureSession("workspace:aup-noseam", "/tmp/p");
+    sup.markPong("workspace:aup-noseam");
+    await sup.sweep();
+    const killsBefore = killCount(calls);
+
+    for (let i = 0; i < 4; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-noseam");
+    }
+    expect(killCount(calls) - killsBefore).toBe(0);
+    const held = alerts.filter((a) => /stuck on a usage-policy refusal/.test(a.msg));
+    expect(held).toHaveLength(1);
+    expect(held[0].msg).toContain("quarantine seam not wired");
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: a quarantine that throws skips the reset and announces nothing — the next sweep retries", async () => {
+    let clock = 9_000_000;
+    let failing = true;
+    let attempts = 0;
+    const statuses: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 9_000_000,
+      quarantineOwed: () => {
+        attempts++;
+        if (failing) throw new Error("database is locked");
+        return 1;
+      },
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => SLA_POLICY_IDLE,
+    });
+    await sup.ensureSession("workspace:aup-throw", "/tmp/p");
+    sup.markPong("workspace:aup-throw");
+    await sup.sweep();
+    const killsBefore = killCount(calls);
+
+    clock += 80_000;
+    await sup.sweep();
+    sup.markPong("workspace:aup-throw");
+    expect(attempts).toBe(1);
+    expect(killCount(calls) - killsBefore).toBe(0); // a reset without the quarantine replays the row
+    expect(statuses.filter((t) => t.includes("🛑"))).toHaveLength(0); // not a spent guard — say nothing
+
+    failing = false;
+    clock += 30_000;
+    await sup.sweep();
+    expect(attempts).toBe(2);
+    expect(killCount(calls) - killsBefore).toBe(1);
+    expect(statuses.filter((t) => t.includes("已隔離 1 條"))).toHaveLength(1);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: a live spinner below an old refusal is work, not the wedge — no quarantine", async () => {
+    // The refusal is the lane's LAST act only while the pane is idle. A ticking
+    // status line means it has moved on to a later turn.
+    let clock = 9_000_000;
+    let quarantines = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 9_000_000,
+      quarantineOwed: () => {
+        quarantines++;
+        return 1;
+      },
+      // The elapsed counter ticks with the clock, so it is never read as frozen.
+      capturePaneText: () =>
+        slaPolicyPane(`✶ Germinating… (${Math.round((clock - 9_000_000) / 1000)}s · esc to interrupt)`),
+    });
+    await sup.ensureSession("workspace:aup-busy", "/tmp/p");
+    sup.markPong("workspace:aup-busy");
+    await sup.sweep();
+
+    for (let i = 0; i < 4; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-busy");
+    }
+    expect(quarantines).toBe(0);
+    await sup.shutdown();
+  });
+
   test("composerText: extracts the input-box content between the last rule pair (stuck submit detector)", () => {
     const stuck = [
       "  some scrollback",
@@ -4166,6 +4424,8 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.recycleSession("workspace:tally", "context-relief reset", true);
     // So is a model_cooldown hop (2026-09-23): manual=true, automated, own bucket.
     await sup.recycleSession("workspace:tally", "model_cooldown hop to claude-sonnet-5 (sweep)", true);
+    // …and the usage-policy auto-reset (2026-09-28).
+    await sup.recycleSession("workspace:tally", "usage-policy refusal auto-reset", true);
 
     expect(sup.recycleTally()).toEqual({
       "reply-sla": 1,
@@ -4173,6 +4433,7 @@ describe("session supervisor (stubbed spawn)", () => {
       manual: 1,
       "context-relief": 1,
       "model-hop": 1,
+      "policy-refusal": 1,
     });
     await sup.shutdown();
   });
@@ -4908,6 +5169,8 @@ test("#84: recycleReasonCategory buckets each known recycle reason to a stable c
   expect(recycleReasonCategory("model_cooldown hop to gpt-6-sol (sweep)")).toBe("model-hop");
   // …and the auth_unavailable hop off Claude (2026-09-26).
   expect(recycleReasonCategory("auth_unavailable hop to gpt-6-sol (sweep)")).toBe("model-hop");
+  // …and the usage-policy auto-reset (2026-09-28).
+  expect(recycleReasonCategory("usage-policy refusal auto-reset")).toBe("policy-refusal");
   expect(recycleReasonCategory("some novel wedge nobody bucketed")).toBe("other");
 });
 

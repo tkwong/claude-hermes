@@ -344,6 +344,60 @@ export function markAnsweredThrough(db: Database, sessionKey: string, seq: numbe
   );
 }
 
+/** What a quarantined message reads as in every copy a lane can read back. */
+export const QUARANTINED_TEXT = "[已隔離 — usage-policy guard 收起咗呢條 message / quarantined by the usage-policy guard]";
+
+export interface QuarantinedRow {
+  seq: number;
+  /** The lane cwd the row was mirrored under (its meta), for the recall copy. */
+  cwd: string | undefined;
+}
+
+/**
+ * Close EVERY pending/delivered row for `sessionKey`, unanswered, and return
+ * them. For the usage-policy guard only (2026-09-28): one of those rows is what
+ * the model refuses, and replayFor would hand it straight back to the fresh
+ * session a reset spawns — so the rows go first, the reset second. The rows are
+ * not deleted; `answered` here means "stop replaying", which the notice says.
+ *
+ * Replay is not the only way back in. A fresh session's `fetch_history` reads
+ * `message_log`, which holds the same inbound text — on 2026-09-28 a manual
+ * /reset came back up, read its history and was refused again. So the log copy
+ * of each closed row is overwritten in the same transaction (matched on its
+ * exact text: the log stores what the inbox stores, and has no seq). The inbox
+ * row itself keeps its text — no lane reads an answered row. The third copy,
+ * the lane's recall mirror, lives in another DB; the caller redacts it by the
+ * returned seqs (message-mirror.ts `redactMirrored`).
+ */
+export function quarantineOwed(db: Database, sessionKey: string): QuarantinedRow[] {
+  return db.transaction(() => {
+    const owed = db
+      .query(
+        `SELECT seq, chat_id, content, meta_json FROM inbox
+         WHERE session_key = ? AND state IN ('pending','delivered')`,
+      )
+      .all(sessionKey) as Array<{ seq: number; chat_id: string; content: string; meta_json: string }>;
+    const now = Date.now();
+    for (const r of owed) {
+      db.run(`UPDATE inbox SET state = 'answered', answered_at = ? WHERE seq = ?`, [now, r.seq]);
+      db.run(
+        `UPDATE message_log SET content = ?
+         WHERE session_key = ? AND chat_id = ? AND direction = 'in' AND content = ?`,
+        [QUARANTINED_TEXT, sessionKey, r.chat_id, r.content],
+      );
+    }
+    return owed.map((r) => {
+      let cwd: string | undefined;
+      try {
+        cwd = (JSON.parse(r.meta_json) as InboxMeta).cwd || undefined;
+      } catch {
+        cwd = undefined;
+      }
+      return { seq: r.seq, cwd };
+    });
+  })();
+}
+
 // --- workflow-completion watches (#55) ---
 //
 // Active workflow watches live in the same broker DB as the inbox (one storage,
