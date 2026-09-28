@@ -160,24 +160,46 @@ sqlite3 inbox.db \
 **Usage-policy refusal.** When someone posts a credential (or anything else
 Anthropic's classifier refuses), the lane's turn ends on `⏺ API Error: … usage
 policy` and every generic remedy re-feeds it: the nudge types into the same
-transcript, a recycle `--resume`s it, and `/reset` replays the owed row. The SLA
-sweep handles it: on an idle pane ending on that bullet it marks the lane's
-owed rows `answered` **first**, then resets to a fresh session, with one 🛑
-channel notice (resend without the secret, rotate what was posted) and one
-alert. Two auto-resets per lane per hour at most; after that it holds and
-alerts once per owed row, because what a reset does not clear (memory,
-CLAUDE.md, the same secret posted again) is the source. Fix that, then
-quarantine by hand and `/reset`:
+transcript, a recycle `--resume`s it, and `/reset` replays the owed row. Even a
+clean fresh session reads the text back: it calls `fetch_history` (served from
+`message_log`) and `recall_memory` (the lane's `<cwd>/.claude/hermes/state.db`
+`messages` mirror), and both hold a copy — a hand `/reset` on 2026-09-28 was
+refused again that way. The SLA sweep handles it: on an idle pane ending on
+that bullet it **first** quarantines the lane's owed rows — marks them
+`answered` and overwrites their `message_log` and recall copies with a
+bilingual `[已隔離 … / quarantined …]` placeholder — then resets to a fresh
+session, with one 🛑 channel notice (resend without the secret, rotate what was
+posted) and one alert. The `inbox` row keeps its text as the forensic record;
+nothing replays an answered row. Two auto-resets per lane per hour at most;
+after that it holds and alerts once per owed row, because what a reset does not
+clear (memory, CLAUDE.md, the same secret posted again) is the source. Fix
+that, then quarantine by hand — blank the history copy **before** closing the
+row, since the match is on the still-owed row — and `/reset`:
 
 ```bash
-sqlite3 inbox.db \
-  "UPDATE inbox SET state='answered', answered_at=CAST(strftime('%s','now') AS INTEGER)*1000
-   WHERE session_key='<key>' AND state IN ('pending','delivered')"
+sqlite3 inbox.db <<'SQL'
+.timeout 8000
+UPDATE message_log SET content='[quarantined]'
+ WHERE direction='in' AND EXISTS (SELECT 1 FROM inbox i
+   WHERE i.session_key=message_log.session_key AND i.chat_id=message_log.chat_id
+     AND i.content=message_log.content AND i.session_key='<key>'
+     AND i.state IN ('pending','delivered'));
+UPDATE inbox SET state='answered', answered_at=CAST(strftime('%s','now') AS INTEGER)*1000
+ WHERE session_key='<key>' AND state IN ('pending','delivered');
+SQL
 ```
 
+Then blank the recall copies in the lane's `state.db` (`UPDATE messages SET
+content='[quarantined]' WHERE origin='inbox' AND origin_id IN ('<seq>',…)`;
+the FTS trigger re-indexes). To reset from the host instead of the channel:
+move the transcript aside, `tmux kill-session` the lane, confirm the `claude`
+pid is gone, then move aside the ~300-byte stub `.jsonl` claude re-creates on
+shutdown — left in place, the respawn `--resume`s it. The broker respawns the
+lane fresh within about a minute.
+
 Do not open the quarantined rows to check them — they carry the secret, and
-reading them into any session re-feeds the classifier. Rotating the posted
-credential is always a human step.
+reading them into any session re-feeds the classifier. Select by id and print
+counts only. Rotating the posted credential is always a human step.
 
 ---
 
