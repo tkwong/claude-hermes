@@ -157,6 +157,28 @@ sqlite3 inbox.db \
    WHERE state != 'answered'"
 ```
 
+**Usage-policy refusal.** When someone posts a credential (or anything else
+Anthropic's classifier refuses), the lane's turn ends on `⏺ API Error: … usage
+policy` and every generic remedy re-feeds it: the nudge types into the same
+transcript, a recycle `--resume`s it, and `/reset` replays the owed row. The SLA
+sweep handles it: on an idle pane ending on that bullet it marks the lane's
+owed rows `answered` **first**, then resets to a fresh session, with one 🛑
+channel notice (resend without the secret, rotate what was posted) and one
+alert. Two auto-resets per lane per hour at most; after that it holds and
+alerts once per owed row, because what a reset does not clear (memory,
+CLAUDE.md, the same secret posted again) is the source. Fix that, then
+quarantine by hand and `/reset`:
+
+```bash
+sqlite3 inbox.db \
+  "UPDATE inbox SET state='answered', answered_at=CAST(strftime('%s','now') AS INTEGER)*1000
+   WHERE session_key='<key>' AND state IN ('pending','delivered')"
+```
+
+Do not open the quarantined rows to check them — they carry the secret, and
+reading them into any session re-feeds the classifier. Rotating the posted
+credential is always a human step.
+
 ---
 
 ## 4. Egress security model
