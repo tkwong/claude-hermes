@@ -17,6 +17,7 @@ import {
   MESSAGE_LOG_CHAT_CAP,
   openInbox,
   pruneAnsweredRows,
+  quarantineOwed,
   readMessageLog,
   recordInbound,
   replayFor,
@@ -205,6 +206,34 @@ describe("maxDeliveredSeq + markDeliveredAnsweredThrough — final-reply widen-c
     expect(getRow(db, b.seq)?.state).toBe("answered");
     expect(getRow(db, c.seq)?.state).toBe("pending"); // at-least-once preserved
     expect(maxDeliveredSeq(db, sk)).toBeNull();
+    closeInbox(db);
+  });
+});
+
+describe("quarantineOwed — usage-policy guard (2026-09-28)", () => {
+  test("closes every owed row (pending AND delivered, wf nudges too) so a reset replays none", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:q";
+    const a = record(db, sk, "a");
+    markDelivered(db, a.seq);
+    const nudge = record(db, sk, `${WORKFLOW_COMPLETE_MSG_PREFIX}${sk}:/p/wf.json`);
+    const b = record(db, sk, "b"); // pending — the lane never saw it
+
+    expect(quarantineOwed(db, sk)).toBe(3);
+
+    expect(replayFor(db, sk)).toEqual([]);
+    for (const r of [a, nudge, b]) expect(getRow(db, r.seq)?.state).toBe("answered");
+    expect(unansweredSince(db, sk)).toBeNull();
+    closeInbox(db);
+  });
+
+  test("leaves other sessions alone and returns 0 when nothing is owed", () => {
+    const db = openInbox(":memory:");
+    const other = record(db, "workspace:other", "o");
+    markDelivered(db, other.seq);
+
+    expect(quarantineOwed(db, "workspace:mine")).toBe(0);
+    expect(getRow(db, other.seq)?.state).toBe("delivered");
     closeInbox(db);
   });
 });

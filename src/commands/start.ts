@@ -924,6 +924,7 @@ export async function start(args: string[] = []) {
       deleteWorkflowWatch,
       loadWorkflowWatches,
       unansweredSince,
+      quarantineOwed,
       latestChatFor,
       getRow,
     } = await import("../broker/inbox");
@@ -1303,6 +1304,9 @@ export async function start(args: string[] = []) {
       // Reply-egress nudge: the owed row's chat_id, named in the nudge text so a
       // compacted lane still knows where to send the recovered answer.
       owedChatId: (sk) => unansweredSince(inboxDb, sk)?.chatId ?? null,
+      // Usage-policy guard (2026-09-28): close the refused rows before the reset
+      // so the fresh session has nothing poisoned to replay.
+      quarantineOwed: (sk) => quarantineOwed(inboxDb, sk),
       lastOutboundAt: (sk, chatId) => lastOutbound(inboxDb, sk, chatId)?.ts ?? null,
       // Idle context-relief cycle (spec 2026-08-05): distill → reset → viking.
       // Thresholds from settings (fail-safe defaults in config.ts); the OpenViking

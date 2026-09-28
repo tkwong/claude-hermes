@@ -549,6 +549,93 @@ test("paneAutocompactThrash: ordinary idle pane / empty pane → null", () => {
   expect(paneAutocompactThrash("")).toBeNull();
 });
 
+// ── panePolicyRefusal (2026-09-28) ────────────────────────────────────────────
+// A third party posted credentials into #alpha-capture; every turn after that
+// came back as the usage-policy refusal, and neither a recycle nor a restart nor
+// a plain reset could get the lane out (the poisoned row replays). The fixture
+// is the mini pane captured that day from the refusal down, footer and all, at
+// the lane's 80 columns. The inbound content above it is deliberately not kept.
+
+import { panePolicyRefusal } from "./transcript-activity";
+
+const REAL_REFUSAL_PANE = [
+  "⏺ API Error: Claude Code is unable to respond to this request, which",
+  "  appears to violate our Usage Policy",
+  "  (https://www.anthropic.com/legal/aup). This request triggered",
+  "  restrictions on violative cyber content and was blocked under",
+  "  Anthropic's Usage Policy. To learn more, see https://platform.claude.c",
+  "  om/docs/en/build-with-claude/refusals-and-fallback. Please double",
+  "  press esc to edit your last message or start a new session for Claude",
+  "  Code to assist with a different task.",
+  "",
+  "✻ Sautéed for 2s",
+  "",
+  "────────────────────────────────────────────────────────────────────────────────",
+  "❯ ",
+  "────────────────────────────────────────────────────────────────────────────────",
+  "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+  "                                                             100% context used",
+].join("\n");
+
+test("panePolicyRefusal: the REAL captured pane, footer and all → hit", () => {
+  expect(panePolicyRefusal(REAL_REFUSAL_PANE)?.line).toStartWith("⏺ API Error: Claude Code is unable");
+});
+
+// Why this needs its own detector: the refusal's first line sits 14 non-empty
+// lines from the bottom, outside the 12-line upstream-block tail, so the older
+// scan never saw it and the SLA nudged and recycled the lane instead.
+test("panePolicyRefusal: the real pane is invisible to paneUpstreamBlock", () => {
+  expect(paneUpstreamBlock(REAL_REFUSAL_PANE)).toBeNull();
+});
+
+test("panePolicyRefusal: a wide pane that renders the refusal on one line → hit", () => {
+  const pane = [
+    "⏺ API Error: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup).",
+    "",
+    "❯ ",
+  ].join("\n");
+  expect(panePolicyRefusal(pane)?.line).toContain("violate our Usage Policy");
+});
+
+test("panePolicyRefusal: a refusal the lane has since moved past → null", () => {
+  const pane = [
+    ...REAL_REFUSAL_PANE.split("\n").slice(0, 8),
+    "",
+    "⏺ Bash(git status --porcelain)",
+    "  ⎿  (No content)",
+    "❯ ",
+  ].join("\n");
+  expect(panePolicyRefusal(pane)).toBeNull();
+});
+
+test("panePolicyRefusal: a lane QUOTING the text is ignored", () => {
+  // Source code and prose about the refusal — the latest bullet is not an error.
+  const source = [
+    "⏺ Read(src/broker/transcript-activity.ts)",
+    '  ⎿  const RE = /violate our usage policy/i; // "API Error: … violate our Usage Policy"',
+    "❯ ",
+  ].join("\n");
+  expect(panePolicyRefusal(source)).toBeNull();
+  const prose = [
+    "⏺ 個 lane 出咗 API Error, which appears to violate our Usage Policy — 要 /reset",
+    "❯ ",
+  ].join("\n");
+  expect(panePolicyRefusal(prose)).toBeNull();
+});
+
+test("panePolicyRefusal: an unrelated API error → null (left to paneUpstreamBlock)", () => {
+  const pane = [
+    "⏺ API Error: Repeated 529 Overloaded errors. The API is at capacity — try again later.",
+    "❯ ",
+  ].join("\n");
+  expect(panePolicyRefusal(pane)).toBeNull();
+});
+
+test("panePolicyRefusal: ordinary idle pane / empty pane → null", () => {
+  expect(panePolicyRefusal("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)")).toBeNull();
+  expect(panePolicyRefusal("")).toBeNull();
+});
+
 // ---------------------------------------------------------------------------
 // lastAssistantTextMs — the reply-SLA's honest "did claude answer?" probe.
 //

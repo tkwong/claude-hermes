@@ -344,6 +344,22 @@ export function markAnsweredThrough(db: Database, sessionKey: string, seq: numbe
   );
 }
 
+/**
+ * Close EVERY pending/delivered row for `sessionKey`, unanswered, and return how
+ * many closed. For the usage-policy guard only (2026-09-28): one of those rows is
+ * what the model refuses, and replayFor would hand it straight back to the fresh
+ * session a reset spawns — so the rows go first, the reset second. The rows are
+ * not deleted; `answered` here means "stop replaying", which the notice says.
+ */
+export function quarantineOwed(db: Database, sessionKey: string): number {
+  return db.run(
+    `UPDATE inbox
+     SET state = 'answered', answered_at = ?
+     WHERE session_key = ? AND state IN ('pending','delivered')`,
+    [Date.now(), sessionKey],
+  ).changes;
+}
+
 // --- workflow-completion watches (#55) ---
 //
 // Active workflow watches live in the same broker DB as the inbox (one storage,
