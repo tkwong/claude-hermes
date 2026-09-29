@@ -413,7 +413,8 @@ type TranscriptRow = {
   timestamp?: unknown;
   isSidechain?: unknown;
   isCompactSummary?: unknown;
-  message?: { content?: unknown } | null;
+  isApiErrorMessage?: unknown;
+  message?: { content?: unknown; model?: unknown } | null;
 };
 
 /**
@@ -453,6 +454,11 @@ export function lastAssistantTextMs(jsonl: string): number | null {
     if (row?.type !== "assistant") continue;
     if (row.isSidechain === true) continue;
     if (row.isCompactSummary) continue;
+    // Claude Code writes an upstream failure ("API Error: …") as a synthetic
+    // assistant TEXT row. Nobody read it — counting it would make every API
+    // error look answered and hide the lane from the recovery ladder.
+    if (row.isApiErrorMessage === true) continue;
+    if (row.message?.model === "<synthetic>") continue;
     const content = row.message?.content;
     if (!Array.isArray(content)) continue;
     const hasText = content.some(

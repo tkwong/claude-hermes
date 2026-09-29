@@ -759,6 +759,39 @@ test("lastAssistantTextMs: a text row with an unusable timestamp → null, not N
   expect(lastAssistantTextMs(badTs)).toBeNull();
 });
 
+// Claude Code writes an upstream failure INTO the transcript as a synthetic
+// assistant text row (shape copied off real hermes lane transcripts,
+// 2026-09-28). Counting it as prose made every API error read as "answered",
+// which sent the SLA down the nudge path instead of the recovery ladder.
+const rowApiError = (ts: string, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    isSidechain: false,
+    type: "assistant",
+    timestamp: ts,
+    message: {
+      model: "<synthetic>",
+      role: "assistant",
+      content: [{ type: "text", text: "API Error: 400 something upstream" }],
+    },
+    isApiErrorMessage: true,
+    error: "invalid_request",
+    ...extra,
+  });
+
+test("lastAssistantTextMs: an isApiErrorMessage row is NOT an answer", () => {
+  expect(lastAssistantTextMs(rowApiError(T2))).toBeNull();
+});
+
+test("lastAssistantTextMs: prose at T1 then an API error at T2 → still T1", () => {
+  const jsonl = [rowAssistantText(T1), rowApiError(T2)].join("\n");
+  expect(lastAssistantTextMs(jsonl)).toBe(Date.parse(T1));
+});
+
+test("lastAssistantTextMs: a <synthetic> model row without the flag is still not an answer", () => {
+  const unflagged = rowApiError(T2, { isApiErrorMessage: undefined });
+  expect(lastAssistantTextMs(unflagged)).toBeNull();
+});
+
 // ── 529 / upstream overload (2026-08-24, the #infra "Asset Management IB
 // Gateway" thread) ───────────────────────────────────────────────────────────
 // The pane below is the real rendering. Before this fix every pattern missed
