@@ -929,6 +929,7 @@ export async function start(args: string[] = []) {
       getRow,
     } = await import("../broker/inbox");
     const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
+    const { makeCanaryProbe } = await import("../broker/canary-probe");
     const { watchTranscriptActivity, parsePaneStatus } = await import("../broker/transcript-activity");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
     const { countEnabledSchedules, fireDueSchedules } = await import("../broker/schedules");
@@ -1313,6 +1314,11 @@ export async function start(args: string[] = []) {
         void redactMirrored(rows, QUARANTINED_TEXT);
         return rows.length;
       },
+      // Unknown-error recovery ladder (2026-09-28): one benign request on the
+      // lane's own transport decides "the row" (quarantine) vs "upstream" (hop /
+      // hold). Only lanes on laneApi can be probed; without it the N-cap keeps
+      // its old give-up behaviour. Spawn-time config, like laneApi itself.
+      canaryProbe: currentSettings.laneApi ? makeCanaryProbe({ laneApi: currentSettings.laneApi }) : undefined,
       lastOutboundAt: (sk, chatId) => lastOutbound(inboxDb, sk, chatId)?.ts ?? null,
       // Idle context-relief cycle (spec 2026-08-05): distill → reset → viking.
       // Thresholds from settings (fail-safe defaults in config.ts); the OpenViking
