@@ -48,6 +48,7 @@ import { hermesDir } from "../paths";
 import {
   lastAssistantTextMs,
   paneAutocompactThrash,
+  panePolicyRefusal,
   paneUpstreamBlock,
   parseContextPct,
   parsePaneStatus,
@@ -187,6 +188,28 @@ export interface SessionEntry {
    *  row. Distinct from the relief-side `thrashAlerted`, which latches per
    *  episode on a lane that owes NOTHING. */
   thrashNotedOwedAt?: number;
+  /** Epoch-ms of each usage-policy auto-reset in the last hour — the loop guard.
+   *  A refusal that survives two resets is not coming from the owed rows (a
+   *  memory file, CLAUDE.md, a re-posted secret), and another reset would only
+   *  quarantine the next innocent message. Runtime-only: a daemon restart
+   *  forgets it, which costs at most two more resets. */
+  policyResets?: number[];
+  /** The owedAt already announced by the usage-policy hold (guard exhausted), so
+   *  a held lane raises ONE alert + ONE channel notice per owed row. */
+  policyNotedOwedAt?: number;
+  /**
+   * Unknown-error recovery ladder (2026-09-28). Keyed by the owed row, like
+   * `upstreamHold`. After one plain SLA recycle fails: `reset` = a fresh session
+   * went out; `canary` = the benign probe is running (`inFlight`), or ran and was
+   * abandoned mid-flight (re-probed next breach); `hopped` = the canary failed on
+   * this model and the lane respawned on a chain model that passed it; `held` = a
+   * verdict was acted on and the ladder is done with this row. Survives recycles
+   * (the entry does) so a row climbs the ladder once, never twice.
+   */
+  ladder?: { owedAt: number; step: "reset" | "canary" | "hopped" | "held"; inFlight?: boolean };
+  /** Epoch-ms of each ladder run in the last hour — the loop guard, same shape
+   *  and same reasoning as `policyResets`. Runtime-only. */
+  ladderRuns?: number[];
   /**
    * Post-final working-indicator burst (spec 2026-07-19): the lane owes nothing
    * but its pane/transcript show sustained autonomous work. Runtime-only —
@@ -340,6 +363,21 @@ export interface SessionSupervisorOptions {
    *  reply-egress nudge text. Injected from inbox (unansweredSince). Optional —
    *  without it the nudge omits the chat_id. */
   owedChatId?: (sessionKey: string) => string | null;
+  /** Mark every owed (pending/delivered) row of a session answered and return how
+   *  many it closed. Injected from inbox (quarantineOwed). The usage-policy guard
+   *  needs it BEFORE resetting: a fresh session replays owed rows, so without it
+   *  the reset would re-deliver the very message that got refused. Optional —
+   *  unwired, a refusal holds instead of resetting (fail-safe). */
+  quarantineOwed?: (sessionKey: string) => number;
+  /**
+   * Unknown-error recovery ladder (2026-09-28): send ONE benign request ("reply
+   * OK") to `model` (a wire id; undefined = the lane's default) over the lane's
+   * own transport. "ok" = 2xx, "fail" = the upstream refused or errored,
+   * "unavailable" = the probe could not run at all. It answers the one question
+   * no error text can: is it the row, or is it upstream? The owed message never
+   * goes into it. Optional — unwired, the SLA keeps its plain N-cap give-up.
+   */
+  canaryProbe?: (model: string | undefined) => Promise<"ok" | "fail" | "unavailable">;
   /** Epoch-ms of the last outbound this lane actually SENT in a chat, or null.
    *  Injected from inbox (lastOutbound). Durable, unlike `entry.lastEgressAt`,
    *  which a daemon restart wipes while the owed row survives. Optional — with
@@ -1411,6 +1449,11 @@ export function recycleReasonCategory(reason: string): string {
   // and is just as automated; its reason names a model, so it is tested this early.
   // So does the auth_unavailable hop off Claude (2026-09-26).
   if (r.includes("model_cooldown") || r.includes("auth_unavailable")) return "model-hop";
+  // The usage-policy auto-reset (2026-09-28) is resetLane too, and just as automated.
+  if (r.includes("usage-policy")) return "policy-refusal";
+  // The unknown-error recovery ladder (2026-09-28) resets / hops through the same
+  // manual machinery; its reasons also say "SLA", so it must be matched first.
+  if (r.includes("recovery-ladder")) return "recovery-ladder";
   // Operator-initiated (/reset, /recycle) — kept separate from the automatic
   // watchdog evidence. The tally-increment site also forces this via the `manual`
   // flag; matching the strings here keeps the pure function self-complete.
@@ -1533,6 +1576,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sendKeysFn = opts.sendKeys ?? tmuxSendKeysRaw;
   const oldestUnansweredAt = opts.oldestUnansweredAt;
   const owedChatId = opts.owedChatId;
+  const quarantineOwedFn = opts.quarantineOwed;
+  const canaryProbe = opts.canaryProbe;
   const lastOutboundAt = opts.lastOutboundAt;
   const nudgeMaxCount = opts.nudgeMaxCount ?? 2;
   const nudgeCooldownMs = opts.nudgeCooldownMs ?? 120_000;
@@ -2563,7 +2608,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // Observational only.
       const category = recycleReasonCategory(reason);
       const tallyBucket =
-        manual && category !== "context-relief" && category !== "model-hop" ? "manual" : category;
+        manual &&
+        category !== "context-relief" &&
+        category !== "model-hop" &&
+        category !== "policy-refusal" &&
+        category !== "recovery-ladder"
+          ? "manual"
+          : category;
       recycleCounts.set(tallyBucket, (recycleCounts.get(tallyBucket) ?? 0) + 1);
       // Per-session isolation: kill ONLY this lane's tmux session. Rotate the
       // token FIRST (before any await) so a racing reconnect from the old/wedged
@@ -3033,6 +3084,223 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   /**
+   * Recovery ladder: stop climbing for this owed row. Holds like the N-cap
+   * give-up — the lane stays live for NEW messages — and speaks once: every
+   * caller is a rung transition, and a `held` row is skipped by the sweep.
+   */
+  function ladderGiveUp(entry: SessionEntry, owedAt: number, owedS: number, why: string): void {
+    entry.ladder = { owedAt, step: "held" };
+    let verdict = "";
+    try {
+      const v = opts.deliveryVerdict?.(entry.cwd);
+      if (v) verdict = ` — ${v}`;
+    } catch {
+      /* a diagnosis is never worth losing the alert over */
+    }
+    log(`sweep: lane ${entry.sessionKey} recovery ladder gave up — ${why} (owed ${owedS}s)${verdict}; holding — needs /recycle or a re-send`);
+    try {
+      onStatus?.(entry.sessionKey, "⚠️ 重啟同開新 session 都覆唔到，已經通知咗 — 要人手 /recycle 或者重新 send / still no reply after recovery attempts — holding; /recycle or resend");
+    } catch {
+      /* never crash the sweep */
+    }
+    try {
+      onAlert?.(entry.sessionKey, `reply-SLA recovery ladder gave up — ${why} (owed ${owedS}s)${verdict}; /recycle or re-send`);
+    } catch {
+      /* never crash the sweep */
+    }
+  }
+
+  /**
+   * Unknown-error recovery ladder (2026-09-28), one rung per call. Reached only
+   * from the SLA N-cap, after one plain recycle failed to clear an owed row whose
+   * error nothing earlier in the breach chain could name. Each rung acts at most
+   * once per owed row:
+   *   1. fresh session — rules out a poisoned transcript or an overfull context;
+   *   2. canary — a fixed benign request on the lane's own model tells "this row"
+   *      from "upstream": ok → quarantine the row + reset; fail → hop to the first
+   *      chain model that passes the same canary; unavailable → hold;
+   *   3. still stuck after a hop → hold.
+   * Never hops on error text (a refusal is not an outage — only a failed benign
+   * canary is), and the owed content never leaves the lane.
+   */
+  function climbRecoveryLadder(
+    entry: SessionEntry,
+    owedAt: number,
+    owedS: number,
+    hopChain: string[],
+    wireOf: (m: string) => string,
+  ): Promise<void> | undefined {
+    const sk = entry.sessionKey;
+    const rung = entry.ladder?.owedAt === owedAt ? entry.ladder : undefined;
+    if (rung === undefined) {
+      // Loop guard, same shape as the usage-policy one: a third stuck row in an
+      // hour means something a reset does not clear, and another quarantine would
+      // only eat the next innocent message.
+      const hourAgo = now() - 3_600_000;
+      entry.ladderRuns = (entry.ladderRuns ?? []).filter((t) => t > hourAgo);
+      if (entry.ladderRuns.length >= 2) {
+        ladderGiveUp(entry, owedAt, owedS, "loop guard spent (2 ladder runs this hour)");
+        return undefined;
+      }
+      entry.ladderRuns.push(now());
+      entry.ladder = { owedAt, step: "reset" };
+      const owedMin = Math.max(1, Math.round(owedS / 60));
+      log(`sweep: lane ${sk} reply-SLA breach survived a recycle (owed ${owedS}s); recovery ladder: fresh session (${entry.ladderRuns.length}/2 this hour)`);
+      try {
+        onStatus?.(sk, `🔁 ${owedMin} 分鐘冇回應，重啟都唔掂，開緊新 session 再試 / no reply ${owedMin}m after a restart — retrying in a fresh session`);
+      } catch {
+        /* never crash the sweep */
+      }
+      return resetLane(sk, "recovery-ladder fresh reset (sweep)");
+    }
+    if (rung.step === "hopped") {
+      ladderGiveUp(entry, owedAt, owedS, "still stuck after a model hop");
+      return undefined;
+    }
+    if (rung.step === "held" || rung.inFlight === true) return undefined;
+    // "reset" (the fresh session did not help either) or "canary" (a probe that
+    // was abandoned mid-flight) → probe now. inFlight is set synchronously so the
+    // next 30s sweep holds instead of starting a second probe.
+    rung.step = "canary";
+    rung.inFlight = true;
+    return runLadderCanary(entry, owedAt, owedS, hopChain, wireOf);
+  }
+
+  async function runLadderCanary(
+    entry: SessionEntry,
+    owedAt: number,
+    owedS: number,
+    hopChain: string[],
+    wireOf: (m: string) => string,
+  ): Promise<void> {
+    try {
+      await ladderCanaryVerdict(entry, owedAt, owedS, hopChain, wireOf);
+    } finally {
+      // Every verdict replaces the rung; one still at "canary" here was abandoned
+      // mid-flight (lane gone, broker stopping) — let the next breach re-probe it.
+      const l = entry.ladder;
+      if (l?.owedAt === owedAt && l.step === "canary") l.inFlight = false;
+    }
+  }
+
+  async function ladderCanaryVerdict(
+    entry: SessionEntry,
+    owedAt: number,
+    owedS: number,
+    hopChain: string[],
+    wireOf: (m: string) => string,
+  ): Promise<void> {
+    const sk = entry.sessionKey;
+    const ask = async (model: string | undefined): Promise<"ok" | "fail" | "unavailable"> => {
+      if (!canaryProbe) return "unavailable";
+      try {
+        return await canaryProbe(model);
+      } catch {
+        return "unavailable";
+      }
+    };
+    // The probes take seconds; by the time one returns the lane may be gone, the
+    // broker stopping, or the row answered — act on none of those.
+    const gone = (): boolean => {
+      if (registry.get(sk) !== entry || shuttingDown || entry.ladder?.owedAt !== owedAt) return true;
+      if (oldestUnansweredAt?.(sk) === owedAt) return false;
+      entry.ladder = undefined;
+      log(`sweep: lane ${sk} recovery ladder: owed row answered while the canary ran; standing down`);
+      return true;
+    };
+    const curWire = entry.launchModel ? wireOf(entry.launchModel) : undefined;
+    let verdict = await ask(curWire);
+    if (verdict === "fail") verdict = await ask(curWire); // one retry: a single 429 / 5xx is noise
+    if (gone()) return;
+
+    if (verdict === "unavailable") {
+      ladderGiveUp(entry, owedAt, owedS, `canary could not run on ${curWire ?? "the default model"}`);
+      return;
+    }
+
+    if (verdict === "ok") {
+      // Upstream answers a trivial request on this very model, and a fresh session
+      // still could not answer the row. Unless the lane DID write an answer that
+      // never reached the reply tool (an egress fault — quarantining would lose a
+      // good row), the row itself is what cannot be processed.
+      const textMs = laneAssistantTextMs(entry);
+      if (textMs !== null && textMs > owedAt) {
+        ladderGiveUp(entry, owedAt, owedS, "upstream answers and the lane wrote a reply after the row, but it never reached the reply tool (egress fault, not the row)");
+        return;
+      }
+      entry.ladder = { owedAt, step: "held" };
+      let closed: number | null = null;
+      try {
+        closed = quarantineOwedFn ? quarantineOwedFn(sk) : null;
+      } catch (e) {
+        // A reset without the quarantine would replay the same row — hold instead.
+        log(`sweep: lane ${sk} recovery ladder quarantine failed, not resetting: ${e}`);
+      }
+      if (closed === null) {
+        ladderGiveUp(entry, owedAt, owedS, `the row looks unprocessable but ${quarantineOwedFn ? "the quarantine failed" : "no quarantine seam is wired"}`);
+        return;
+      }
+      log(`sweep: lane ${sk} recovery ladder: canary ok on ${curWire}, fresh session still stuck — quarantined ${closed} owed row(s), resetting (owed ${owedS}s)`);
+      try {
+        onStatus?.(sk, `🧯 呢條 message 處理唔到，已隔離 ${closed} 條未覆嘅 message 同開新 session，請重新 send / couldn't process this message — quarantined ${closed} owed message(s) and reset, please resend`);
+      } catch {
+        /* never crash the sweep */
+      }
+      try {
+        onAlert?.(sk, `recovery ladder quarantined ${closed} owed row(s) — upstream answers a canary on ${curWire} but a fresh session still could not answer the row (owed ${owedS}s)`);
+      } catch {
+        /* never crash the sweep */
+      }
+      await resetLane(sk, "recovery-ladder quarantine reset (sweep)");
+      return;
+    }
+
+    // "fail": upstream will not answer even a trivial request on this model — the
+    // row is not the problem, so never quarantine it. Hop to the first chain model
+    // that passes the same canary, once per model (modelHop.left), exactly like the
+    // cooldown hop; the lane returns to its own model on the next row's spawn.
+    const left = entry.modelHop?.left ?? [];
+    let tried = 0;
+    for (const m of hopChain) {
+      const w = wireOf(m);
+      if (w === curWire || left.includes(w)) continue;
+      tried += 1;
+      const r = await ask(w);
+      if (gone()) return;
+      if (r !== "ok") continue;
+      const leftWire = curWire ?? "default";
+      entry.modelHop = { owedAt, model: m, left: [...left, leftWire] };
+      entry.ladder = { owedAt, step: "hopped" };
+      const target = entry.fallbackPlan?.modelOverrides?.[m] ?? m;
+      log(`sweep: lane ${sk} recovery ladder: canary failed on ${leftWire}, passed on ${target}; hopping (owed ${owedS}s)`);
+      try {
+        onStatus?.(sk, `🔀 ${leftWire} 上游連簡單 request 都覆唔到，轉用 ${target} 再試 / ${leftWire} failed a trivial request upstream — retrying on ${target}`);
+      } catch {
+        /* never crash the sweep */
+      }
+      try {
+        onAlert?.(sk, `lane hopped by the recovery ladder — canary failed on ${leftWire}, passed on ${target}; respawning (owed ${owedS}s)`);
+      } catch {
+        /* never crash the sweep */
+      }
+      await recycleSession(sk, `recovery-ladder hop to ${target} (sweep)`, true);
+      return;
+    }
+    entry.ladder = { owedAt, step: "held" };
+    log(`sweep: lane ${sk} recovery ladder: canary failed on ${curWire} and on ${tried} chain model(s) — upstream outage, holding; owed row kept (owed ${owedS}s)`);
+    try {
+      onStatus?.(sk, "⚠️ 上游連最簡單嘅 request 都覆唔到，等緊上游恢復 — 你條 message 冇刪 / upstream is not answering even a trivial request — holding, your message is kept");
+    } catch {
+      /* never crash the sweep */
+    }
+    try {
+      onAlert?.(sk, `upstream outage suspected — recovery ladder canary failed on ${curWire} and on ${tried} chain model(s); lane holding, owed row kept (owed ${owedS}s); /recycle once upstream recovers`);
+    } catch {
+      /* never crash the sweep */
+    }
+  }
+
+  /**
    * Low-frequency liveness sweep. The IPC heartbeat can only ping CONNECTED
    * shims, so a lane whose claude/tmux dies while IDLE (no traffic) is invisible
    * to it — it would only self-heal on the next inbound. This sweep closes that
@@ -3299,6 +3567,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // lane renders "✳ Compacting conversation…" nearly all the time, so
               // an idle-gated check here would be dead code (2026-08-14).
               const thrash = paneAutocompactThrash(pane);
+              // Idle-gated like upstreamBlock: the refusal is the lane's LAST act,
+              // so a live spinner means it has since moved on.
+              const policyRefusal = busyStatus === null ? panePolicyRefusal(pane) : null;
               // #76 busy-defer, hardened 2026-08-24: only a MOVING status line
               // counts as active work. A live one's elapsed counter ticks every
               // second, so the byte-identical string on two consecutive sweeps
@@ -3365,6 +3636,70 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               if (armAndSurfacePrompt(entry, pane, `SLA breach, owed ${owedS}s`)) {
                 // Armed + surfaced. The unconditional bound-timeout above (#71) owns
                 // the deadline; nothing else to do this round.
+              } else if (policyRefusal !== null) {
+                // Usage-policy refusal (2026-09-28, #alpha-capture): a third party
+                // posted credentials and Anthropic's classifier refused the turn.
+                // The error turn is not a reply, so the row stays owed, and every
+                // generic remedy re-feeds the same content: a nudge types into the
+                // poisoned transcript, a recycle --resumes it, and even /reset
+                // replays the owed row into the fresh session. So: close the owed
+                // rows FIRST (quarantineOwed), THEN reset — the only order that
+                // leaves nothing to replay. The content is never read or relayed;
+                // the channel is told to resend without the secret.
+                // Loop guard: two resets an hour. A refusal that survives them is
+                // coming from somewhere a reset does not clear (a memory file,
+                // CLAUDE.md, the same secret re-posted), and a third would only
+                // quarantine the next innocent message — hold for a human instead.
+                const hourAgo = now() - 3_600_000;
+                entry.policyResets = (entry.policyResets ?? []).filter((t) => t > hourAgo);
+                let closed: number | null = null;
+                if (quarantineOwedFn && entry.policyResets.length < 2) {
+                  try {
+                    closed = quarantineOwedFn(entry.sessionKey);
+                  } catch (e) {
+                    // A reset without the quarantine is the very replay loop this
+                    // guards against — skip it; the next sweep tries again.
+                    log(`sweep: lane ${entry.sessionKey} usage-policy quarantine failed, not resetting: ${e}`);
+                  }
+                }
+                if (closed !== null) {
+                  entry.policyResets.push(now());
+                  log(`sweep: lane ${entry.sessionKey} SLA breach on a usage-policy refusal (owed ${owedS}s); quarantined ${closed} owed row(s), resetting to a fresh session (${entry.policyResets.length}/2 this hour): ${policyRefusal.line}`);
+                  try {
+                    onStatus?.(
+                      entry.sessionKey,
+                      `🛑 Anthropic usage policy 拒答咗（多數係有人貼咗 password / credential）。已隔離 ${closed} 條未覆嘅 message 同開新 session — 要嘅話請重新 send，但唔好再貼 secret；貼咗出嚟嘅 credential 當已外洩，即刻 rotate / usage-policy refusal: quarantined ${closed} owed message(s) and reset the lane — resend without the secret, and rotate anything that was posted`,
+                    );
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                  try {
+                    onAlert?.(entry.sessionKey, `lane hit a usage-policy refusal — quarantined ${closed} owed row(s) and auto-reset (${entry.policyResets.length}/2 this hour); any posted credential must be rotated: ${policyRefusal.line}`);
+                  } catch {
+                    /* never crash the sweep */
+                  }
+                  pending.push(resetLane(entry.sessionKey, "usage-policy refusal auto-reset").catch(() => undefined));
+                } else if (!quarantineOwedFn || entry.policyResets.length >= 2) {
+                  // (A quarantine that threw falls through both arms: logged above,
+                  // retried next sweep, never announced as a spent guard.)
+                  log(`sweep: lane ${entry.sessionKey} SLA breach on a usage-policy refusal (owed ${owedS}s); holding — ${quarantineOwedFn ? "loop guard spent (2 resets this hour)" : "no quarantine seam"}, a recycle would replay the same content`);
+                  if (entry.policyNotedOwedAt !== owedAt) {
+                    entry.policyNotedOwedAt = owedAt;
+                    try {
+                      onStatus?.(
+                        entry.sessionKey,
+                        "🛑 Anthropic usage policy 一路拒答，自動 reset 都救唔到 — 要人手清走嗰段內容（memory / CLAUDE.md / 再貼嘅 secret）再 /reset / usage-policy refusal persists after auto-reset — remove the content by hand, then /reset",
+                      );
+                    } catch {
+                      /* never crash the sweep */
+                    }
+                    try {
+                      onAlert?.(entry.sessionKey, `lane stuck on a usage-policy refusal — SLA holding, no recycle (${quarantineOwedFn ? "2 auto-resets this hour did not clear it" : "quarantine seam not wired"}): ${policyRefusal.line}`);
+                    } catch {
+                      /* never crash the sweep */
+                    }
+                  }
+                }
               } else if (thrash !== null) {
                 // Autocompact thrashing (2026-08-14): the context refills to the
                 // limit within a few turns of every compact, so the lane spends
@@ -3632,6 +3967,15 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 }
                 if (nudgeHolds) {
                   // handled above — no recycle this sweep
+                } else if (
+                  canaryProbe !== undefined &&
+                  slaMaxRecycles >= 1 &&
+                  entry.ladder?.owedAt === owedAt &&
+                  (entry.ladder.inFlight === true || entry.ladder.step === "held")
+                ) {
+                  // Recovery ladder owns this row: a canary is still out, or a verdict
+                  // was already acted on (and alerted). Hold without burning the N-cap
+                  // counter — the sweep runs every 30s and the ladder speaks once.
                 } else {
                 // N-cap (2026-07-09 incident): don't SLA-recycle the SAME owed row
                 // forever. Track the owedAt streak in a counter immune to the
@@ -3645,7 +3989,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   entry.slaOwedAt = owedAt;
                   entry.slaRecycles = 1;
                 }
-                if (entry.slaRecycles > slaMaxRecycles) {
+                if (canaryProbe !== undefined && slaMaxRecycles >= 1 && entry.slaRecycles > 1) {
+                  // Unknown-error recovery ladder (2026-09-28): the first breach got
+                  // the plain recycle below and it did not help. Everything that
+                  // names its error (usage policy, cooldown, auth, rate limit) was
+                  // handled above; what is left has no code to switch on, so instead
+                  // of recycling the same way N more times, climb: a fresh session →
+                  // a benign canary that tells the row apart from upstream → a
+                  // verdict. Bounded: every rung acts once per owed row.
+                  const step = climbRecoveryLadder(entry, owedAt, owedS, hopChain, wireOf);
+                  if (step) pending.push(step.catch(() => undefined));
+                } else if (entry.slaRecycles > slaMaxRecycles) {
                   if (entry.slaRecycles === slaMaxRecycles + 1) {
                     let verdict = "";
                     try {

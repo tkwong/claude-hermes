@@ -8,8 +8,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyMigrations, closeDb, type Database, openDb } from "./index";
-import { mirrorMessage, writeMirror } from "./message-mirror";
+import { mirrorMessage, redactMirrored, writeMirror } from "./message-mirror";
 import { stateDbFile } from "../paths";
+import { getSharedDb, resetSharedDbCache } from "./shared-db";
 import { search } from "./repos/messages";
 
 let db: Database;
@@ -131,5 +132,59 @@ describe("mirrorMessage", () => {
     const wedged = join(tmp("bad"), "not-a-dir");
     await Bun.write(wedged, "x");
     expect(await mirrorMessage({ ...base, ...msg, cwd: join(wedged, "lane") })).toBe("failed");
+  });
+});
+
+describe("redactMirrored — usage-policy guard (2026-09-28)", () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    await resetSharedDbCache();
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  test("blanks the quarantined inbound rows so recall_memory cannot return them", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hermes-redact-"));
+    dirs.push(dir);
+    const at = { ...base, cwd: dir };
+    await mirrorMessage({ ...at, role: "user", content: "owed turn text", origin: "inbox", originId: "7" });
+    await mirrorMessage({
+      ...at,
+      role: "user",
+      content: "earlier turn text",
+      origin: "inbox",
+      originId: "6",
+    });
+    // Same id, other table: a reply, not the quarantined inbound.
+    await mirrorMessage({
+      ...at,
+      role: "assistant",
+      content: "reply turn text",
+      origin: "message_log",
+      originId: "7",
+    });
+
+    await redactMirrored(
+      [
+        { seq: 7, cwd: dir },
+        { seq: 8, cwd: undefined }, // no cwd: skipped, never the daemon's db
+      ],
+      "[quarantined]"
+    );
+
+    const lane = await getSharedDb(dir);
+    expect(search(lane, "owed").length).toBe(0); // FTS re-indexed, not just the row
+    expect(search(lane, "earlier").length).toBe(1);
+    expect(search(lane, "reply").length).toBe(1);
+    expect(search(lane, "quarantined").length).toBe(1);
+  });
+
+  test("never throws — a redaction failure must not block the reset", async () => {
+    const d = mkdtempSync(join(tmpdir(), "hermes-redact-bad-"));
+    dirs.push(d);
+    const wedged = join(d, "not-a-dir");
+    await Bun.write(wedged, "x");
+    await expect(
+      redactMirrored([{ seq: 1, cwd: join(wedged, "lane") }], "[quarantined]")
+    ).resolves.toBeUndefined();
   });
 });

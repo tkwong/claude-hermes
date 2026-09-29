@@ -2602,6 +2602,644 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  // --- reply-SLA × usage-policy refusal (2026-09-28) ------------------------
+  // #alpha-capture: a third party posted credentials, Anthropic's classifier
+  // refused the turn, and every generic remedy re-fed the same content — the
+  // nudge typed into the poisoned transcript, the recycle --resumed it, and a
+  // plain /reset replayed the owed row into the fresh session. The only exit is
+  // quarantine the owed rows FIRST, then reset. The pane is the one captured that
+  // day, refusal down; the inbound content above it is deliberately not kept.
+  const SLA_POLICY_RULE = "─".repeat(80);
+  const slaPolicyPane = (status: string) =>
+    [
+      "⏺ API Error: Claude Code is unable to respond to this request, which",
+      "  appears to violate our Usage Policy",
+      "  (https://www.anthropic.com/legal/aup). This request triggered",
+      "  restrictions on violative cyber content and was blocked under",
+      "  Anthropic's Usage Policy. To learn more, see https://platform.claude.c",
+      "  om/docs/en/build-with-claude/refusals-and-fallback. Please double",
+      "  press esc to edit your last message or start a new session for Claude",
+      "  Code to assist with a different task.",
+      "",
+      status,
+      "",
+      SLA_POLICY_RULE,
+      "❯ ",
+      SLA_POLICY_RULE,
+      "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+      `${" ".repeat(61)}100% context used`,
+    ].join("\n");
+  const SLA_POLICY_IDLE = slaPolicyPane("✻ Sautéed for 2s");
+  const killCount = (calls: SpawnCall[]) => calls.filter((c) => c.args[0] === "kill-session").length;
+
+  test("reply-SLA usage-policy: quarantines the owed rows BEFORE the reset, then respawns on a fresh session — one notice, one alert, no nudge", async () => {
+    let clock = 9_000_000;
+    let owed: number | null = 9_000_000;
+    let killsAtQuarantine = -1;
+    const quarantined: string[] = [];
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const statuses: string[] = [];
+    const sent: Array<{ keys: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      nudgeCooldownMs: 1,
+      nudgeMaxCount: 2,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => owed,
+      quarantineOwed: (sk) => {
+        quarantined.push(sk);
+        killsAtQuarantine = killCount(calls);
+        owed = null; // the rows are answered now — nothing left to replay
+        return 2;
+      },
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => SLA_POLICY_IDLE,
+      sendKeys: (_n, keys) => {
+        sent.push({ keys });
+      },
+    });
+    await sup.ensureSession("workspace:aup", "/tmp/p");
+    sup.markPong("workspace:aup");
+    await sup.sweep(); // baseline
+    const killsBefore = killCount(calls);
+    const spawnsBefore = calls.filter((c) => c.args[0] === "new-session").length;
+
+    for (let i = 0; i < 4; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup");
+    }
+    expect(quarantined).toEqual(["workspace:aup"]); // once, for this lane
+    expect(killsAtQuarantine).toBe(killsBefore); // closed BEFORE the kill
+    expect(killCount(calls) - killsBefore).toBe(1);
+    // A reset, not a recycle: the respawn starts a fresh session instead of
+    // --resuming the transcript that holds the refused content.
+    const entry = sup.get("workspace:aup");
+    expect(entry?.freshSessionId).toBeDefined();
+    const respawn = (
+      calls.filter((c) => c.args[0] === "new-session").slice(spawnsBefore)[0]?.args ?? []
+    ).join(" ");
+    expect(respawn).toContain(`--session-id ${entry?.freshSessionId}`);
+    expect(respawn).not.toContain("--resume");
+    expect(sent.filter((s) => s.keys.includes("reply tool"))).toHaveLength(0); // never nudged
+    const notices = statuses.filter((t) => t.includes("🛑"));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("已隔離 2 條");
+    expect(notices[0]).toContain("rotate");
+    const aupAlerts = alerts.filter((a) => /usage-policy refusal/.test(a.msg));
+    expect(aupAlerts).toHaveLength(1);
+    expect(aupAlerts[0].msg).toContain("⏺ API Error: Claude Code is unable");
+    // Automated, so it keeps its own tally bucket instead of inflating "manual".
+    expect(sup.recycleTally()["policy-refusal"]).toBe(1);
+    expect(sup.recycleTally().manual).toBeUndefined();
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: loop guard — two resets an hour, then it holds with one notice + one alert per owed row", async () => {
+    // A refusal that survives two resets is coming from something a reset does
+    // not clear (a memory file, CLAUDE.md, the same secret re-posted). A third
+    // reset would only quarantine the next innocent message.
+    let clock = 9_000_000;
+    let owed: number | null = 9_000_000;
+    const quarantinedAt: number[] = [];
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const statuses: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      idleReapMs: 0, // the hour below has no inbound to keep the lane from being reaped
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => owed,
+      quarantineOwed: () => {
+        quarantinedAt.push(clock);
+        owed = clock; // someone resends straight away, and it is refused again
+        return 1;
+      },
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => SLA_POLICY_IDLE,
+    });
+    await sup.ensureSession("workspace:aup-loop", "/tmp/p");
+    sup.markPong("workspace:aup-loop");
+    await sup.sweep();
+    const killsBefore = killCount(calls);
+
+    for (let i = 0; i < 10; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-loop");
+    }
+    expect(quarantinedAt).toHaveLength(2);
+    expect(killCount(calls) - killsBefore).toBe(2); // no third reset, and no generic recycle either
+    const holds = statuses.filter((t) => t.includes("自動 reset 都救唔到"));
+    expect(holds).toHaveLength(1); // one per owed row, not one per sweep
+    expect(alerts.filter((a) => /stuck on a usage-policy refusal/.test(a.msg))).toHaveLength(1);
+
+    // The guard is per hour, not forever: the first reset rolling out of the
+    // window gives the lane its auto-reset back. Walk the clock sweep by sweep —
+    // one hour-long jump would read as a laptop suspend instead.
+    for (let i = 0; i < 50 && quarantinedAt.length < 3; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-loop");
+    }
+    expect(quarantinedAt).toHaveLength(3);
+    expect(quarantinedAt[2] - quarantinedAt[0]).toBeGreaterThanOrEqual(3_600_000);
+    expect(quarantinedAt[2] - quarantinedAt[0]).toBeLessThan(3_600_000 + 80_000);
+    expect(killCount(calls) - killsBefore).toBe(3);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: with no quarantine seam wired it holds — a plain recycle would replay the refused row", async () => {
+    let clock = 9_000_000;
+    const alerts: Array<{ sk: string; msg: string }> = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 9_000_000,
+      onAlert: (sk, msg) => alerts.push({ sk, msg }),
+      capturePaneText: () => SLA_POLICY_IDLE,
+    });
+    await sup.ensureSession("workspace:aup-noseam", "/tmp/p");
+    sup.markPong("workspace:aup-noseam");
+    await sup.sweep();
+    const killsBefore = killCount(calls);
+
+    for (let i = 0; i < 4; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-noseam");
+    }
+    expect(killCount(calls) - killsBefore).toBe(0);
+    const held = alerts.filter((a) => /stuck on a usage-policy refusal/.test(a.msg));
+    expect(held).toHaveLength(1);
+    expect(held[0].msg).toContain("quarantine seam not wired");
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: a quarantine that throws skips the reset and announces nothing — the next sweep retries", async () => {
+    let clock = 9_000_000;
+    let failing = true;
+    let attempts = 0;
+    const statuses: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 9_000_000,
+      quarantineOwed: () => {
+        attempts++;
+        if (failing) throw new Error("database is locked");
+        return 1;
+      },
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => SLA_POLICY_IDLE,
+    });
+    await sup.ensureSession("workspace:aup-throw", "/tmp/p");
+    sup.markPong("workspace:aup-throw");
+    await sup.sweep();
+    const killsBefore = killCount(calls);
+
+    clock += 80_000;
+    await sup.sweep();
+    sup.markPong("workspace:aup-throw");
+    expect(attempts).toBe(1);
+    expect(killCount(calls) - killsBefore).toBe(0); // a reset without the quarantine replays the row
+    expect(statuses.filter((t) => t.includes("🛑"))).toHaveLength(0); // not a spent guard — say nothing
+
+    failing = false;
+    clock += 30_000;
+    await sup.sweep();
+    expect(attempts).toBe(2);
+    expect(killCount(calls) - killsBefore).toBe(1);
+    expect(statuses.filter((t) => t.includes("已隔離 1 條"))).toHaveLength(1);
+    await sup.shutdown();
+  });
+
+  test("reply-SLA usage-policy: a live spinner below an old refusal is work, not the wedge — no quarantine", async () => {
+    // The refusal is the lane's LAST act only while the pane is idle. A ticking
+    // status line means it has moved on to a later turn.
+    let clock = 9_000_000;
+    let quarantines = 0;
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      transcriptMtimeMs: () => 4_000_000,
+      oldestUnansweredAt: () => 9_000_000,
+      quarantineOwed: () => {
+        quarantines++;
+        return 1;
+      },
+      // The elapsed counter ticks with the clock, so it is never read as frozen.
+      capturePaneText: () =>
+        slaPolicyPane(`✶ Germinating… (${Math.round((clock - 9_000_000) / 1000)}s · esc to interrupt)`),
+    });
+    await sup.ensureSession("workspace:aup-busy", "/tmp/p");
+    sup.markPong("workspace:aup-busy");
+    await sup.sweep();
+
+    for (let i = 0; i < 4; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:aup-busy");
+    }
+    expect(quarantines).toBe(0);
+    await sup.shutdown();
+  });
+
+  // --- reply-SLA × unknown-error recovery ladder (2026-09-28) ---------------
+  // An owed row stuck behind an error nothing earlier in the breach chain can
+  // name: a blank pane — no usage-policy text, no cooldown, no auth, no rate
+  // limit. One plain recycle first; then a fresh session; then a benign canary
+  // tells "this row" from "upstream" and the ladder acts once on the verdict.
+  // Same harness as the model_cooldown hop, plus a canary probe.
+  const LADDER_KEY = "workspace:ladder";
+  type LadderVerdict = "ok" | "fail" | "unavailable";
+
+  function makeLadderSup(
+    o: {
+      verdict?: (model: string | undefined) => LadderVerdict | Promise<LadderVerdict>;
+      probe?: false;
+      nextOwed?: () => number | null;
+    } = {}
+  ) {
+    const lane = {
+      clock: 9_000_000,
+      owed: 1 as number | null,
+      textMs: null as number | null,
+      killsAtQuarantine: -1,
+    };
+    const txFrozen = lane.clock;
+    const alerts: string[] = [];
+    const statuses: string[] = [];
+    const probed: Array<string | undefined> = [];
+    const quarantined: number[] = [];
+    const verdict = o.verdict ?? (() => "ok" as const);
+    const { sup, calls } = makeSup({
+      now: () => lane.clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      transcriptMtimeMs: () => txFrozen,
+      transcriptAssistantTextMs: () => lane.textMs,
+      oldestUnansweredAt: () => lane.owed,
+      onAlert: (_sk, msg) => alerts.push(msg),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      capturePaneText: () => "",
+      sendKeys: () => true,
+      // Only the lane's own deterministic transcript is on disk: a fresh id is new.
+      claudeSessionExists: (_cwd: string, uuid: string) => uuid === sessionUuidFor(LADDER_KEY),
+      model: "claude-opus-5",
+      fallbackChain: ["claude-sonnet-5", "gpt-6-sol"],
+      quarantineOwed: () => {
+        quarantined.push(lane.owed ?? -1);
+        lane.killsAtQuarantine = kills();
+        lane.owed = o.nextOwed ? o.nextOwed() : null; // closed — nothing left to replay
+        return 1;
+      },
+      canaryProbe:
+        o.probe === false
+          ? undefined
+          : async (m: string | undefined) => {
+              probed.push(m);
+              return verdict(m);
+            },
+    });
+    const start = async () => {
+      await sup.ensureSession(LADDER_KEY, "/tmp/p");
+      sup.markPong(LADDER_KEY);
+      await sup.sweep(); // baseline — the transcript was just touched
+    };
+    const breach = async () => {
+      lane.clock += 80_000;
+      await sup.sweep();
+      sup.markPong(LADDER_KEY);
+    };
+    const spawns = () => calls.filter((c) => c.args[0] === "new-session").map((c) => c.args.join(" "));
+    const kills = () => calls.filter((c) => c.args[0] === "kill-session").length;
+    const withPrefix = (list: string[], p: string) => list.filter((t) => t.startsWith(p));
+    return { sup, lane, alerts, statuses, probed, quarantined, start, breach, spawns, kills, withPrefix };
+  }
+
+  test("recovery ladder: a plain recycle first, then a fresh session — no probe yet, no alert", async () => {
+    const h = makeLadderSup();
+    await h.start();
+    const k0 = h.kills();
+
+    await h.breach(); // 1st breach: the ordinary recycle, same conversation
+    expect(h.kills() - k0).toBe(1);
+    expect(h.withPrefix(h.statuses, "🔄")).toHaveLength(1);
+    expect(h.spawns()[1]).toContain(`--resume ${sessionUuidFor(LADDER_KEY)}`);
+    expect(h.probed).toEqual([]);
+
+    await h.breach(); // 2nd breach on the same row: rung 1 — a fresh session
+    expect(h.kills() - k0).toBe(2);
+    const fresh = h.sup.get(LADDER_KEY)?.freshSessionId;
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(sessionUuidFor(LADDER_KEY));
+    expect(h.spawns()[2]).toContain(`--session-id ${fresh}`);
+    expect(h.spawns()[2]).not.toContain("--resume");
+    expect(h.withPrefix(h.statuses, "🔁")).toEqual([
+      "🔁 153 分鐘冇回應，重啟都唔掂，開緊新 session 再試 / no reply 153m after a restart — retrying in a fresh session",
+    ]);
+    expect(h.probed).toEqual([]); // the canary waits for the fresh session to fail too
+    expect(h.alerts).toEqual([]);
+    expect(h.sup.get(LADDER_KEY)?.ladder).toEqual({ owedAt: 1, step: "reset" });
+    // Automated like the usage-policy reset — its own bucket, never "manual".
+    expect(h.sup.recycleTally()).toEqual({ "reply-sla": 1, "recovery-ladder": 1 });
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: canary ok on the lane's own model → quarantine the row BEFORE the reset, one notice + one alert, no hop", async () => {
+    const h = makeLadderSup({ verdict: () => "ok" });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const freshBefore = h.sup.get(LADDER_KEY)?.freshSessionId;
+    const k2 = h.kills();
+
+    await h.breach(); // 3rd breach: the fresh session could not answer either → canary
+    expect(h.probed).toEqual(["claude-opus-5"]);
+    expect(h.quarantined).toEqual([1]);
+    expect(h.lane.killsAtQuarantine).toBe(k2); // closed while the lane was still up
+    expect(h.kills() - k2).toBe(1); // then reset
+    const freshAfter = h.sup.get(LADDER_KEY)?.freshSessionId;
+    expect(freshAfter).toBeDefined();
+    expect(freshAfter).not.toBe(freshBefore);
+    expect(h.spawns().at(-1)).toContain(`--session-id ${freshAfter}`);
+    expect(h.spawns().at(-1)).toContain("--model claude-opus-5"); // stays on its own model
+    expect(h.withPrefix(h.statuses, "🧯")).toEqual([
+      "🧯 呢條 message 處理唔到，已隔離 1 條未覆嘅 message 同開新 session，請重新 send / couldn't process this message — quarantined 1 owed message(s) and reset, please resend",
+    ]);
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toStartWith(
+      "recovery ladder quarantined 1 owed row(s) — upstream answers a canary on claude-opus-5"
+    );
+    expect(h.withPrefix(h.statuses, "🔀")).toHaveLength(0);
+    expect(h.sup.get(LADDER_KEY)?.modelHop).toBeUndefined();
+    expect(h.sup.recycleTally()).toEqual({ "reply-sla": 1, "recovery-ladder": 2 });
+
+    // The row is closed: nothing is owed, so nothing more happens.
+    const k3 = h.kills();
+    await h.breach();
+    await h.breach();
+    expect(h.kills()).toBe(k3);
+    expect(h.probed).toHaveLength(1);
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: canary fails on the lane's model (retried once) and passes on the next chain model → hop, row kept; still stuck after the hop → one give-up", async () => {
+    const h = makeLadderSup({ verdict: (m) => (m === "claude-opus-5" ? "fail" : "ok") });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const fresh = h.sup.get(LADDER_KEY)?.freshSessionId;
+    const k2 = h.kills();
+
+    await h.breach();
+    // One retry on the lane's own model (a single 429 / 5xx is noise), then the chain.
+    expect(h.probed).toEqual(["claude-opus-5", "claude-opus-5", "claude-sonnet-5"]);
+    expect(h.quarantined).toEqual([]); // upstream is the problem, never the row
+    expect(h.kills() - k2).toBe(1);
+    expect(h.spawns().at(-1)).toContain("--model claude-sonnet-5");
+    expect(h.spawns().at(-1)).toContain(fresh); // the hop keeps the fresh conversation
+    expect(h.sup.get(LADDER_KEY)?.modelHop).toEqual({
+      owedAt: 1,
+      model: "claude-sonnet-5",
+      left: ["claude-opus-5"],
+    });
+    expect(h.withPrefix(h.statuses, "🔀")).toEqual([
+      "🔀 claude-opus-5 上游連簡單 request 都覆唔到，轉用 claude-sonnet-5 再試 / claude-opus-5 failed a trivial request upstream — retrying on claude-sonnet-5",
+    ]);
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toStartWith(
+      "lane hopped by the recovery ladder — canary failed on claude-opus-5, passed on claude-sonnet-5"
+    );
+    expect(h.sup.recycleTally()).toEqual({ "reply-sla": 1, "recovery-ladder": 2 });
+
+    // Still stuck on the new model: the ladder has no rung left → hold, once.
+    const k3 = h.kills();
+    await h.breach();
+    await h.breach();
+    await h.breach();
+    expect(h.kills()).toBe(k3);
+    expect(h.probed).toHaveLength(3);
+    const gaveUp = h.alerts.filter((a) => a.startsWith("reply-SLA recovery ladder gave up"));
+    expect(gaveUp).toHaveLength(1);
+    expect(gaveUp[0]).toContain("still stuck after a model hop");
+    expect(h.withPrefix(h.statuses, "⚠️ 重啟同開新 session")).toHaveLength(1);
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: every Claude model fails the canary, the gpt entry passes → hop spawns on its decoy id, notices name the real model", async () => {
+    const h = makeLadderSup({ verdict: (m) => (m === "gpt-6-sol" ? "ok" : "fail") });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    await h.breach();
+    expect(h.probed).toEqual(["claude-opus-5", "claude-opus-5", "claude-sonnet-5", "gpt-6-sol"]);
+    expect(h.quarantined).toEqual([]);
+    expect(h.sup.get(LADDER_KEY)?.modelHop).toEqual({
+      owedAt: 1,
+      model: "claude-sonnet-4-6",
+      left: ["claude-opus-5"],
+    });
+    expect(h.spawns().at(-1)).toContain("--model claude-sonnet-4-6"); // modelOverrides rewrites it to gpt-6-sol
+    expect(h.withPrefix(h.statuses, "🔀")).toEqual([
+      "🔀 claude-opus-5 上游連簡單 request 都覆唔到，轉用 gpt-6-sol 再試 / claude-opus-5 failed a trivial request upstream — retrying on gpt-6-sol",
+    ]);
+    expect(h.sup.recycleTally()).toEqual({ "reply-sla": 1, "recovery-ladder": 2 });
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: canary fails everywhere → upstream outage: hold, row kept, one alert", async () => {
+    const h = makeLadderSup({ verdict: () => "fail" });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const k2 = h.kills();
+
+    await h.breach();
+    // gpt-6-sol sits in the chain as a native decoy id; the probe asks cliproxy for
+    // what modelOverrides puts on the wire, not for the decoy.
+    expect(h.probed).toEqual(["claude-opus-5", "claude-opus-5", "claude-sonnet-5", "gpt-6-sol"]);
+    expect(h.kills()).toBe(k2);
+    expect(h.quarantined).toEqual([]);
+    expect(h.sup.get(LADDER_KEY)?.modelHop).toBeUndefined();
+    expect(h.withPrefix(h.statuses, "⚠️ 上游")).toEqual([
+      "⚠️ 上游連最簡單嘅 request 都覆唔到，等緊上游恢復 — 你條 message 冇刪 / upstream is not answering even a trivial request — holding, your message is kept",
+    ]);
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toStartWith(
+      "upstream outage suspected — recovery ladder canary failed on claude-opus-5 and on 2 chain model(s)"
+    );
+
+    for (let i = 0; i < 3; i++) await h.breach();
+    expect(h.kills()).toBe(k2);
+    expect(h.probed).toHaveLength(4);
+    expect(h.alerts).toHaveLength(1);
+    expect(h.sup.get(LADDER_KEY)?.slaRecycles).toBe(3); // a held rung does not burn the counter
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: a canary that cannot run → one give-up, no retry, no hop, no quarantine", async () => {
+    const h = makeLadderSup({ verdict: () => "unavailable" });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const k2 = h.kills();
+    await h.breach();
+    for (let i = 0; i < 3; i++) await h.breach();
+    expect(h.probed).toEqual(["claude-opus-5"]);
+    expect(h.kills()).toBe(k2);
+    expect(h.quarantined).toEqual([]);
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toStartWith(
+      "reply-SLA recovery ladder gave up — canary could not run on claude-opus-5"
+    );
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: a probe that throws reads as unavailable — hold, never a hop", async () => {
+    const h = makeLadderSup({
+      verdict: () => {
+        throw new Error("boom");
+      },
+    });
+    await h.start();
+    for (let i = 0; i < 5; i++) await h.breach();
+    expect(h.probed).toEqual(["claude-opus-5"]);
+    expect(h.sup.get(LADDER_KEY)?.modelHop).toBeUndefined();
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toContain("canary could not run");
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: unwired (no canaryProbe) → the plain N-cap exactly as before, no fresh session", async () => {
+    const h = makeLadderSup({ probe: false });
+    await h.start();
+    const k0 = h.kills();
+    for (let i = 0; i < 5; i++) await h.breach();
+    expect(h.kills() - k0).toBe(3);
+    expect(h.withPrefix(h.statuses, "🔄")).toHaveLength(3);
+    expect(h.withPrefix(h.statuses, "🔁")).toHaveLength(0);
+    expect(h.sup.get(LADDER_KEY)?.freshSessionId).toBeUndefined();
+    expect(h.sup.get(LADDER_KEY)?.ladder).toBeUndefined();
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toStartWith("reply-SLA gave up after 3 recycles");
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: loop guard — a third stuck row within the hour gives up instead of eating the next message", async () => {
+    const rows = [2, 3];
+    const h = makeLadderSup({ verdict: () => "ok", nextOwed: () => rows.shift() ?? null });
+    await h.start();
+    for (let i = 0; i < 3; i++) await h.breach(); // row 1: recycle → fresh → canary ok → quarantine
+    for (let i = 0; i < 3; i++) await h.breach(); // row 2: the same again
+    expect(h.quarantined).toEqual([1, 2]);
+    expect(h.lane.owed).toBe(3);
+
+    await h.breach(); // row 3: the plain recycle still runs
+    const k = h.kills();
+    await h.breach(); // …but the ladder has had its 2 runs this hour
+    await h.breach();
+    expect(h.kills()).toBe(k);
+    expect(h.quarantined).toEqual([1, 2]); // row 3 is NOT quarantined
+    expect(h.withPrefix(h.statuses, "🔁")).toHaveLength(2);
+    const guard = h.alerts.filter((a) => a.includes("loop guard spent (2 ladder runs this hour)"));
+    expect(guard).toHaveLength(1);
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: a sweep that overlaps a canary still out holds — no second probe, no recycle, no counter burn", async () => {
+    let release: ((v: LadderVerdict) => void) | undefined;
+    const h = makeLadderSup({
+      verdict: () =>
+        new Promise<LadderVerdict>((r) => {
+          release = r;
+        }),
+    });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const k2 = h.kills();
+
+    h.lane.clock += 80_000;
+    const slow = h.sup.sweep(); // the canary goes out and stays out (probes take seconds)
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.probed).toEqual(["claude-opus-5"]);
+    expect(h.sup.get(LADDER_KEY)?.ladder).toEqual({ owedAt: 1, step: "canary", inFlight: true });
+
+    h.sup.markPong(LADDER_KEY);
+    h.lane.clock += 80_000;
+    await h.sup.sweep(); // setInterval does not wait for the slow sweep
+    expect(h.probed).toHaveLength(1);
+    expect(h.kills()).toBe(k2);
+    expect(h.sup.get(LADDER_KEY)?.slaRecycles).toBe(3);
+
+    release?.("ok");
+    await slow;
+    expect(h.quarantined).toEqual([1]);
+    expect(h.kills() - k2).toBe(1);
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: canary ok but the lane DID write an answer after the row → egress fault: give up, never quarantine a good row", async () => {
+    const h = makeLadderSup({
+      verdict: () => {
+        h.lane.textMs = h.lane.clock; // prose after the owed row, never sent via reply
+        return "ok";
+      },
+    });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const k2 = h.kills();
+    await h.breach();
+    expect(h.quarantined).toEqual([]);
+    expect(h.kills()).toBe(k2);
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toContain("egress fault, not the row");
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: the row is answered while the canary runs → stand down, no verdict acted on", async () => {
+    const h = makeLadderSup({
+      verdict: () => {
+        h.lane.owed = null; // the fresh session finally replied mid-probe
+        return "ok";
+      },
+    });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const k2 = h.kills();
+    await h.breach();
+    expect(h.probed).toEqual(["claude-opus-5"]);
+    expect(h.quarantined).toEqual([]);
+    expect(h.kills()).toBe(k2);
+    expect(h.alerts).toEqual([]);
+    expect(h.withPrefix(h.statuses, "🧯")).toHaveLength(0);
+    expect(h.sup.get(LADDER_KEY)?.ladder).toBeUndefined();
+    await h.sup.shutdown();
+  });
+
   test("composerText: extracts the input-box content between the last rule pair (stuck submit detector)", () => {
     const stuck = [
       "  some scrollback",
@@ -4166,6 +4804,8 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.recycleSession("workspace:tally", "context-relief reset", true);
     // So is a model_cooldown hop (2026-09-23): manual=true, automated, own bucket.
     await sup.recycleSession("workspace:tally", "model_cooldown hop to claude-sonnet-5 (sweep)", true);
+    // …and the usage-policy auto-reset (2026-09-28).
+    await sup.recycleSession("workspace:tally", "usage-policy refusal auto-reset", true);
 
     expect(sup.recycleTally()).toEqual({
       "reply-sla": 1,
@@ -4173,6 +4813,7 @@ describe("session supervisor (stubbed spawn)", () => {
       manual: 1,
       "context-relief": 1,
       "model-hop": 1,
+      "policy-refusal": 1,
     });
     await sup.shutdown();
   });
@@ -4908,6 +5549,13 @@ test("#84: recycleReasonCategory buckets each known recycle reason to a stable c
   expect(recycleReasonCategory("model_cooldown hop to gpt-6-sol (sweep)")).toBe("model-hop");
   // …and the auth_unavailable hop off Claude (2026-09-26).
   expect(recycleReasonCategory("auth_unavailable hop to gpt-6-sol (sweep)")).toBe("model-hop");
+  // …and the usage-policy auto-reset (2026-09-28).
+  expect(recycleReasonCategory("usage-policy refusal auto-reset")).toBe("policy-refusal");
+  // …and every rung of the unknown-error recovery ladder (2026-09-28) — the hop
+  // too, even though its target text reads like a model hop.
+  expect(recycleReasonCategory("recovery-ladder fresh reset (sweep)")).toBe("recovery-ladder");
+  expect(recycleReasonCategory("recovery-ladder quarantine reset (sweep)")).toBe("recovery-ladder");
+  expect(recycleReasonCategory("recovery-ladder hop to claude-sonnet-5 (sweep)")).toBe("recovery-ladder");
   expect(recycleReasonCategory("some novel wedge nobody bucketed")).toBe("other");
 });
 

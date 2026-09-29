@@ -38,7 +38,7 @@ import {
 } from "../runner";
 import type { BrokerIpc } from "../broker/ipc";
 import type { InboxMeta, MessageSource } from "../broker/inbox";
-import { WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, lastOutbound, logMessage } from "../broker/inbox";
+import { QUARANTINED_TEXT, WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestChatSource, lastOutbound, logMessage } from "../broker/inbox";
 import { droppedFrames, reconcileObserved } from "../broker/delivery-observed";
 import { getKnownThreadInfo } from "./discord";
 import { NUDGE_ATTRIBUTION_MS, duplicateOutbound, egressTarget, replyEgressPlan } from "./start-egress";
@@ -47,7 +47,7 @@ import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
 import { syncActiveSkills } from "../skills/bridge";
 import { getSharedDb } from "../state/shared-db";
-import { mirrorMessage } from "../state/message-mirror";
+import { mirrorMessage, redactMirrored } from "../state/message-mirror";
 import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
 import { toFtsMatchQuery } from "../memory/scoring";
@@ -924,10 +924,12 @@ export async function start(args: string[] = []) {
       deleteWorkflowWatch,
       loadWorkflowWatches,
       unansweredSince,
+      quarantineOwed,
       latestChatFor,
       getRow,
     } = await import("../broker/inbox");
     const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
+    const { makeCanaryProbe } = await import("../broker/canary-probe");
     const { watchTranscriptActivity, parsePaneStatus } = await import("../broker/transcript-activity");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
     const { countEnabledSchedules, fireDueSchedules } = await import("../broker/schedules");
@@ -1304,6 +1306,20 @@ export async function start(args: string[] = []) {
       // Reply-egress nudge: the owed row's chat_id, named in the nudge text so a
       // compacted lane still knows where to send the recovered answer.
       owedChatId: (sk) => unansweredSince(inboxDb, sk)?.chatId ?? null,
+      // Usage-policy guard (2026-09-28): close the refused rows before the reset
+      // so the fresh session has nothing poisoned to replay — and blank their
+      // message_log copies (same call) and recall copies (here), the two places
+      // a fresh session reads its history back from. Recall is best-effort.
+      quarantineOwed: (sk) => {
+        const rows = quarantineOwed(inboxDb, sk);
+        void redactMirrored(rows, QUARANTINED_TEXT);
+        return rows.length;
+      },
+      // Unknown-error recovery ladder (2026-09-28): one benign request on the
+      // lane's own transport decides "the row" (quarantine) vs "upstream" (hop /
+      // hold). Only lanes on laneApi can be probed; without it the N-cap keeps
+      // its old give-up behaviour. Spawn-time config, like laneApi itself.
+      canaryProbe: currentSettings.laneApi ? makeCanaryProbe({ laneApi: currentSettings.laneApi }) : undefined,
       lastOutboundAt: (sk, chatId) => lastOutbound(inboxDb, sk, chatId)?.ts ?? null,
       // Idle context-relief cycle (spec 2026-08-05): distill → reset → viking.
       // Thresholds from settings (fail-safe defaults in config.ts); the OpenViking

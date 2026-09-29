@@ -17,6 +17,8 @@ import {
   MESSAGE_LOG_CHAT_CAP,
   openInbox,
   pruneAnsweredRows,
+  quarantineOwed,
+  QUARANTINED_TEXT,
   readMessageLog,
   recordInbound,
   replayFor,
@@ -205,6 +207,72 @@ describe("maxDeliveredSeq + markDeliveredAnsweredThrough — final-reply widen-c
     expect(getRow(db, b.seq)?.state).toBe("answered");
     expect(getRow(db, c.seq)?.state).toBe("pending"); // at-least-once preserved
     expect(maxDeliveredSeq(db, sk)).toBeNull();
+    closeInbox(db);
+  });
+});
+
+describe("quarantineOwed — usage-policy guard (2026-09-28)", () => {
+  test("closes every owed row (pending AND delivered, wf nudges too) so a reset replays none", () => {
+    const db = openInbox(":memory:");
+    const sk = "workspace:q";
+    const a = record(db, sk, "a");
+    markDelivered(db, a.seq);
+    const nudge = record(db, sk, `${WORKFLOW_COMPLETE_MSG_PREFIX}${sk}:/p/wf.json`);
+    const b = record(db, sk, "b"); // pending — the lane never saw it
+
+    expect(quarantineOwed(db, sk).map((r) => r.seq)).toEqual([a.seq, nudge.seq, b.seq]);
+
+    expect(replayFor(db, sk)).toEqual([]);
+    for (const r of [a, nudge, b]) expect(getRow(db, r.seq)?.state).toBe("answered");
+    expect(unansweredSince(db, sk)).toBeNull();
+    closeInbox(db);
+  });
+
+  test("leaves other sessions alone and returns 0 when nothing is owed", () => {
+    const db = openInbox(":memory:");
+    const other = record(db, "workspace:other", "o");
+    markDelivered(db, other.seq);
+
+    expect(quarantineOwed(db, "workspace:mine")).toEqual([]);
+    expect(getRow(db, other.seq)?.state).toBe("delivered");
+    closeInbox(db);
+  });
+
+  test("blanks the fetch_history copy of each quarantined row, and nothing else", () => {
+    // 2026-09-28: a /reset with the rows closed still died — the fresh session
+    // called fetch_history, which reads message_log, and got the text back.
+    const db = openInbox(":memory:");
+    const sk = "workspace:q";
+    const inbound = (id: string, content: string, key = sk) =>
+      recordInbound(db, {
+        sessionKey: key,
+        discordMsgId: id,
+        chatId: "c1",
+        threadId: null,
+        content,
+        meta: metaFor(key, id),
+      });
+    const log = (content: string, direction: "in" | "out" = "in", key = sk) =>
+      logMessage(db, { source: "telegram", chatId: "c1", sessionKey: key, direction, content, ts: 1 });
+
+    const done = inbound("m1", "old-turn");
+    markAnswered(db, done.seq);
+    log("old-turn");
+    log("lane-reply", "out");
+    const owed = inbound("m2", "owed-turn");
+    markDelivered(db, owed.seq);
+    log("owed-turn");
+    log("owed-turn", "in", "workspace:other"); // same text, another lane's log
+
+    expect(quarantineOwed(db, sk)).toEqual([{ seq: owed.seq, cwd: "/tmp/p" }]);
+
+    expect(readMessageLog(db, "telegram", "c1", 10, sk).map((r) => r.content)).toEqual([
+      "old-turn",
+      "lane-reply",
+      QUARANTINED_TEXT,
+    ]);
+    expect(readMessageLog(db, "telegram", "c1", 10, "workspace:other")[0]?.content).toBe("owed-turn");
+    expect(getRow(db, owed.seq)?.content).toBe("owed-turn"); // the inbox keeps its record
     closeInbox(db);
   });
 });
