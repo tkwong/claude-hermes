@@ -215,6 +215,16 @@ settings), `fallback.chain` (real model ids tried in order, translated at spawn
 into `fallbackModel` / `modelOverrides`), and `contextRelief`. Per-lane model /
 effort overrides live in `.claude/hermes/lane-overrides.json`, not here.
 
+`emailWatcher` turns `watch_task` email watches from deadline-only into real
+wakes: `{ "accounts": [{ "email", "serviceAccountKeyFile" } | { "email",
+"oauthCredentialsFile" }], "intervalMs"? }` (default 45s, floor 15s). Paths
+only — the key / refresh token stays in its file. It runs in-process on every
+machine (watches live in that daemon's own `inbox.db`), polls Gmail
+`messages.list?q=after:` **only while an open email watch exists**, keeps a
+per-mailbox watermark in `inbox.db` (`email_watch_state`) so restarts and
+failed polls are caught up, and never fires on mail older than the watch.
+Absent = off; every watch still fires at its deadline. Boot-time config.
+
 ### legacyBots (temporary)
 
 `telegram.legacyBots` is an explicitly-temporary strangler config for the

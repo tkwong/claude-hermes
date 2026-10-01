@@ -1983,6 +1983,28 @@ export async function start(args: string[] = []) {
     const scheduleTimer = setInterval(runScheduleSweep, SCHEDULE_SWEEP_MS);
     scheduleTimer.unref?.();
     setTimeout(runScheduleSweep, 15_000).unref?.(); // boot catch-up pass
+    // Email watcher: the matcher for `watch_task` email watches. In-process on
+    // every machine because watches live in THIS daemon's inbox.db. Polls only
+    // while an open email watch exists; failures are logged and the watch's
+    // deadline (swept above) remains the safety net.
+    const emailWatcherCfg = settings.emailWatcher;
+    if (emailWatcherCfg) {
+      const { createEmailWatcher } = await import("../broker/email-watcher");
+      const emailTick = createEmailWatcher(
+        inboxDb,
+        (sk, content, meta) => ipc.sendInbound(sk, content, meta),
+        emailWatcherCfg,
+        { log: (m) => console.log(`[${ts()}] ${m}`) },
+      );
+      const runEmailTick = () => {
+        void emailTick().catch((e) => console.error(`[${ts()}] [broker] email watcher tick failed: ${String(e)}`));
+      };
+      setInterval(runEmailTick, emailWatcherCfg.intervalMs).unref?.();
+      setTimeout(runEmailTick, 20_000).unref?.(); // boot catch-up pass
+      console.log(
+        `[${ts()}] [broker] email watcher: ${emailWatcherCfg.accounts.length} mailbox(es), every ${emailWatcherCfg.intervalMs / 1000}s while a watch is open`,
+      );
+    }
     try {
       const enabledSchedules = countEnabledSchedules(inboxDb);
       if (enabledSchedules > 0) {
