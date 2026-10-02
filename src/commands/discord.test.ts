@@ -16,6 +16,7 @@ import {
   clearChatRedirect,
   COMMAND_NOTICES,
   daemonOwnsGuildChannel,
+  deflectsReplyToBot,
   disableButtonRows,
   makeStatusPoster,
   maybeRedirectThreadedTurn,
@@ -1222,6 +1223,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
   // below instead of silently escaping the house-style assertions.
   const SAMPLE_ARGS: Record<string, unknown[]> = {
     foreignChannel: ["mini"],
+    replyNotMine: ["mini"],
     recycleNoLane: ["workspace:abcdef123456"],
     laneTierReport: ["/tmp/proj", "`opus` (channel override)", "`max` (daemon default)"],
     laneTierSet: ["model", "sonnet", true],
@@ -1242,7 +1244,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
 
   test("every notice carries a Cantonese head and an English tail", () => {
     const notices = rendered();
-    expect(notices).toHaveLength(12);
+    expect(notices).toHaveLength(13);
     for (const notice of notices) {
       const sep = notice.indexOf(" / ");
       expect(sep).toBeGreaterThan(0);
@@ -1264,6 +1266,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(COMMAND_NOTICES.laneTierBadValue("model", "x").startsWith("⚠️")).toBe(true);
     expect(COMMAND_NOTICES.laneTierWriteFailed("model", "x").startsWith("⚠️")).toBe(true);
     expect(COMMAND_NOTICES.foreignChannel("mini").startsWith("🙅")).toBe(true);
+    expect(COMMAND_NOTICES.replyNotMine("mini").startsWith("🙅")).toBe(true);
   });
 
   // /model and /effort must say WHETHER the lane was recycled: the flags are
@@ -1483,5 +1486,39 @@ describe("addressesAnotherBot", () => {
 
   test("with no identity yet, a bot reply still counts as someone else's", () => {
     expect(addressesAnotherBot(msg({ referenced_message: { author: bot(OTHER) } }), null)).toBe(true);
+  });
+});
+
+// 2026/10/02: Benjamin replied to mini's patrol alert inside the Air's infra
+// thread. Mini owns neither the thread nor its parent, so the reply spawned a
+// lane in the daemon cwd — no context for that channel, and on mini it wedged on
+// the trust dialog. A reply to this bot where this machine owns nothing gets a
+// one-line pointer instead; everything else is untouched.
+describe("deflectsReplyToBot — reply to this bot in a channel this machine does not own", () => {
+  const CFG = { channelDirectories: { "111": "/Users/b/Projects/a" }, listenChannels: ["333"] };
+
+  test("deflects a reply in a channel neither mapped nor listened", () => {
+    expect(deflectsReplyToBot("reply_to_bot", "guild", "999", CFG)).toBe(true);
+  });
+
+  test("answers a reply in a mapped channel (lookupId is the thread parent when known)", () => {
+    expect(deflectsReplyToBot("reply_to_bot", "guild", "111", CFG)).toBe(false);
+  });
+
+  test("answers a reply in a listen-only channel — that is the documented shared daemon-cwd lane", () => {
+    expect(deflectsReplyToBot("reply_to_bot", "guild", "333", CFG)).toBe(false);
+  });
+
+  test("an explicit @-mention is a deliberate pick and is never deflected", () => {
+    expect(deflectsReplyToBot("mention", "guild", "999", CFG)).toBe(false);
+    expect(deflectsReplyToBot("mention_in_content", "guild", "999", CFG)).toBe(false);
+  });
+
+  test("a DM (no guild) is never deflected", () => {
+    expect(deflectsReplyToBot("reply_to_bot", undefined, "999", CFG)).toBe(false);
+  });
+
+  test("no channelDirectories at all still deflects an unlistened channel", () => {
+    expect(deflectsReplyToBot("reply_to_bot", "guild", "999", { listenChannels: [] })).toBe(true);
   });
 });
