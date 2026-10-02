@@ -245,7 +245,7 @@ Values below are this machine's; the shape is what matters.
 | `idleReapMinutes` | `0` (disabled) | reap a lane after N idle minutes; it cold-starts on the next message. Default 60. Held at 0 here — see §6. |
 | `connectTimeoutSeconds` | `300` | how long a freshly-spawned lane has to say hello. Must cover resuming a multi-MB transcript while a compact runs; too tight kills booting lanes. |
 | `gatewaySweepMinutes` | default `10` | REST cross-check for a one-way-deaf gateway; a hit is recovered *and* forces a fresh IDENTIFY. |
-| `channelDirectories` | 11 entries | channel id → project cwd for that channel's lane. A channel with no entry shares the daemon-cwd lane. |
+| `channelDirectories` | 11 entries | channel id → project cwd for that channel's lane. A channel with no entry shares the daemon-cwd lane (trust-seeded at boot) — except a *reply* to this bot there, which gets a one-line "not my channel" pointer instead of a lane. |
 | `listenChannels` | 11 ids | channels the bot answers without an @-mention |
 | `streamChannels` | 7 ids | channels that get the live `⏳ <tool>` activity feed. Read live from settings — no restart needed. Threads inherit from the parent. |
 | `statusChannelId` | 1 id | where daemon-level status/degraded notices go |
