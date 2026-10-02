@@ -14,8 +14,10 @@
  * Mapping a cwd into `discord.channelDirectories` / `telegram.groupDirectories` IS
  * the operator's trust decision for that directory: they typed the path into their
  * own settings file. So recording it where Claude Code looks removes an interactive
- * step that can only ever wedge us. We seed ONLY those mapped cwds — never a blanket
- * "trust everything", and never a directory hermes has not been pointed at.
+ * step that can only ever wedge us. We seed ONLY those mapped cwds plus the
+ * daemon's own cwd (the fallback every unmapped lane runs in — start.ts passes it)
+ * — never a blanket "trust everything", and never a directory hermes has not been
+ * pointed at.
  *
  * Concurrency: `~/.claude.json` is one file rewritten wholesale by every running
  * Claude, and this machine typically has 5–8 lanes live. A naive read-modify-write

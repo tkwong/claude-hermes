@@ -964,6 +964,29 @@ export function daemonOwnsGuildChannel(
   return Boolean((channelDirectories ?? {})[lookupId]);
 }
 
+/**
+ * Should a reply to THIS bot be turned away instead of answered?
+ *
+ * Only for `reply_to_bot` in a guild channel this machine neither maps nor
+ * listens in. Without a mapping the lane falls back to the daemon cwd — a lane
+ * with none of the channel's context, possibly racing the owning machine — and
+ * on 2026/10/02 that fallback wedged mini outright (reply to its patrol alert
+ * in the Air's infra thread). A one-line pointer beats a context-free answer.
+ *
+ * An explicit @-mention is NOT deflected: naming the bot is a deliberate pick,
+ * and the shared daemon-cwd lane for unmapped channels is documented behaviour.
+ */
+export function deflectsReplyToBot(
+  reason: string | null,
+  guildId: string | undefined,
+  lookupId: string | undefined,
+  config: { channelDirectories?: Record<string, string>; listenChannels: string[] },
+): boolean {
+  if (reason !== "reply_to_bot" || !guildId || !lookupId) return false;
+  if (daemonOwnsGuildChannel(guildId, lookupId, config.channelDirectories)) return false;
+  return !config.listenChannels.includes(lookupId);
+}
+
 // --- Debug ---
 
 function debugLog(message: string): void {
@@ -2204,6 +2227,36 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
     return true;
   }
 
+  // A reply to this bot in a channel this machine does not own: point at the
+  // thread instead of spawning a context-free lane in the daemon cwd. A thread
+  // whose parent we have not seen is resolved first, so a thread under one of
+  // OUR channels is never turned away. After the allowlist check on purpose —
+  // a stranger gets nothing, not a hint.
+  if (isGuild && triggerReason === "reply_to_bot") {
+    if (!knownThreads.has(channelId)) {
+      try {
+        const ch = await discordApi<{ parent_id?: string; name?: string; type?: number }>(
+          config.token,
+          "GET",
+          `/channels/${channelId}`,
+        );
+        // Thread types 10/11/12 only — a category's parent_id is not a thread parent.
+        if (ch.parent_id && (ch.type === 10 || ch.type === 11 || ch.type === 12)) {
+          trackKnownThread(channelId, ch.parent_id, ch.name);
+        }
+      } catch (err) {
+        debugLog(`Parent lookup failed for ${channelId}: ${err}`);
+      }
+    }
+    const lookupId = knownThreads.get(channelId)?.parentId ?? channelId;
+    if (deflectsReplyToBot(triggerReason, message.guild_id, lookupId, config)) {
+      const host = hostname().replace(/\.local$/i, "");
+      await sendMessage(config.token, channelId, COMMAND_NOTICES.replyNotMine(host));
+      debugLog(`Deflected reply_to_bot channel=${channelId} lookup=${lookupId}: not mapped on ${host}`);
+      return true;
+    }
+  }
+
   // Per-user lane ACL (src/user-lanes.ts) — the Discord twin of the Telegram
   // gate. Narrows an already-allowlisted user to specific project cwds; absent
   // entry = unchanged. Gated on the RESOLVED channel cwd, and resolved here
@@ -2611,6 +2664,8 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
 export const COMMAND_NOTICES = {
   foreignChannel: (host: string) =>
     `🙅 呢個 channel 唔屬 **${host}** 呢部機,揀返另一隻 bot 個 command / this channel isn't mapped on ${host} — use the other daemon's copy of the command`,
+  replyNotMine: (host: string) =>
+    `🙅 呢個 channel 唔係 **${host}** 呢部機負責，我唔喺度答 —— 要問就喺度直接講，唔好 reply 我條 message / this channel isn't mapped on ${host}, so I won't answer here — say it directly instead of replying to me`,
   resetBroker: "🔄 條 lane reset 咗,下一個 turn 開新對話 / broker lane reset (fresh conversation next turn)",
   resetGlobal: "🔄 成個 session reset 咗,下一條 message 由頭開始 / global session reset",
   recycleNoLane: (sessionKey: string) =>
