@@ -1192,13 +1192,20 @@ export async function start(args: string[] = []) {
     // does NOT cover it (verified). Mapping a cwd into channelDirectories /
     // groupDirectories IS the operator's trust decision for that directory, so
     // record it where Claude Code looks, BEFORE the first lane can spawn. Only
-    // mapped cwds — never a blanket open. Bounded + best-effort (it declines
+    // mapped cwds plus the daemon cwd unmapped lanes fall back to — never a
+    // blanket open. Bounded + best-effort (it declines
     // the lock and does nothing rather than clobber a concurrent writer), so it
     // can never take down boot.
     try {
       const { seedTrustedProjects } = await import("../broker/trust-seed");
       const res = await seedTrustedProjects(
         [
+          // The daemon's own cwd is where every UNMAPPED lane runs (DMs, a
+          // reply to this bot in a channel this machine does not map). It is
+          // just as operator-chosen as a mapped cwd, and leaving it out wedged
+          // mini on 2026/10/02: reply to the patrol alert in Air's infra
+          // thread → lane in runtime/ → trust dialog → breaker OPEN.
+          process.cwd(),
           ...Object.values(currentSettings.discord.channelDirectories ?? {}),
           ...Object.values(currentSettings.telegram.groupDirectories ?? {}),
         ],
@@ -2293,6 +2300,7 @@ export async function start(args: string[] = []) {
           const { seedTrustedProjects } = await import("../broker/trust-seed");
           await seedTrustedProjects(
             [
+              process.cwd(),
               ...Object.values(newSettings.discord.channelDirectories ?? {}),
               ...Object.values(newSettings.telegram.groupDirectories ?? {}),
             ],
