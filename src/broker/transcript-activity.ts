@@ -152,6 +152,11 @@ export interface UpstreamBlock {
    *  Only ever set on a "rate-limit" block. The sweep hops the lane along
    *  fallback.chain on it instead of holding — see modelHop in sessions.ts. */
   cooldownModel?: string;
+  /** The provider cliproxy names on that same 429 ("… cooling down via provider
+   *  claude"), lower-cased. "claude" means the whole Claude pool is latched for
+   *  that model, so the sweep goes straight to the non-Claude fallback instead of
+   *  walking Claude chain entries that share the dead pool (2026/10/04). */
+  cooldownProvider?: string;
   /** The providers a "no-auth" 503 names, lower-cased (e.g. ["claude"]). Only ever
    *  set on a "no-auth" block. The sweep hops a lane off Claude on it — see
    *  modelHop in sessions.ts. */
@@ -208,6 +213,7 @@ const ERROR_SHAPED = /^[\s⎿│┃>·✗✘×●⏺*+-]*(?:api\s+)?error\b/i;
  *  two lines under it. A wrap inside the model id matches nothing: that lane
  *  just holds, as before. */
 const MODEL_COOLDOWN = /all credentials for model\s+(\S+)\s+are cooling down/i;
+const COOLDOWN_PROVIDER = /are cooling down\s+via provider\s+([a-z0-9_-]+)/i;
 
 /** The provider list of cliproxy's auth_unavailable 503, read off the same joined
  *  window. It ends at `)` or at the `model=` that follows it; a wrap inside a
@@ -224,6 +230,8 @@ function upstreamBlockAt(tail: string[], i: number, kind: UpstreamBlockKind): Up
   if (kind === "rate-limit") {
     const m = MODEL_COOLDOWN.exec(joined);
     if (m) block.cooldownModel = m[1].toLowerCase();
+    const p = COOLDOWN_PROVIDER.exec(joined);
+    if (m && p) block.cooldownProvider = p[1].toLowerCase();
     return block;
   }
   const m = NO_AUTH_PROVIDERS.exec(joined);

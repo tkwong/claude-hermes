@@ -3611,8 +3611,22 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               const wireOf = (m: string) => (entry.fallbackPlan?.modelOverrides?.[m] ?? m).toLowerCase();
               const cooledAt = cooled === undefined ? -1 : hopChain.findIndex((m) => wireOf(m) === cooled);
               const hopIndex = Math.max(hopChain.indexOf(entry.launchModel ?? ""), cooledAt) + 1;
+              const onClaude = entry.launchModel === undefined || isNativeModelId(wireOf(entry.launchModel));
+              const firstForeign = () =>
+                hopChain.find((m) => !isNativeModelId(wireOf(m)) && !entry.modelHop?.left.includes(wireOf(m)));
+              // "… cooling down via provider claude" (2026/10/04, infra-37): every
+              // Claude credential cliproxy holds is latched, and the next Claude chain
+              // entry draws on the same pool — on 10/04 the opus → sonnet hop just
+              // re-hit the 429 one SLA breach later, keeping lanes mute 5–10 min.
+              // Treat it like the auth_unavailable 503 below: straight to the first
+              // non-Claude entry. Still once per entry and sticky only for this owed
+              // row, so if sonnet would have answered, the cost is one row on gpt.
+              const cooledClaudePool =
+                cooled !== undefined && upstreamBlock?.cooldownProvider === "claude" && onClaude;
               const cooldownHop =
-                cooled !== undefined &&
+                cooledClaudePool && !entry.modelHop?.left.includes(cooled) && firstForeign() !== undefined
+                  ? firstForeign()
+                  : cooled !== undefined &&
                 (cooledAt >= 0 || (entry.launchModel !== undefined && wireOf(entry.launchModel) === cooled)) &&
                 !entry.modelHop?.left.includes(cooled) &&
                 hopIndex < hopChain.length
@@ -3628,11 +3642,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // provider a hop cannot route around, and holds as before.
               const noAuthProviders = upstreamBlock?.noAuthProviders;
               const claudeDown = noAuthProviders !== undefined && noAuthProviders.every((p) => p === "claude");
-              const onClaude = entry.launchModel === undefined || isNativeModelId(wireOf(entry.launchModel));
-              const noAuthHop =
-                claudeDown && onClaude
-                  ? hopChain.find((m) => !isNativeModelId(wireOf(m)) && !entry.modelHop?.left.includes(wireOf(m)))
-                  : undefined;
+              const noAuthHop = claudeDown && onClaude ? firstForeign() : undefined;
               if (armAndSurfacePrompt(entry, pane, `SLA breach, owed ${owedS}s`)) {
                 // Armed + surfaced. The unconditional bound-timeout above (#71) owns
                 // the deadline; nothing else to do this round.
@@ -3760,7 +3770,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // that model until its next spawn for a different owed row (see modelHop).
                 entry.modelHop = { owedAt, model: cooldownHop, left: [...(entry.modelHop?.left ?? []), cooled] };
                 const target = entry.fallbackPlan?.modelOverrides?.[cooldownHop] ?? cooldownHop;
-                log(`sweep: lane ${entry.sessionKey} SLA breach on a model cooldown (${cooled}: ${upstreamBlock?.line}); hopping to ${target} (${hopIndex + 1}/${hopChain.length}), owed ${owedS}s`);
+                const hopPos = cooledClaudePool ? hopChain.indexOf(cooldownHop) + 1 : hopIndex + 1;
+                log(`sweep: lane ${entry.sessionKey} SLA breach on a model cooldown (${cooled}${cooledClaudePool ? ", whole Claude pool" : ""}: ${upstreamBlock?.line}); hopping to ${target} (${hopPos}/${hopChain.length}), owed ${owedS}s`);
                 try {
                   onStatus?.(entry.sessionKey, `🔀 ${cooled} 上游 cooling down（429），轉用 ${target} 再試 / ${cooled} cooling down upstream — retrying on ${target}`);
                 } catch {

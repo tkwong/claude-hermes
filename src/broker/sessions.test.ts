@@ -2197,8 +2197,10 @@ describe("session supervisor (stubbed spawn)", () => {
   // the SLA sweep respawns the lane on the next fallbackChain entry instead of
   // holding it. Same harness as the rate-limit hold test above, plus a chain.
   const HOP_KEY = "workspace:hop";
-  const coolingPane = (model: string) =>
-    `  ⏺ working\n  ⎿  API Error: Request rejected (429) · All credentials for model ${model} are cooling down via provider claude\n❯ `;
+  // Without a provider the render can only say ONE model is latched, so the hop
+  // walks the chain. "via provider claude" is the whole-pool case below.
+  const coolingPane = (model: string, provider?: string) =>
+    `  ⏺ working\n  ⎿  API Error: Request rejected (429) · All credentials for model ${model} are cooling down${provider ? ` via provider ${provider}` : ""}\n❯ `;
 
   function makeHopSup(pane: string, fallbackChain: string[] = ["claude-sonnet-5", "gpt-6-sol"]) {
     const lane = { clock: 9_000_000, pane, owed: 1 as number | null };
@@ -2333,6 +2335,65 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(h.spawns()[3]).toContain("--model claude-opus-5");
     expect(h.sup.get(HOP_KEY)?.modelHop).toBeUndefined();
     expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-opus-5");
+    await h.sup.shutdown();
+  });
+
+  // --- "cooling down via provider claude": the whole Claude pool (2026/10/04) --
+  // infra-37: 18:54–19:16 HKT every Claude credential on cliproxy was latched. The
+  // chain walk hopped opus → sonnet, re-hit the same 429 one SLA breach later, and
+  // only then reached gpt — lanes mute 5–10 min. With the provider named, the next
+  // Claude entry is known to share the dead pool, so go straight to the foreign one.
+  test("model_cooldown hop: 'via provider claude' skips every Claude entry and respawns straight on the gpt fallback", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5", "claude"));
+    await h.start();
+    const killsBefore = h.kills();
+    await h.breach();
+    expect(h.kills() - killsBefore).toBe(1);
+    expect(h.spawns()).toHaveLength(2);
+    expect(h.spawns()[1]).toContain("--model claude-sonnet-4-6"); // decoy → gpt-6-sol
+    expect(h.spawns()[1]).not.toContain("--model claude-sonnet-5");
+    expect(h.spawns()[1]).toContain(`--resume ${sessionUuidFor(HOP_KEY)}`);
+    expect(h.statuses.filter((t) => t.startsWith("🔀"))).toEqual([
+      "🔀 claude-opus-5 上游 cooling down（429），轉用 gpt-6-sol 再試 / claude-opus-5 cooling down upstream — retrying on gpt-6-sol",
+    ]);
+    expect(h.hops()).toBe(1);
+    expect(h.holds()).toBe(0);
+    expect(h.sup.recycleTally()).toEqual({ "model-hop": 1 });
+    expect(h.sup.get(HOP_KEY)?.modelHop).toEqual({
+      owedAt: 1,
+      model: "claude-sonnet-4-6",
+      left: ["claude-opus-5"],
+    });
+    await h.sup.shutdown();
+  });
+
+  test("model_cooldown hop: after the pool hop, a stale 'via provider claude' render holds — never a second hop", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5", "claude"));
+    await h.start();
+    const killsBefore = h.kills();
+    await h.breach(); // → gpt via decoy
+    for (let i = 0; i < 3; i++) await h.breach(); // resumed transcript still shows the opus 429
+    expect(h.kills() - killsBefore).toBe(1);
+    expect(h.spawns()).toHaveLength(2);
+    expect(h.hops()).toBe(1);
+    expect(h.holds()).toBe(1);
+    await h.sup.shutdown();
+  });
+
+  test("model_cooldown hop: 'via provider claude' with no foreign chain entry falls back to the per-model walk", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5", "claude"), ["claude-sonnet-5"]);
+    await h.start();
+    await h.breach();
+    expect(h.spawns()[1]).toContain("--model claude-sonnet-5");
+    expect(h.hops()).toBe(1);
+    await h.sup.shutdown();
+  });
+
+  test("model_cooldown hop: a foreign provider's pool ('via provider codex') walks the chain as before", async () => {
+    const h = makeHopSup(coolingPane("claude-opus-5", "codex"));
+    await h.start();
+    await h.breach();
+    expect(h.spawns()[1]).toContain("--model claude-sonnet-5");
     await h.sup.shutdown();
   });
 
