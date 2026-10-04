@@ -168,10 +168,15 @@ export interface SessionEntry {
    * the same error can never hop twice. Sticky until the lane's next spawn for a
    * DIFFERENT owed row, which launches on the lane's own model again — as does the
    * fresh entry after an idle-reap or a daemon restart (the registry snapshot
-   * carries it, but reconcileOnBoot never reads it back). Nothing recycles a lane
-   * back early: a lane that answered on the fallback keeps running on it.
+   * carries it, but reconcileOnBoot never reads it back). Once the hopped row is
+   * answered and the lane is idle, sweepHopReturn canaries the lane's own model and
+   * recycles it back when that answers (2026/10/04) — before that, a lane with
+   * idle-reap off stayed on the fallback indefinitely.
    */
   modelHop?: { owedAt: number; model: string; left: string[] };
+  /** sweepHopReturn bookkeeping: when the last canary on the lane's own model
+   *  was started, and whether one is still out. */
+  hopReturn?: { lastAt: number; inFlight: boolean };
   /** The owedAt already announced by the busy-defer's ⏳ one-shot status, so a
    *  long busy stretch posts ONE notice per owed row, not one per 30s sweep. */
   deferNotedOwedAt?: number;
@@ -378,6 +383,12 @@ export interface SessionSupervisorOptions {
    * goes into it. Optional — unwired, the SLA keeps its plain N-cap give-up.
    */
   canaryProbe?: (model: string | undefined) => Promise<"ok" | "fail" | "unavailable">;
+  /**
+   * Hop return (2026/10/04): how often an idle lane still on a modelHop fallback
+   * canaries its own model, and recycles back once it answers. Default 300_000;
+   * 0 disables. Needs canaryProbe — unwired, a hop stays until the next respawn.
+   */
+  hopReturnProbeMs?: number;
   /** Epoch-ms of the last outbound this lane actually SENT in a chat, or null.
    *  Injected from inbox (lastOutbound). Durable, unlike `entry.lastEgressAt`,
    *  which a daemon restart wipes while the owed row survives. Optional — with
@@ -1578,6 +1589,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const owedChatId = opts.owedChatId;
   const quarantineOwedFn = opts.quarantineOwed;
   const canaryProbe = opts.canaryProbe;
+  const hopReturnProbeMs = opts.hopReturnProbeMs ?? 300_000;
   const lastOutboundAt = opts.lastOutboundAt;
   const nudgeMaxCount = opts.nudgeMaxCount ?? 2;
   const nudgeCooldownMs = opts.nudgeCooldownMs ?? 120_000;
@@ -2098,12 +2110,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // is enough to apply it (no daemon restart). Field-by-field: overriding the
     // model must not silently drop the configured effort. A throwing/absent
     // resolver falls back to the global values — never block a spawn on it.
-    let override: { model?: string; effort?: string } | undefined;
-    try {
-      override = laneOverridesFor?.(entry.cwd);
-    } catch (err) {
-      log(`lane override lookup failed for ${entry.cwd}: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    const override = laneOverrideFor(entry.cwd);
     const spawnModel = override?.model ? normalizeModel(override.model) : laneModel;
     const spawnEffort = override?.effort?.trim() || laneEffort;
     // Lane-level model fallback. Claude Code's own `fallbackModel` chain fires on
@@ -2911,6 +2918,67 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    *  state that looks neither idle nor answerable, so neither this trigger nor
    *  the reply-SLA would ever surface it on its own.
    */
+  function laneOverrideFor(cwd: string): { model?: string; effort?: string } | undefined {
+    try {
+      return laneOverridesFor?.(cwd);
+    } catch (err) {
+      log(`lane override lookup failed for ${cwd}: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * Hop return (2026/10/04, infra-37). A modelHop is sticky for its owed row, and
+   * the way back is a respawn — but nothing respawned an idle lane, so with
+   * idle-reap off (mini) three lanes hopped to gpt during the 18:54 outage were
+   * still on it 40 minutes after Claude recovered. Here: once nothing is owed and
+   * the lane has been quiet a minute, canary the lane's OWN model at most every
+   * hopReturnProbeMs; when it answers, recycle (--resume keeps the conversation)
+   * and the spawn — no row owed — launches on the own model. A canary that fails
+   * leaves the lane where it is, so it never bounces back into the same 429.
+   */
+  function sweepHopReturn(entry: SessionEntry, pending: Promise<void>[]): void {
+    const hop = entry.modelHop;
+    if (!hop || entry.state !== "live" || !canaryProbe || hopReturnProbeMs <= 0 || shuttingDown) return;
+    if (entry.hopReturn?.inFlight) return;
+    if (oldestUnansweredAt?.(entry.sessionKey) != null) return;
+    const quietSince = Math.max(entry.lastActivityAt, laneTranscriptMtime(entry) ?? 0);
+    if (now() - quietSince < 60_000) return;
+    if (entry.hopReturn && now() - entry.hopReturn.lastAt < hopReturnProbeMs) return;
+    const override = laneOverrideFor(entry.cwd);
+    const own = override?.model ? normalizeModel(override.model) : laneModel;
+    if (!own || own === hop.model) return;
+    const sk = entry.sessionKey;
+    entry.hopReturn = { lastAt: now(), inFlight: true };
+    pending.push(
+      (async () => {
+        let verdict: "ok" | "fail" | "unavailable" = "unavailable";
+        try {
+          verdict = await canaryProbe(own);
+        } catch {
+          verdict = "unavailable";
+        }
+        if (entry.hopReturn) entry.hopReturn.inFlight = false;
+        // The probe takes seconds: act only if nothing moved underneath it.
+        if (registry.get(sk) !== entry || shuttingDown || entry.modelHop !== hop) return;
+        if (oldestUnansweredAt?.(sk) != null) return;
+        if (verdict !== "ok") {
+          log(`sweep: lane ${sk} still on ${hop.model} (model hop); canary on ${own}: ${verdict}`);
+          return;
+        }
+        const from = entry.fallbackPlan?.modelOverrides?.[hop.model] ?? hop.model;
+        log(`sweep: lane ${sk} canary ok on ${own}; leaving ${from} (model hop) — recycling back`);
+        try {
+          onStatus?.(sk, `🔀 ${own} 好返，轉返用 ${own} / ${own} is answering again — back on it`);
+        } catch {
+          /* never crash the sweep */
+        }
+        entry.hopReturn = undefined;
+        await recycleSession(sk, `model_cooldown hop return to ${own} (sweep)`, true).catch(() => undefined);
+      })(),
+    );
+  }
+
   function sweepContextRelief(entry: SessionEntry, pending: Promise<void>[]): void {
     if (!reliefEnabled) return;
     // Fail-safe: without all three seams the cycle can neither verify nor act.
@@ -3395,6 +3463,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // machine), and evaluate the trigger for live+healthy+quiet lanes. Runs
       // before the idle-reap so a triggered cycle isn't raced by a reap.
       sweepContextRelief(entry, pending);
+      sweepHopReturn(entry, pending);
       // Idle-reap first: a lane with no user activity for idleReapMs is killed
       // outright (no respawn) and dropped from the registry; the next inbound
       // cold-starts it via ensureSession. Takes priority over the liveness checks
@@ -3611,8 +3680,22 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               const wireOf = (m: string) => (entry.fallbackPlan?.modelOverrides?.[m] ?? m).toLowerCase();
               const cooledAt = cooled === undefined ? -1 : hopChain.findIndex((m) => wireOf(m) === cooled);
               const hopIndex = Math.max(hopChain.indexOf(entry.launchModel ?? ""), cooledAt) + 1;
+              const onClaude = entry.launchModel === undefined || isNativeModelId(wireOf(entry.launchModel));
+              const firstForeign = () =>
+                hopChain.find((m) => !isNativeModelId(wireOf(m)) && !entry.modelHop?.left.includes(wireOf(m)));
+              // "… cooling down via provider claude" (2026/10/04, infra-37): every
+              // Claude credential cliproxy holds is latched, and the next Claude chain
+              // entry draws on the same pool — on 10/04 the opus → sonnet hop just
+              // re-hit the 429 one SLA breach later, keeping lanes mute 5–10 min.
+              // Treat it like the auth_unavailable 503 below: straight to the first
+              // non-Claude entry. Still once per entry and sticky only for this owed
+              // row, so if sonnet would have answered, the cost is one row on gpt.
+              const cooledClaudePool =
+                cooled !== undefined && upstreamBlock?.cooldownProvider === "claude" && onClaude;
               const cooldownHop =
-                cooled !== undefined &&
+                cooledClaudePool && !entry.modelHop?.left.includes(cooled) && firstForeign() !== undefined
+                  ? firstForeign()
+                  : cooled !== undefined &&
                 (cooledAt >= 0 || (entry.launchModel !== undefined && wireOf(entry.launchModel) === cooled)) &&
                 !entry.modelHop?.left.includes(cooled) &&
                 hopIndex < hopChain.length
@@ -3628,11 +3711,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // provider a hop cannot route around, and holds as before.
               const noAuthProviders = upstreamBlock?.noAuthProviders;
               const claudeDown = noAuthProviders !== undefined && noAuthProviders.every((p) => p === "claude");
-              const onClaude = entry.launchModel === undefined || isNativeModelId(wireOf(entry.launchModel));
-              const noAuthHop =
-                claudeDown && onClaude
-                  ? hopChain.find((m) => !isNativeModelId(wireOf(m)) && !entry.modelHop?.left.includes(wireOf(m)))
-                  : undefined;
+              const noAuthHop = claudeDown && onClaude ? firstForeign() : undefined;
               if (armAndSurfacePrompt(entry, pane, `SLA breach, owed ${owedS}s`)) {
                 // Armed + surfaced. The unconditional bound-timeout above (#71) owns
                 // the deadline; nothing else to do this round.
@@ -3760,7 +3839,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // that model until its next spawn for a different owed row (see modelHop).
                 entry.modelHop = { owedAt, model: cooldownHop, left: [...(entry.modelHop?.left ?? []), cooled] };
                 const target = entry.fallbackPlan?.modelOverrides?.[cooldownHop] ?? cooldownHop;
-                log(`sweep: lane ${entry.sessionKey} SLA breach on a model cooldown (${cooled}: ${upstreamBlock?.line}); hopping to ${target} (${hopIndex + 1}/${hopChain.length}), owed ${owedS}s`);
+                const hopPos = cooledClaudePool ? hopChain.indexOf(cooldownHop) + 1 : hopIndex + 1;
+                log(`sweep: lane ${entry.sessionKey} SLA breach on a model cooldown (${cooled}${cooledClaudePool ? ", whole Claude pool" : ""}: ${upstreamBlock?.line}); hopping to ${target} (${hopPos}/${hopChain.length}), owed ${owedS}s`);
                 try {
                   onStatus?.(entry.sessionKey, `🔀 ${cooled} 上游 cooling down（429），轉用 ${target} 再試 / ${cooled} cooling down upstream — retrying on ${target}`);
                 } catch {
