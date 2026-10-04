@@ -2202,7 +2202,11 @@ describe("session supervisor (stubbed spawn)", () => {
   const coolingPane = (model: string, provider?: string) =>
     `  ⏺ working\n  ⎿  API Error: Request rejected (429) · All credentials for model ${model} are cooling down${provider ? ` via provider ${provider}` : ""}\n❯ `;
 
-  function makeHopSup(pane: string, fallbackChain: string[] = ["claude-sonnet-5", "gpt-6-sol"]) {
+  function makeHopSup(
+    pane: string,
+    fallbackChain: string[] = ["claude-sonnet-5", "gpt-6-sol"],
+    extra: Partial<Parameters<typeof createSessionSupervisor>[0]> = {}
+  ) {
     const lane = { clock: 9_000_000, pane, owed: 1 as number | null };
     const txFrozen = lane.clock;
     const alerts: string[] = [];
@@ -2224,6 +2228,7 @@ describe("session supervisor (stubbed spawn)", () => {
       claudeSessionExists: () => true, // a transcript on disk: every spawn --resume's it
       model: "claude-opus-5",
       fallbackChain,
+      ...extra,
     });
     const start = async () => {
       await sup.ensureSession(HOP_KEY, "/tmp/p");
@@ -2394,6 +2399,104 @@ describe("session supervisor (stubbed spawn)", () => {
     await h.start();
     await h.breach();
     expect(h.spawns()[1]).toContain("--model claude-sonnet-5");
+    await h.sup.shutdown();
+  });
+
+  // --- hop return (2026/10/04) ---------------------------------------------
+  // A hop is sticky for its owed row and the way back is a respawn, but nothing
+  // respawned an idle lane: on mini (idle-reap off) three lanes hopped to gpt in
+  // the 18:54 outage were still on it 40 min after Claude recovered. Once nothing
+  // is owed and the lane is quiet, the sweep canaries the lane's own model and
+  // recycles back when it answers.
+  function makeReturnSup(verdicts: ("ok" | "fail" | "unavailable")[]) {
+    const probed: (string | undefined)[] = [];
+    const h = makeHopSup(coolingPane("claude-opus-5", "claude"), undefined, {
+      canaryProbe: async (m) => {
+        probed.push(m);
+        return verdicts.shift() ?? "fail";
+      },
+      hopReturnProbeMs: 300_000,
+    });
+    return { ...h, probed };
+  }
+
+  test("hop return: owed row answered + quiet → canary ok on the own model → recycled back onto it, same session", async () => {
+    const h = makeReturnSup(["ok"]);
+    await h.start();
+    await h.breach(); // → gpt via decoy
+    expect(h.spawns()[1]).toContain("--model claude-sonnet-4-6");
+    h.lane.owed = null; // the row got its answer on gpt
+    h.lane.pane = "  ⏺ done\n❯ ";
+    h.lane.clock += 80_000; // under 3× the sweep cadence: not read as a machine sleep
+    await h.sup.sweep();
+    expect(h.probed).toEqual(["claude-opus-5"]);
+    expect(h.spawns()).toHaveLength(3);
+    expect(h.spawns()[2]).toContain("--model claude-opus-5");
+    expect(h.spawns()[2]).toContain(`--resume ${sessionUuidFor(HOP_KEY)}`);
+    expect(h.sup.get(HOP_KEY)?.modelHop).toBeUndefined();
+    expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-opus-5");
+    expect(h.statuses).toContain(
+      "🔀 claude-opus-5 好返，轉返用 claude-opus-5 / claude-opus-5 is answering again — back on it"
+    );
+    expect(h.sup.recycleTally()).toEqual({ "model-hop": 2 });
+    await h.sup.shutdown();
+  });
+
+  test("hop return: a failing canary leaves the lane on the fallback and waits hopReturnProbeMs before asking again", async () => {
+    const h = makeReturnSup(["fail", "fail"]);
+    await h.start();
+    await h.breach();
+    h.lane.owed = null;
+    h.lane.pane = "  ⏺ done\n❯ ";
+    h.lane.clock += 80_000;
+    await h.sup.sweep();
+    expect(h.probed).toHaveLength(1);
+    expect(h.spawns()).toHaveLength(2);
+    for (let i = 0; i < 3; i++) {
+      h.lane.clock += 80_000;
+      h.sup.markPong(HOP_KEY); // a healthy idle lane keeps ponging
+      await h.sup.sweep(); // 80–240s after the probe: inside the interval, no second canary
+    }
+    expect(h.probed).toHaveLength(1);
+    h.lane.clock += 80_000; // 320s
+    h.sup.markPong(HOP_KEY);
+    await h.sup.sweep();
+    expect(h.probed).toHaveLength(2);
+    expect(h.spawns()).toHaveLength(2);
+    expect(h.sup.get(HOP_KEY)?.launchModel).toBe("claude-sonnet-4-6");
+    await h.sup.shutdown();
+  });
+
+  test("hop return: never while a row is owed — the lane is mid-conversation on the fallback", async () => {
+    const h = makeReturnSup(["ok"]);
+    await h.start();
+    await h.breach();
+    h.lane.owed = 7; // a NEW row arrived and is being answered on gpt
+    h.lane.pane = "  ⏺ working\n❯ ";
+    h.lane.clock += 80_000;
+    await h.sup.sweep();
+    expect(h.probed).toEqual([]);
+    await h.sup.shutdown();
+  });
+
+  test("hop return: off when hopReturnProbeMs is 0", async () => {
+    const probed: unknown[] = [];
+    const h = makeHopSup(coolingPane("claude-opus-5", "claude"), undefined, {
+      canaryProbe: async (m) => {
+        probed.push(m);
+        return "ok";
+      },
+      hopReturnProbeMs: 0,
+    });
+    await h.start();
+    await h.breach();
+    h.lane.owed = null;
+    for (let i = 0; i < 6; i++) {
+      h.lane.clock += 80_000;
+      h.sup.markPong(HOP_KEY);
+      await h.sup.sweep();
+    }
+    expect(probed).toEqual([]);
     await h.sup.shutdown();
   });
 
