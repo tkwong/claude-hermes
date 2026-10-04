@@ -152,6 +152,38 @@ CREATE TABLE IF NOT EXISTS schedule_creations (
   result TEXT NOT NULL,
   PRIMARY KEY (session_key, creation_key)
 );
+-- Event subscriptions: one-shot "wake me when X arrives" rows, matched by an
+-- out-of-process watcher (see broker/subscriptions.ts). deadline_at is NOT NULL
+-- on purpose — a watch whose push silently fails must still wake its lane, or
+-- the lane that cancelled its daily poll in favour of one goes quiet forever.
+-- fired_at NULL is the open set; a fired row is kept for a short forensic trail.
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_key TEXT    NOT NULL,
+  chat_id     TEXT    NOT NULL,
+  source      TEXT    NOT NULL DEFAULT 'discord',
+  cwd         TEXT    NOT NULL,
+  kind        TEXT    NOT NULL,
+  match_json  TEXT    NOT NULL,
+  prompt      TEXT    NOT NULL,
+  note        TEXT,
+  created_at  INTEGER NOT NULL,
+  deadline_at INTEGER NOT NULL,
+  fired_at    INTEGER
+);
+-- The two hot reads: the watcher's "every open row of this kind" and the
+-- deadline sweep's "every open row past its deadline".
+CREATE INDEX IF NOT EXISTS idx_subscriptions_open ON subscriptions (kind, fired_at);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_deadline ON subscriptions (fired_at, deadline_at);
+-- Same receipt contract as schedule_creations, separate table: the two features
+-- must not collide in the (session_key, creation_key) space.
+CREATE TABLE IF NOT EXISTS subscription_creations (
+  session_key TEXT NOT NULL,
+  creation_key TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  result TEXT NOT NULL,
+  PRIMARY KEY (session_key, creation_key)
+);
 `;
 
 /**
