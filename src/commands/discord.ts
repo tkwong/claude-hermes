@@ -33,7 +33,8 @@ import {
 } from "../broker/lane-overrides";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
-import type { SessionSupervisor } from "../broker/sessions";
+import { resolveMappedModel } from "../broker/lane-fallback";
+import type { SessionEntry, SessionSupervisor } from "../broker/sessions";
 
 // --- Discord API constants ---
 
@@ -2673,18 +2674,35 @@ export const COMMAND_NOTICES = {
   recycled: "♻️ 條 lane recycle 咗,breaker 清咗,開緊新 session / lane recycled (breaker cleared)",
   recycleNonBroker: "ℹ️ /recycle 淨係喺 broker mode 先有用 (useBrokerSessions=true) / broker mode only",
   compacting: "⏳ Compacting 緊個 session… / compacting",
-  /** `/model` and `/effort` invoked bare — report what the lane actually runs at. */
-  laneTierReport: (cwd: string, model: string, effort: string) =>
-    [
+  /** `/model` / `/effort` 分開列設定值同 supervisor 記錄嘅 spawn backend。 */
+  laneTierReport: (
+    cwd: string,
+    model: string,
+    effort: string,
+    backend?: string,
+    lane?: Pick<SessionEntry, "state" | "launchModel" | "fallbackPlan"> | null,
+  ) => {
+    const active = lane?.state === "live" && lane.launchModel
+      ? lane.fallbackPlan?.modelOverrides?.[lane.launchModel] ?? lane.launchModel
+      : undefined;
+    return [
       `🎛️ 呢個 channel 條 lane \`${cwd}\` / this channel's lane`,
       `• model: ${model}`,
+      ...(backend ? [`• configured backend: ${backend} (next lane spawn)`] : []),
+      ...(lane !== undefined ? [
+        `• active backend: ${active ? `${active} (last spawn)` : `unavailable${lane ? ` (${lane.state})` : " (no active lane)"}`}`,
+      ] : []),
+      ...(lane?.fallbackPlan?.fallbackModel?.length ? ["CC 內部 fallback 未追蹤 / CC-internal fallback not tracked"] : []),
       `• effort: ${effort}`,
       "用 `/model` / `/effort` 改,改完自動 recycle / set with /model or /effort (auto-recycles)",
-    ].join("\n"),
-  laneTierSet: (field: string, value: string, recycled: boolean) =>
-    recycled
-      ? `🎛️ ${field} 改咗做 **${value}**,條 lane recycle 緊 / ${field} set to ${value} — lane recycling`
-      : `🎛️ ${field} 改咗做 **${value}**,下次開 lane 生效 / ${field} set to ${value} — applies on next lane spawn`,
+    ].join("\n");
+  },
+  laneTierSet: (field: string, value: string, recycled: boolean, backend?: string) => {
+    const label = backend && backend !== value ? `${value} → ${backend}` : value;
+    return recycled
+      ? `🎛️ ${field} 改咗做 **${label}**,條 lane recycle 緊 / ${field} set to ${label} — lane recycling`
+      : `🎛️ ${field} 改咗做 **${label}**,下次開 lane 生效 / ${field} set to ${label} — applies on next lane spawn`;
+  },
   laneTierCleared: (field: string, fallback: string, recycled: boolean) =>
     recycled
       ? `🎛️ ${field} override 清咗,跌返落 ${fallback},條 lane recycle 緊 / ${field} override cleared → ${fallback} — lane recycling`
@@ -2820,11 +2838,19 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
       // Bare invocation: report, don't mutate (mirrors /status).
       if (!value) {
         const current = readLaneOverride(tierCwd);
+        const sessionKey = channelId && knownThreads.has(channelId)
+          ? threadKey("discord", channelId)
+          : workspaceKey(tierCwd);
+        const lane = brokerSupervisor && config.useBrokerSessions
+          ? brokerSupervisor.get(sessionKey) ?? null
+          : undefined;
         await respondToInteraction(interaction, {
           content: COMMAND_NOTICES.laneTierReport(
             tierCwd,
             describeLaneTier(current?.model, globalSettings.model),
             describeLaneTier(current?.effort, globalSettings.effort),
+            resolveMappedModel(current?.model ?? globalSettings.model, globalSettings.modelMapping) || "default",
+            lane,
           ),
         });
         return;
@@ -2876,10 +2902,12 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         content: clearing
           ? COMMAND_NOTICES.laneTierCleared(
               field,
-              describeLaneTier(undefined, field === "model" ? globalSettings.model : globalSettings.effort),
+              describeLaneTier(undefined, field === "model" ? globalSettings.model : globalSettings.effort) +
+                (field === "model" && globalSettings.modelMapping ? ` → ${resolveMappedModel(globalSettings.model, globalSettings.modelMapping)}` : ""),
               recycled,
             )
-          : COMMAND_NOTICES.laneTierSet(field, value, recycled),
+          : COMMAND_NOTICES.laneTierSet(field, value, recycled,
+              field === "model" ? resolveMappedModel(value, globalSettings.modelMapping) : undefined),
       });
       return;
     }
@@ -2923,7 +2951,8 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         lines.push(
           `Session: \`${session.sessionId.slice(0, 8)}\``,
           `Turns: ${(session as any).turnCount ?? 0}`,
-          `Model: ${settings.model || "default"}`,
+          `Model: ${settings.model || "default"}` +
+            (settings.modelMapping ? ` → ${resolveMappedModel(settings.model, settings.modelMapping)}` : ""),
           `Security: ${settings.security.level}`,
           `Created: ${session.createdAt}`,
           `Last used: ${session.lastUsedAt}`,
@@ -2950,7 +2979,9 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           lines.push("", `**Broker Lanes:** ${lanes.length}`);
           for (const lane of lanes.slice(0, 8)) {
             const age = Math.round((Date.now() - lane.lastPongAt) / 1000);
-            lines.push(`  \`${lane.sessionKey.slice(0, 20)}\` → **${lane.state}** (pong ${age}s ago, failures: ${lane.failures})`);
+            const backend = lane.fallbackPlan?.modelOverrides?.[lane.launchModel ?? ""] ?? lane.launchModel;
+            const model = backend ? `; model: ${lane.requestedModel || "default"} → ${backend}` : "";
+            lines.push(`  \`${lane.sessionKey.slice(0, 20)}\` → **${lane.state}** (pong ${age}s ago, failures: ${lane.failures}${model})`);
           }
           if (lanes.length > 8) {
             lines.push(`  ... and ${lanes.length - 8} more`);

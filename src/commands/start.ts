@@ -1225,6 +1225,7 @@ export async function start(args: string[] = []) {
       model: currentSettings.model,
       effort: currentSettings.effort,
       fallbackChain: currentSettings.fallback?.chain,
+      modelMapping: () => getSettings().modelMapping,
       // cliproxy flip (2026-07-20): route lanes through the Anthropic-compatible
       // proxy when settings.laneApi is present (token keychain-read at spawn).
       // Spawn-time config — flipping needs a daemon restart, like model/effort.

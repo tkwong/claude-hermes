@@ -43,7 +43,7 @@ import {
   extractSessionAndResultFromText,
 } from "./runtime/claude-output";
 import type { BrokerIpc } from "./broker/ipc";
-import { modelSpawnArgs } from "./broker/lane-fallback";
+import { modelSpawnArgs, resolveMappedModel } from "./broker/lane-fallback";
 
 // These are anchored to the hermes installation (via import.meta.dir), not the
 // project's cwd, so they are safe to freeze at module load.
@@ -813,7 +813,7 @@ export async function compactCurrentSession(
 
   const ok = await runCompact(
     existing.sessionId,
-    settings.model,
+    resolveMappedModel(settings.model, settings.modelMapping),
     settings.api,
     baseEnv,
     securityArgs,
@@ -982,8 +982,11 @@ async function execClaude(
     primaryConfig = { model, api };
   }
 
+  const requestedPrimary = primaryConfig.model;
+  primaryConfig = { ...primaryConfig, model: resolveMappedModel(requestedPrimary, settings.modelMapping) };
+  const requestedFallback = fallback?.model ?? "";
   const fallbackConfig: ModelConfig = {
-    model: fallback?.model ?? "",
+    model: resolveMappedModel(requestedFallback, settings.modelMapping),
     api: fallback?.api ?? "",
   };
   const securityArgs = buildSecurityArgs(security);
@@ -1227,6 +1230,10 @@ async function execClaude(
     `Date: ${new Date().toISOString()}`,
     `Session: ${sessionId} (${isNew ? "new" : "resumed"})`,
     `Model config: ${usedFallback ? "fallback" : "primary"}`,
+    ...(settings.modelMapping ? [
+      `Requested model: ${usedFallback ? requestedFallback : requestedPrimary}`,
+      `Backend model: ${usedFallback ? fallbackConfig.model : primaryConfig.model}`,
+    ] : []),
     ...(agentic.enabled ? [`Task type: ${taskType}`, `Routing: ${routingReasoning}`] : []),
     `Exit code: ${result.exitCode}`,
     `Prompt bytes: ${Buffer.byteLength(prompt, "utf8")}`,

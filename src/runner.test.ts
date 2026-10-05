@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { rmWithRetry } from "../tests/helpers/rm-with-retry";
 
 const ORIG_CWD = process.cwd();
-const FAKE_CLAUDE_ABS = join(ORIG_CWD, "tests", "fixtures", "fake-claude.ts");
+const FAKE_CLAUDE_ABS = join(import.meta.dir, "..", "tests", "fixtures", "fake-claude.ts");
 
 let tmpProj: string;
 let runner: typeof import("./runner");
@@ -68,6 +68,89 @@ afterEach(async () => {
   delete process.env.HERMES_FAKE_STDERR;
   // Force a fresh global session for the next test's "new session" assertions.
   await sessions.resetSession();
+});
+
+describe("metered model mapping", () => {
+  async function readLog(name: string): Promise<string> {
+    const logs = join(tmpProj, ".claude", "hermes", "logs");
+    const file = readdirSync(logs).find((file) => file.startsWith(`${name}-`));
+    expect(file).toBeDefined();
+    return await readFile(join(logs, file!), "utf8");
+  }
+
+  async function withMapping(fn: () => Promise<void>) {
+    const path = join(tmpProj, ".claude", "hermes", "settings.json");
+    const original = await readFile(path, "utf8");
+    await writeFile(
+      path,
+      JSON.stringify({
+        ...MIN_SETTINGS,
+        model: "claude-opus-5-5",
+        fallback: { model: "fable", api: "" },
+        modelMapping: {
+          "claude-opus-5-5": "gpt-6.1-sol",
+          fable: "gpt-6.1-sol",
+          "gpt-6.1-sol": "gpt-6-astra",
+        },
+      })
+    );
+    await config.reloadSettings();
+    process.env.HERMES_FAKE_ECHO_MODEL = "1";
+    try {
+      await fn();
+    } finally {
+      delete process.env.HERMES_FAKE_ECHO_MODEL;
+      delete process.env.HERMES_FAKE_CALLS_FILE;
+      await writeFile(path, original);
+      await config.reloadSettings();
+    }
+  }
+
+  for (const streaming of [false, true]) {
+    test(`mapped ${streaming ? "streaming" : "buffered"} job sends one-step backend via a decoy`, async () => {
+      await withMapping(async () => {
+        const { createFakeSink } = await import("./status/sink");
+        const sink = createFakeSink();
+        const result = await runner.run(
+          `mapped-${streaming}`,
+          "synthetic test",
+          undefined,
+          streaming ? sink : undefined
+        );
+        expect(JSON.parse(result.stdout)).toEqual({
+          model: "claude-sonnet-4-6",
+          settings: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" } },
+        });
+        const log = await readLog(`mapped-${streaming}`);
+        expect(log).toContain("Requested model: claude-opus-5-5");
+        expect(log).toContain("Backend model: gpt-6.1-sol");
+      });
+    });
+  }
+
+  test("different logical models mapped to one backend do not cause a duplicate fallback attempt", async () => {
+    await withMapping(async () => {
+      const calls = join(tmpProj, "mapped-calls.jsonl");
+      process.env.HERMES_FAKE_CALLS_FILE = calls;
+      process.env.HERMES_FAKE_RATE_LIMIT = "1";
+      const result = await runner.run("mapped-dedup", "synthetic test");
+      expect((await readFile(calls, "utf8")).trim().split("\n")).toHaveLength(1);
+      expect(await readLog("mapped-dedup")).toContain("Model config: primary");
+    });
+  });
+
+  test("operator compact uses the mapped backend", async () => {
+    await withMapping(async () => {
+      await sessions.createSession("mapped-compact-session");
+      const calls = join(tmpProj, "mapped-compact.jsonl");
+      process.env.HERMES_FAKE_CALLS_FILE = calls;
+      await runner.compactCurrentSession();
+      expect(JSON.parse((await readFile(calls, "utf8")).trim())).toEqual({
+        model: "claude-sonnet-4-6",
+        settings: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" } },
+      });
+    });
+  });
 });
 
 describe("runner queue scheduling", () => {

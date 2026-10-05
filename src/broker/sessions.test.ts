@@ -415,6 +415,69 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("mapped primary reaches attached argv and backend-deduplicated fallback settings", async () => {
+    const { sup, calls } = makeSup({
+      model: "claude-opus-5-5",
+      modelMapping: { "claude-opus-5-5": "gpt-6.1-sol", fable: "gpt-6-astra" },
+      fallbackChain: ["gpt-6.1-sol", "fable"],
+    });
+    await sup.ensureSession("workspace:mapped", "/tmp/mapped");
+    const argv = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    const settings = JSON.parse(readFileSync(join(dir, "lane-settings.json"), "utf8"));
+    expect(argv).toContain("--model claude-sonnet-4-6");
+    expect(argv).not.toContain("--model claude-opus-5-5");
+    expect(settings.fallbackModel).toEqual(["claude-haiku-4-5-20251001"]);
+    expect(settings.modelOverrides).toEqual({
+      "claude-sonnet-4-6": "gpt-6.1-sol",
+      "claude-haiku-4-5-20251001": "gpt-6-astra",
+    });
+    expect(sup.get("workspace:mapped")?.launchModel).toBe("claude-sonnet-4-6");
+    expect(sup.get("workspace:mapped")?.requestedModel).toBe("claude-opus-5-5");
+    await sup.shutdown();
+  });
+
+  test("mapping reload applies to new and recycled lanes without rewriting a live lane", async () => {
+    let mapping: Record<string, string> | undefined = { opus: "gpt-6.1-sol" };
+    const { sup, calls } = makeSup({ model: "opus", modelMapping: () => mapping });
+    const backend = (key: string) => {
+      const lane = sup.get(key)!;
+      return lane.fallbackPlan?.modelOverrides?.[lane.launchModel!] ?? lane.launchModel;
+    };
+    const latestSettings = () => {
+      const spawn = calls.filter((c) => c.args[0] === "new-session").at(-1)!;
+      const path = spawn.args.at(-1)!.match(/--settings (\S+)/)![1]!;
+      return { path, settings: JSON.parse(readFileSync(path, "utf8")) };
+    };
+    try {
+      await sup.ensureSession("workspace:old", "/tmp/old");
+      sup.markPong("workspace:old");
+      expect(backend("workspace:old")).toBe("gpt-6.1-sol");
+      const original = latestSettings();
+      expect(original.settings.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-6.1-sol" });
+      mapping = { opus: "gpt-6-astra" };
+      expect(backend("workspace:old")).toBe("gpt-6.1-sol");
+      await sup.ensureSession("workspace:new", "/tmp/new");
+      expect(backend("workspace:new")).toBe("gpt-6-astra");
+      const updated = latestSettings();
+      expect(updated.settings.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-6-astra" });
+      expect(updated.path).not.toBe(original.path);
+      expect(JSON.parse(readFileSync(original.path, "utf8")).modelOverrides).toEqual({
+        "claude-sonnet-4-6": "gpt-6.1-sol",
+      });
+      await sup.recycleSession("workspace:old", "mapping reload", true);
+      expect(backend("workspace:old")).toBe("gpt-6-astra");
+      expect(calls.filter((c) => c.args[0] === "new-session")).toHaveLength(3);
+      expect(latestSettings().path).toBe(updated.path);
+      expect(latestSettings().settings.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-6-astra" });
+      mapping = undefined;
+      await sup.recycleSession("workspace:old", "mapping cleared", true);
+      expect(backend("workspace:old")).toBe("opus");
+      expect(latestSettings().settings.modelOverrides).toBeUndefined();
+    } finally {
+      await sup.shutdown();
+    }
+  });
+
   test("no fallbackChain leaves the lane settings byte-identical to before", async () => {
     // Unconfigured lanes must keep holding on an upstream block exactly as they
     // did — no stray keys that could change how claude resolves a model.
@@ -2419,6 +2482,82 @@ describe("session supervisor (stubbed spawn)", () => {
     });
     return { ...h, probed };
   }
+
+  test("mapped primary cooldown hops once and hop-return probes the actual backend", async () => {
+    const probed: (string | undefined)[] = [];
+    const h = makeHopSup(coolingPane("gpt-6.1-sol", "codex"), ["gpt-6.1-sol", "fable"], {
+      model: "claude-opus-5-5",
+      modelMapping: { "claude-opus-5-5": "gpt-6.1-sol", fable: "gpt-6-astra" },
+      canaryProbe: async (model) => {
+        probed.push(model);
+        return "ok";
+      },
+      hopReturnProbeMs: 300_000,
+    });
+    await h.start();
+    await h.breach();
+    expect(h.spawns()).toHaveLength(2);
+    expect(h.spawns()[1]).toContain("--model claude-haiku-4-5-20251001");
+    h.lane.owed = null;
+    h.lane.pane = "done\n❯ ";
+    h.lane.clock += 80_000;
+    await h.sup.sweep();
+    expect(probed).toEqual(["gpt-6.1-sol"]);
+    expect(h.spawns()[2]).toContain("--model claude-sonnet-4-6");
+    expect(h.statuses.join("\n")).not.toContain("claude-opus-5-5 好返");
+    await h.sup.shutdown();
+  });
+
+  test("hop return probes the reloaded mapping and keeps the current lane's backend stamp", async () => {
+    let mapping = { opus: "gpt-6.1-sol", fable: "gpt-6-astra" };
+    const probed: (string | undefined)[] = [];
+    const h = makeHopSup(coolingPane("gpt-6.1-sol", "codex"), ["fable"], {
+      model: "opus",
+      modelMapping: () => mapping,
+      canaryProbe: async (model) => {
+        probed.push(model);
+        return "ok";
+      },
+      hopReturnProbeMs: 300_000,
+    });
+    try {
+      await h.start();
+      await h.breach();
+      const lane = h.sup.get(HOP_KEY)!;
+      expect(lane.fallbackPlan?.modelOverrides?.[lane.launchModel!]).toBe("gpt-6-astra");
+      mapping = { opus: "gpt-6-sol", fable: "gpt-6-astra" };
+      h.lane.owed = null;
+      h.lane.pane = "done\n❯ ";
+      h.lane.clock += 80_000;
+      await h.sup.sweep();
+      expect(probed).toEqual(["gpt-6-sol"]);
+      expect(h.spawns()).toHaveLength(3);
+      expect(lane.fallbackPlan?.modelOverrides?.[lane.launchModel!]).toBe("gpt-6-sol");
+    } finally {
+      await h.sup.shutdown();
+    }
+  });
+
+  test("hop return does not probe when logical own model maps to the current backend", async () => {
+    const probed: (string | undefined)[] = [];
+    const h = makeHopSup("", ["gpt-6-astra"], {
+      model: "opus",
+      modelMapping: { opus: "gpt-6.1-sol" },
+      canaryProbe: async (model) => {
+        probed.push(model);
+        return "ok";
+      },
+    });
+    await h.start();
+    const entry = h.sup.get(HOP_KEY)!;
+    entry.modelHop = { owedAt: 1, model: "claude-sonnet-4-6", left: [] };
+    h.lane.owed = null;
+    h.lane.clock += 80_000;
+    await h.sup.sweep();
+    expect(probed).toEqual([]);
+    expect(h.spawns()).toHaveLength(1);
+    await h.sup.shutdown();
+  });
 
   test("hop return: owed row answered + quiet → canary ok on the own model → recycled back onto it, same session", async () => {
     const h = makeReturnSup(["ok"]);

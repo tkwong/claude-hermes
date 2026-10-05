@@ -34,6 +34,28 @@ afterEach(async () => {
   await rm(SETTINGS_FILE, { force: true });
 });
 
+describe("central model mapping", () => {
+  test("normalizes logical keys and trims backend ids", async () => {
+    await writeSettings(
+      JSON.stringify({ modelMapping: { " OPUS ": " gpt-6.1-sol ", fable: "gpt-6-astra" } })
+    );
+    const settings = await config.reloadSettings();
+    expect(settings.modelMapping).toEqual({ opus: "gpt-6.1-sol", fable: "gpt-6-astra" });
+  });
+
+  test("mapping is absent by default", async () => {
+    await writeSettings("{}");
+    expect((await config.reloadSettings()).modelMapping).toBeUndefined();
+  });
+
+  test("malformed explicit mapping fails configuration loading", async () => {
+    for (const modelMapping of [[], "opus", { opus: "" }, { opus: 7 }, { " ": "gpt-6.1-sol" }]) {
+      await writeSettings(JSON.stringify({ modelMapping }));
+      await expect(config.reloadSettings()).rejects.toThrow("modelMapping");
+    }
+  });
+});
+
 async function writeSettings(raw: string): Promise<void> {
   await writeFile(SETTINGS_FILE, raw);
 }

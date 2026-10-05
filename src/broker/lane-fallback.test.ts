@@ -81,6 +81,62 @@ describe("planLaneFallback", () => {
   });
 });
 
+describe("primary model mapping", () => {
+  const mapping = {
+    "claude-opus-5-5": "gpt-6.1-sol",
+    "claude-fable-5-1": "gpt-6-astra",
+    opus: "gpt-6.1-sol",
+    fable: "gpt-6-astra",
+  };
+
+  test("mapped primary is decoyed even without a fallback chain", () => {
+    expect(planLaneFallback(undefined, "claude-opus-5-5", DEFAULT_DECOY_POOL, mapping)).toEqual({
+      primaryModel: "claude-sonnet-4-6",
+      fallbackModel: undefined,
+      modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" },
+      skipped: [],
+    });
+  });
+
+  test("primary and fallbacks share decoys and deduplicate actual backends", () => {
+    const plan = planLaneFallback(
+      ["gpt-6.1-sol", "opus", "claude-fable-5-1", "fable", "claude-sonnet-4-6"],
+      "claude-opus-5-5",
+      DEFAULT_DECOY_POOL,
+      mapping
+    );
+    expect(plan.primaryModel).toBe("claude-haiku-4-5-20251001");
+    expect(plan.fallbackModel).toEqual(["claude-opus-4-6", "claude-sonnet-4-6"]);
+    expect(plan.modelOverrides).toEqual({
+      "claude-haiku-4-5-20251001": "gpt-6.1-sol",
+      "claude-opus-4-6": "gpt-6-astra",
+    });
+  });
+
+  test("mapping is one step, not an alias chain", () => {
+    const plan = planLaneFallback(undefined, "opus", DEFAULT_DECOY_POOL, {
+      opus: "gpt-6.1-sol",
+      "gpt-6.1-sol": "gpt-6-astra",
+    });
+    expect(plan.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-6.1-sol" });
+  });
+
+  test("a foreign primary without an available decoy fails instead of requesting Claude", () => {
+    expect(() => planLaneFallback(["claude-sonnet-4-6"], "opus", ["claude-sonnet-4-6"], mapping)).toThrow(
+      "No decoy available for primary model"
+    );
+  });
+
+  test("metered primary uses the same mapping", () => {
+    expect(modelSpawnArgs("opus", DEFAULT_DECOY_POOL, mapping)).toEqual([
+      "--model",
+      "claude-sonnet-4-6",
+      "--settings",
+      JSON.stringify({ modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" } }),
+    ]);
+  });
+});
+
 describe("modelSpawnArgs", () => {
   test("a native id produces exactly the argv the metered path built before", () => {
     expect(modelSpawnArgs("claude-opus-5")).toEqual(["--model", "claude-opus-5"]);

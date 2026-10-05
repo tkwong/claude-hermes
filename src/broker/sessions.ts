@@ -63,7 +63,7 @@ import { laneProtocolError } from "./lane-protocol-error";
  * stops an off-by-a-few-ms miss from reading as "no evidence".
  */
 const PROTOCOL_LOOKBACK_MS = 60_000;
-import { isNativeModelId, type LaneFallbackPlan, planLaneFallback } from "./lane-fallback";
+import { isNativeModelId, type LaneFallbackPlan, planLaneFallback, resolveMappedModel } from "./lane-fallback";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -160,6 +160,7 @@ export interface SessionEntry {
    *  from `launchModel`. Every spawn restamps both. */
   fallbackPlan?: LaneFallbackPlan;
   launchModel?: string;
+  requestedModel?: string;
   /**
    * model_cooldown hop (2026-09-23), and the auth_unavailable hop off Claude
    * (2026-09-26). Keyed by the owed row, like `upstreamHold`.
@@ -620,6 +621,8 @@ export interface SessionSupervisorOptions {
    * so a recycle is enough to apply a change.
    */
   fallbackChain?: string[];
+  /** 每次 spawn / hop-return 都讀最新 mapping；live lane 保留 spawn 時嘅 plan。 */
+  modelMapping?: Readonly<Record<string, string>> | (() => Readonly<Record<string, string>> | undefined);
   /**
    * Allowlisted channel plugin id the lane launches as `--channels plugin:<id>`.
    * Its server.ts is masqueraded to our channel-shim by installChannelShim().
@@ -1976,28 +1979,31 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   /**
-   * Write the lane's static claude argv payloads (per-lane settings JSON + the
-   * no-TTY doctrine) to files next to the broker socket, ONCE per supervisor.
-   * Passing them as file paths keeps the multi-KB prompt out of the process
-   * argv — previously every lane's full system prompt and settings JSON were
-   * world-readable in `ps` (#59). Falls back to inline argv if the write fails.
+   * argv payload 落檔，避免 prompt / settings 喺 ps 公開（#59）。
+   * settings 按內容保存獨立快照：reload 同 per-lane override 唔會覆寫
+   * 行緊嘅 lane 所讀嘅檔。寫唔到先退返 inline argv。
    */
-  let laneArgFiles: { settings: string; prompt: string } | null | undefined;
+  const laneArgFiles = new Map<string, { settings: string; prompt: string } | null>();
   function ensureLaneArgFiles(settingsJson: string, promptText: string): { settings: string; prompt: string } | null {
-    if (laneArgFiles !== undefined) return laneArgFiles;
+    const cached = laneArgFiles.get(settingsJson);
+    if (cached !== undefined) return cached;
     try {
       const dir = dirname(sockPath);
       mkdirSync(dir, { recursive: true });
-      const settings = join(dir, "lane-settings.json");
+      const name = laneArgFiles.size === 0
+        ? "lane-settings.json"
+        : `lane-settings-${createHash("sha256").update(settingsJson).digest("hex")}.json`;
+      const settings = join(dir, name);
       const prompt = join(dir, "lane-append-prompt.txt");
       writeFileSync(settings, settingsJson, "utf8");
-      writeFileSync(prompt, promptText, "utf8");
-      laneArgFiles = { settings, prompt };
+      if (laneArgFiles.size === 0) writeFileSync(prompt, promptText, "utf8");
+      const files = { settings, prompt };
+      laneArgFiles.set(settingsJson, files);
+      return files;
     } catch (err) {
       log(`lane arg-file write failed (${err instanceof Error ? err.message : String(err)}); falling back to inline argv`);
-      laneArgFiles = null;
+      return null;
     }
-    return laneArgFiles;
   }
 
   /**
@@ -2119,7 +2125,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // can only hold the lane. It has to be resolved here, after spawnModel, because
     // reaching a non-Anthropic model needs a decoy id that must not collide with
     // what this lane actually runs on. See src/broker/lane-fallback.ts.
-    const fallbackPlan = planLaneFallback(laneFallbackChain, spawnModel);
+    const modelMapping = currentModelMapping();
+    const fallbackPlan = planLaneFallback(laneFallbackChain, spawnModel, undefined, modelMapping);
     if (fallbackPlan.skipped.length > 0) {
       log(
         `lane fallback: no decoy left for ${fallbackPlan.skipped.join(", ")} in ${entry.cwd} — ` +
@@ -2138,9 +2145,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     ) {
       entry.modelHop = undefined;
     }
-    const launchModel = entry.modelHop?.model ?? spawnModel;
+    const launchModel = entry.modelHop?.model ?? fallbackPlan.primaryModel ?? resolveMappedModel(spawnModel, modelMapping);
     entry.fallbackPlan = fallbackPlan;
     entry.launchModel = launchModel;
+    entry.requestedModel = spawnModel;
+    if (modelMapping || fallbackPlan.primaryModel) {
+      log(`lane ${entry.sessionKey} model: ${spawnModel || "default"} → ${fallbackPlan.modelOverrides?.[launchModel] ?? launchModel}`);
+    }
     if (entry.modelHop) {
       log(
         `lane ${entry.sessionKey} spawning on fallback ` +
@@ -2918,6 +2929,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    *  state that looks neither idle nor answerable, so neither this trigger nor
    *  the reply-SLA would ever surface it on its own.
    */
+  function currentModelMapping(): Readonly<Record<string, string>> | undefined {
+    return typeof opts.modelMapping === "function" ? opts.modelMapping() : opts.modelMapping;
+  }
+
   function laneOverrideFor(cwd: string): { model?: string; effort?: string } | undefined {
     try {
       return laneOverridesFor?.(cwd);
@@ -2946,8 +2961,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (now() - quietSince < 60_000) return;
     if (entry.hopReturn && now() - entry.hopReturn.lastAt < hopReturnProbeMs) return;
     const override = laneOverrideFor(entry.cwd);
-    const own = override?.model ? normalizeModel(override.model) : laneModel;
-    if (!own || own === hop.model) return;
+    const requested = override?.model ? normalizeModel(override.model) : laneModel;
+    const own = resolveMappedModel(requested, currentModelMapping());
+    const current = entry.fallbackPlan?.modelOverrides?.[hop.model] ?? hop.model;
+    if (!own || own.toLowerCase() === current.toLowerCase()) return;
     const sk = entry.sessionKey;
     entry.hopReturn = { lastAt: now(), inFlight: true };
     pending.push(
