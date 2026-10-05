@@ -281,6 +281,16 @@ export function assertTelegramEgressAllowed(
   // byte-identical for non-legacy sessions).
   const legacy = (cfg.legacyBots ?? []).find((b) => workspaceKey(b.cwd) === sessionKey);
   if (legacy) {
+    if (legacy.groupAllowedUserIds !== undefined) {
+      const mapped = cfg.groupDirectories[chatId];
+      const groupUsers = Object.hasOwn(legacy.groupAllowedUserIds, chatId)
+        ? legacy.groupAllowedUserIds[chatId] : undefined;
+      const allowedGroup = chatId.startsWith("-") && Boolean(groupUsers?.length) &&
+        (mapped === undefined || mapped === legacy.cwd);
+      const allowedDm = (legacy.allowedUserIds ?? []).map(String).includes(chatId);
+      if (allowedGroup || allowedDm) return;
+      throw new Error(`${caller}: chat_id ${chatId} not allowlisted for scoped legacy session`);
+    }
     const mapped = cfg.groupDirectories[chatId];
     const ownMappedGroup = mapped !== undefined && mapped === legacy.cwd;
     const unmappedGroup = mapped === undefined && chatId.startsWith("-");

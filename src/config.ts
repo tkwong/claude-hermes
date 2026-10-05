@@ -156,6 +156,7 @@ export interface TelegramLegacyBot {
   label?: string;
   /** Per-bot allowlist; empty/absent falls back to the main telegram.allowedUserIds. */
   allowedUserIds?: number[];
+  groupAllowedUserIds?: Record<string, number[]>;
 }
 
 export interface DiscordConfig {
@@ -620,14 +621,30 @@ function parseLegacyBots(rawList: unknown): TelegramLegacyBot[] {
     if (seenCwds.has(cwd)) continue;
     seenCwds.add(cwd);
     const label = typeof e.label === "string" && e.label.trim() ? e.label.trim() : undefined;
+    const scoped = Object.hasOwn(e, "groupAllowedUserIds");
     const allowedUserIds = Array.isArray(e.allowedUserIds)
-      ? e.allowedUserIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isFinite(n))
+      ? scoped
+        ? e.allowedUserIds.filter((v) => typeof v === "string" || typeof v === "number")
+            .map(Number).filter((v) => Number.isSafeInteger(v) && v > 0)
+        : e.allowedUserIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isFinite(n))
       : undefined;
+    const groupAllowedUserIds: Record<string, number[]> | undefined = scoped ? {} : undefined;
+    if (groupAllowedUserIds && e.groupAllowedUserIds &&
+        typeof e.groupAllowedUserIds === "object" && !Array.isArray(e.groupAllowedUserIds)) {
+      for (const [chatId, users] of Object.entries(e.groupAllowedUserIds)) {
+        if (!/^-[1-9]\d*$/.test(chatId)) continue;
+        groupAllowedUserIds[chatId] = Array.isArray(users)
+          ? users.filter((v) => typeof v === "string" || typeof v === "number")
+              .map(Number).filter((v) => Number.isSafeInteger(v) && v > 0)
+          : [];
+      }
+    }
     out.push({
       token,
       cwd,
       ...(label !== undefined ? { label } : {}),
       ...(allowedUserIds !== undefined ? { allowedUserIds } : {}),
+      ...(groupAllowedUserIds !== undefined ? { groupAllowedUserIds } : {}),
     });
   }
   return out;

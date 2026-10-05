@@ -355,6 +355,62 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().telegram.groupRespondToAll).toEqual({});
   });
 
+  test("scoped legacy groups parse fail closed including malformed policy", async () => {
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "fake",
+          allowedUserIds: [999],
+          legacyBots: [
+            {
+              token: "fake-a",
+              cwd: "/a",
+              allowedUserIds: [],
+              groupAllowedUserIds: {
+                "-100": [101, "103"],
+                "-200": "invalid",
+                "-300": [null, true, 0, -1, 1.5, "bad"],
+                "101": [101],
+              },
+            },
+            { token: "fake-b", cwd: "/b", groupAllowedUserIds: null },
+          ],
+        },
+      })
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.legacyBots).toEqual([
+      {
+        token: "fake-a",
+        cwd: "/a",
+        allowedUserIds: [],
+        groupAllowedUserIds: { "-100": [101, 103], "-200": [], "-300": [] },
+      },
+      { token: "fake-b", cwd: "/b", groupAllowedUserIds: {} },
+    ]);
+  });
+
+  test("scoped legacy DM ids reject coercions and group ids", async () => {
+    await writeSettings(
+      JSON.stringify({
+        telegram: {
+          token: "fake",
+          allowedUserIds: [999],
+          legacyBots: [
+            {
+              token: "fake-scoped",
+              cwd: "/a",
+              groupAllowedUserIds: {},
+              allowedUserIds: [101, "102", true, null, 0, -100, 1.5, "bad"],
+            },
+          ],
+        },
+      })
+    );
+    await config.reloadSettings();
+    expect(config.getSettings().telegram.legacyBots?.[0]?.allowedUserIds).toEqual([101, 102]);
+  });
+
   test("telegram.legacyBots parses valid entries (token+cwd required, label/allowedUserIds optional)", async () => {
     await writeSettings(
       JSON.stringify({

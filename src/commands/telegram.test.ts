@@ -34,6 +34,92 @@ import type {
 import { resolveGroupCwd } from "./telegram-egress";
 import { workspaceKey } from "../router/session-key";
 
+describe("scoped legacy chat ACL", () => {
+  const config = {
+    token: "fake-scoped",
+    allowedUserIds: [101, 102],
+    groupAllowedUserIds: { "-100": [101, 103] },
+    groupDirectories: {},
+    defaultCwd: tmpdir(),
+  };
+
+  test("a group-only sender can reach its group but not DM", () => {
+    const message = { message_id: 1, from: { id: 103, first_name: "test" }, text: "hi" };
+    expect(
+      telegramMessageToInbound({ ...message, chat: { id: -100, type: "supergroup" } }, config)?.cwd
+    ).toBe(tmpdir());
+    expect(telegramMessageToInbound({ ...message, chat: { id: 103, type: "private" } }, config)).toBeNull();
+  });
+
+  test("an allowed DM sender cannot reach an unknown group", () => {
+    expect(
+      telegramMessageToInbound(
+        {
+          message_id: 1,
+          from: { id: 101, first_name: "test" },
+          text: "hi",
+          chat: { id: -200, type: "group" },
+        },
+        config
+      )
+    ).toBeNull();
+    expect(
+      telegramMessageToInbound(
+        {
+          message_id: 1,
+          from: { id: 101, first_name: "test" },
+          text: "hi",
+          chat: { id: 101, type: "private" },
+        },
+        config
+      )?.cwd
+    ).toBe(tmpdir());
+  });
+
+  for (const target of ["mapped group", "unmapped group", "DM"]) {
+    test(`scoped legacy ${target} drops when its project folder is missing`, () => {
+      const missingCwd = join(tmpdir(), `hermes-missing-${crypto.randomUUID()}`);
+      const chat = target === "DM" ? { id: 101, type: "private" } : { id: -100, type: "supergroup" };
+      expect(
+        telegramMessageToInbound(
+          { message_id: 1, from: { id: 101, first_name: "test" }, text: "hi", chat },
+          {
+            ...config,
+            defaultCwd: missingCwd,
+            groupDirectories: target === "mapped group" ? { "-100": missingCwd } : {},
+          }
+        )
+      ).toBeNull();
+    });
+  }
+
+  test("legacy construction preserves group policy and an explicitly empty DM list", () => {
+    const [gateway] = buildLegacyGatewayConfigs(
+      {
+        allowedUserIds: [999],
+        legacyBots: [
+          { token: "fake-scoped", cwd: tmpdir(), allowedUserIds: [], groupAllowedUserIds: { "-100": [103] } },
+        ],
+      },
+      undefined,
+      undefined,
+      undefined,
+      () => [999]
+    );
+    expect(gateway!.allowedUserIds).toEqual([]);
+    expect(gateway!.groupAllowedUserIds).toEqual({ "-100": [103] });
+    expect(gateway!.liveAllowedUserIds).toBeUndefined();
+    expect(isTelegramAllowed(103, gateway!, -100)).toBe(true);
+    expect(isTelegramAllowed(999, gateway!, 999)).toBe(false);
+  });
+
+  test("the command authorization predicate rejects unknown groups and group strangers", () => {
+    expect(isTelegramAllowed(101, config, -200)).toBe(false);
+    expect(isTelegramAllowed(102, config, -100)).toBe(false);
+    expect(isTelegramAllowed(103, config, -100)).toBe(true);
+  });
+});
+
 describe("telegram gateway mapping", () => {
   test("a group message maps to its groupDirectories cwd + workspace lane", () => {
     // The mapped dir must EXIST (#87): egress falls back to the daemon cwd for a
@@ -2393,6 +2479,128 @@ describe("per-user lane ACL — daemon commands are gated too", () => {
         tempDir,
         async (sessionKey, command) => {
           calls.push(`${sessionKey}:${command}`);
+          return "SHOULD-NOT-HAPPEN";
+        }
+      );
+      expect(calls).toEqual([]);
+      expect(sent).toEqual([]);
+    });
+  }
+
+  for (const command of ["/reset", "/status", "/peek"]) {
+    test(`scoped legacy ${command} uses the exact chat policy`, async () => {
+      const sent: Array<{ text?: string }> = [];
+      const updates = [
+        {
+          update_id: 1,
+          message: {
+            message_id: 1,
+            from: { id: 101, first_name: "test" },
+            chat: { id: -200, type: "group" },
+            text: command,
+            entities: [{ type: "bot_command", offset: 0, length: command.length }],
+          },
+        },
+        {
+          update_id: 2,
+          message: {
+            message_id: 2,
+            from: { id: 103, first_name: "test" },
+            chat: { id: 103, type: "private" },
+            text: command,
+            entities: [{ type: "bot_command", offset: 0, length: command.length }],
+          },
+        },
+        {
+          update_id: 3,
+          message: {
+            message_id: 3,
+            from: { id: 103, first_name: "test" },
+            chat: { id: -100, type: "supergroup" },
+            text: command,
+            entities: [{ type: "bot_command", offset: 0, length: command.length }],
+          },
+        },
+      ];
+      globalThis.fetch = mockFetch(updates, sent) as typeof fetch;
+      const calls: string[] = [];
+      await startTelegramGateway(
+        {
+          token: "fake-scoped",
+          allowedUserIds: [101],
+          groupAllowedUserIds: { "-100": [103] },
+          groupDirectories: {},
+          defaultCwd: tempDir,
+        },
+        async () => {
+          throw new Error("command reached ordinary intake");
+        },
+        undefined,
+        undefined,
+        tempDir,
+        async (key, cmd) => {
+          calls.push(`${key}:${cmd}`);
+          return "AUTHORIZED";
+        }
+      );
+      expect(calls).toEqual([`${workspaceKey(tempDir)}:${command}`]);
+      expect(sent).toEqual([{ text: "AUTHORIZED" }]);
+    });
+  }
+
+  for (const command of ["/reset", "/status", "/peek"]) {
+    test(`scoped legacy ${command} drops when its project folder is missing`, async () => {
+      const missingCwd = join(tempDir, "missing-project");
+      const sent: Array<{ text?: string }> = [];
+      const updates = [
+        {
+          update_id: 1,
+          message: {
+            message_id: 1,
+            from: { id: 101, first_name: "test" },
+            chat: { id: -100, type: "supergroup" },
+            text: command,
+            entities: [{ type: "bot_command", offset: 0, length: command.length }],
+          },
+        },
+        {
+          update_id: 2,
+          message: {
+            message_id: 2,
+            from: { id: 101, first_name: "test" },
+            chat: { id: -200, type: "supergroup" },
+            text: command,
+            entities: [{ type: "bot_command", offset: 0, length: command.length }],
+          },
+        },
+        {
+          update_id: 3,
+          message: {
+            message_id: 3,
+            from: { id: 101, first_name: "test" },
+            chat: { id: 101, type: "private" },
+            text: command,
+          },
+        },
+      ];
+      globalThis.fetch = mockFetch(updates, sent) as typeof fetch;
+      const calls: string[] = [];
+      await startTelegramGateway(
+        {
+          token: "fake-scoped",
+          allowedUserIds: [101],
+          groupAllowedUserIds: { "-100": [101], "-200": [101] },
+          groupDirectories: { "-100": missingCwd },
+          defaultCwd: missingCwd,
+        },
+        async () => {
+          throw new Error("command reached ordinary intake");
+        },
+        undefined,
+        undefined,
+        tempDir,
+        async (key, cmd) => {
+          calls.push(`${key}:${cmd}`);
           return "SHOULD-NOT-HAPPEN";
         }
       );

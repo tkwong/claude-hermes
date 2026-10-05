@@ -134,6 +134,7 @@ export interface TelegramGatewayConfig {
   token: string;
   /** User ids allowed to send messages; empty = fail-closed (reject all) */
   allowedUserIds: number[];
+  groupAllowedUserIds?: Record<string, number[]>;
   /**
    * Per-user lane ACL (see src/user-lanes.ts). Checked AFTER allowedUserIds and
    * against the RESOLVED cwd, so it narrows an already-allowed user rather than
@@ -358,7 +359,7 @@ export function buildLegacyGatewayConfigs(
     respondToAllGroupMessages?: boolean;
     groupRespondToAll?: Record<string, boolean>;
     userLanes?: UserLanes;
-    legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[] }>;
+    legacyBots?: Array<{ token: string; cwd: string; label?: string; allowedUserIds?: number[]; groupAllowedUserIds?: Record<string, number[]> }>;
   },
   liveGroupDirectories?: () => Record<string, string>,
   liveGroupRespondToAll?: () => Record<string, boolean>,
@@ -367,7 +368,9 @@ export function buildLegacyGatewayConfigs(
 ): TelegramGatewayConfig[] {
   return (tg.legacyBots ?? []).map((bot, index) => ({
     token: bot.token,
-    allowedUserIds: bot.allowedUserIds?.length ? bot.allowedUserIds : tg.allowedUserIds,
+    allowedUserIds: bot.groupAllowedUserIds !== undefined
+      ? bot.allowedUserIds ?? [] : bot.allowedUserIds?.length ? bot.allowedUserIds : tg.allowedUserIds,
+    groupAllowedUserIds: bot.groupAllowedUserIds,
     // The main map, deliberately NOT per-bot: a legacy gateway inherits
     // `groupDirectories` (below), so without inheriting the ACL too, a scoped
     // user could reach any mapped group simply by talking to a legacy bot —
@@ -385,7 +388,8 @@ export function buildLegacyGatewayConfigs(
     // (resolved above) must keep it, so it gets no live provider at all.
     // Wiring the main one unconditionally would silently replace that bot's
     // allowlist with the main list on its first inbound message.
-    liveAllowedUserIds: bot.allowedUserIds?.length ? undefined : liveAllowedUserIds,
+    liveAllowedUserIds: bot.groupAllowedUserIds !== undefined || bot.allowedUserIds?.length
+      ? undefined : liveAllowedUserIds,
   }));
 }
 
@@ -835,8 +839,16 @@ export interface TelegramBotIdentity {
  */
 export function isTelegramAllowed(
   userId: number,
-  config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories">,
+  config: Pick<TelegramGatewayConfig, "allowedUserIds" | "groupDirectories" | "groupAllowedUserIds" | "defaultCwd">,
+  chatId?: number,
 ): boolean {
+  if (config.groupAllowedUserIds !== undefined && chatId !== undefined && chatId < 0) {
+    const key = String(chatId);
+    const mapped = config.groupDirectories[key];
+    if (mapped !== undefined && mapped !== config.defaultCwd) return false;
+    return Object.hasOwn(config.groupAllowedUserIds, key) &&
+      config.groupAllowedUserIds[key]!.includes(userId);
+  }
   if (config.allowedUserIds.length === 0) return false;
   return config.allowedUserIds.includes(userId);
 }
@@ -979,8 +991,11 @@ export function groupTriggerReason(
  */
 function resolveInboundCwd(
   chatIdStr: string,
-  config: Pick<TelegramGatewayConfig, "groupDirectories" | "defaultCwd">,
-): string {
+  config: Pick<TelegramGatewayConfig, "groupDirectories" | "defaultCwd" | "groupAllowedUserIds">,
+): string | null {
+  if (config.groupAllowedUserIds !== undefined) {
+    return config.defaultCwd && existsSync(config.defaultCwd) ? config.defaultCwd : null;
+  }
   if (config.defaultCwd && !config.groupDirectories[chatIdStr]) return config.defaultCwd;
   return resolveGroupCwd(chatIdStr, config.groupDirectories);
 }
@@ -1225,7 +1240,7 @@ export function telegramMessageToInbound(
   message: TelegramMessage,
   config: Pick<
     TelegramGatewayConfig,
-    "allowedUserIds" | "groupDirectories" | "defaultCwd" | "userLanes"
+    "allowedUserIds" | "groupDirectories" | "defaultCwd" | "userLanes" | "groupAllowedUserIds"
   >,
 ): {
   sessionKey: string;
@@ -1237,7 +1252,7 @@ export function telegramMessageToInbound(
   if (userId === undefined) return null;
 
   // Fail-closed auth
-  if (!isTelegramAllowed(userId, config)) return null;
+  if (!isTelegramAllowed(userId, config, message.chat.id)) return null;
 
   const chatId = message.chat.id;
   const chatIdStr = String(chatId); // keep as string; negative for groups
@@ -1274,6 +1289,7 @@ export function telegramMessageToInbound(
   // With defaultCwd (legacy bot), unmapped chats key on the bot's project cwd
   // — resolveInboundCwd is the one resolver for both cases.
   const cwd = resolveInboundCwd(chatIdStr, config);
+  if (cwd === null) return null;
 
   // Per-user lane ACL. Runs HERE — after resolution, not on the chat id —
   // because the cwd is the thing being protected: the same chat resolves
@@ -1511,7 +1527,7 @@ export async function startTelegramGateway(
           const fromId = msg.from?.id;
           if (
             fromId !== undefined &&
-            isTelegramAllowed(fromId, msgConfig) &&
+            isTelegramAllowed(fromId, msgConfig, msg.chat.id) &&
             isTelegramDaemonCommand(getMessageText(msg))
           ) {
             // #90: route to the real daemon handler (reset/status the lane) when
@@ -1519,6 +1535,7 @@ export async function startTelegramGateway(
             // Key on the SAME lane the chat maps to (resolveGroupCwd — matches
             // both intake and egress) so /reset resets the RIGHT lane.
             const cmdCwd = resolveInboundCwd(String(msg.chat.id), msgConfig);
+            if (cmdCwd === null) continue;
             // Same ACL as the inbound path. /reset, /status and /peek all ACT ON
             // a lane — /peek literally dumps its tmux pane — so an ACL that only
             // gated ordinary messages would be a half-measure. Dropped silently,
@@ -1546,14 +1563,16 @@ export async function startTelegramGateway(
           if (!mapped) {
             // Ops visibility: a fail-closed drop of a real sender is otherwise
             // silent, which makes onboarding a new allowlisted user blind.
-            if (fromId !== undefined && !isTelegramAllowed(fromId, msgConfig)) {
+            if (fromId !== undefined && !isTelegramAllowed(fromId, msgConfig, msg.chat.id)) {
               console.error(
                 `[Telegram] dropped message from unallowlisted user ${fromId} in chat ${msg.chat.id}`,
               );
               // ...and park the (authentic) identity so approving them is one
               // command instead of an id hunt. Awaited so two updates in the
               // same batch cannot both see "no entry yet" and double-notify.
-              await noteTelegramAccessRequest(msg, msgConfig, workCwd);
+              if (msgConfig.groupAllowedUserIds === undefined) {
+                await noteTelegramAccessRequest(msg, msgConfig, workCwd);
+              }
             }
             continue;
           }
@@ -1576,7 +1595,7 @@ export async function startTelegramGateway(
                   config.token,
                   d,
                   msg.message_id,
-                  resolveInboundCwd(chatIdStr, config),
+                  mapped.cwd,
                 );
                 lines.push(...(await buildAttachmentLines(d, localPath)));
               } catch (dlErr) {

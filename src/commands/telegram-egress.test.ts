@@ -22,6 +22,46 @@ import {
 // allowedUserIds-as-DM-ids, then per-session ownership
 // (workspaceKey(resolveGroupCwd(chatId)) === sessionKey).
 
+describe("scoped legacy egress", () => {
+  const cwd = tmpdir();
+  const config = {
+    token: "fake-main",
+    allowedUserIds: [103],
+    groupDirectories: {},
+    legacyBots: [
+      {
+        token: "fake-scoped",
+        cwd,
+        allowedUserIds: [101],
+        groupAllowedUserIds: { "-100": [103], "-300": [] },
+      },
+    ],
+  };
+  test("only the exact nonempty groups and DM users are reachable", () => {
+    expect(() => assertTelegramEgressAllowed("test", workspaceKey(cwd), "-100", config)).not.toThrow();
+    expect(() => assertTelegramEgressAllowed("test", workspaceKey(cwd), "101", config)).not.toThrow();
+    for (const chat of ["-200", "-300", "103"]) {
+      expect(() => assertTelegramEgressAllowed("test", workspaceKey(cwd), chat, config)).toThrow(
+        /allowlist/i
+      );
+    }
+  });
+  test("main group mapping cannot override scoped legacy denies", () => {
+    expect(() =>
+      assertTelegramEgressAllowed("test", workspaceKey(cwd), "-200", {
+        ...config,
+        groupDirectories: { "-200": cwd },
+      })
+    ).toThrow(/allowlist/i);
+    expect(() =>
+      assertTelegramEgressAllowed("test", workspaceKey(cwd), "-100", {
+        ...config,
+        groupDirectories: { "-100": "/other" },
+      })
+    ).toThrow(/allowlist/i);
+  });
+});
+
 describe("resolveGroupCwd", () => {
   const originalCwd = process.cwd();
   let tempDir: string;
