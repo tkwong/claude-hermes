@@ -33,7 +33,7 @@ import {
 } from "../broker/lane-overrides";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
-import { resolveMappedModel } from "../broker/lane-fallback";
+import { resolveMappedModel, resolvePlanModel } from "../broker/lane-fallback";
 import type { SessionEntry, SessionSupervisor } from "../broker/sessions";
 
 // --- Discord API constants ---
@@ -2683,7 +2683,7 @@ export const COMMAND_NOTICES = {
     lane?: Pick<SessionEntry, "state" | "launchModel" | "fallbackPlan"> | null,
   ) => {
     const active = lane?.state === "live" && lane.launchModel
-      ? lane.fallbackPlan?.modelOverrides?.[lane.launchModel] ?? lane.launchModel
+      ? resolvePlanModel(lane.launchModel, lane.fallbackPlan)
       : undefined;
     return [
       `🎛️ 呢個 channel 條 lane \`${cwd}\` / this channel's lane`,
@@ -2979,7 +2979,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           lines.push("", `**Broker Lanes:** ${lanes.length}`);
           for (const lane of lanes.slice(0, 8)) {
             const age = Math.round((Date.now() - lane.lastPongAt) / 1000);
-            const backend = lane.fallbackPlan?.modelOverrides?.[lane.launchModel ?? ""] ?? lane.launchModel;
+            const backend = lane.launchModel ? resolvePlanModel(lane.launchModel, lane.fallbackPlan) : undefined;
             const model = backend ? `; model: ${lane.requestedModel || "default"} → ${backend}` : "";
             lines.push(`  \`${lane.sessionKey.slice(0, 20)}\` → **${lane.state}** (pong ${age}s ago, failures: ${lane.failures}${model})`);
           }

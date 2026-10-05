@@ -63,7 +63,7 @@ import { laneProtocolError } from "./lane-protocol-error";
  * stops an off-by-a-few-ms miss from reading as "no evidence".
  */
 const PROTOCOL_LOOKBACK_MS = 60_000;
-import { isNativeModelId, type LaneFallbackPlan, planLaneFallback, resolveMappedModel } from "./lane-fallback";
+import { isNativeModelId, type LaneFallbackPlan, planLaneFallback, resolveMappedModel, resolvePlanModel } from "./lane-fallback";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -2150,12 +2150,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     entry.launchModel = launchModel;
     entry.requestedModel = spawnModel;
     if (modelMapping || fallbackPlan.primaryModel) {
-      log(`lane ${entry.sessionKey} model: ${spawnModel || "default"} → ${fallbackPlan.modelOverrides?.[launchModel] ?? launchModel}`);
+      log(`lane ${entry.sessionKey} model: ${spawnModel || "default"} → ${resolvePlanModel(launchModel, fallbackPlan)}`);
     }
     if (entry.modelHop) {
       log(
         `lane ${entry.sessionKey} spawning on fallback ` +
-          `${fallbackPlan.modelOverrides?.[launchModel] ?? launchModel} (model hop)`,
+          `${resolvePlanModel(launchModel, fallbackPlan)} (model hop)`,
       );
     }
     const enableSettings = JSON.stringify({
@@ -2163,6 +2163,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       enabledPlugins: { [channelPlugin]: true },
       ...(fallbackPlan.fallbackModel ? { fallbackModel: fallbackPlan.fallbackModel } : {}),
       ...(fallbackPlan.modelOverrides ? { modelOverrides: fallbackPlan.modelOverrides } : {}),
+      ...(fallbackPlan.autoCompactWindow ? { autoCompactWindow: fallbackPlan.autoCompactWindow } : {}),
     });
     // A lane is a HEADLESS interactive session — nobody is at the tmux keyboard.
     // AskUserQuestion would render a selection menu and block the turn forever (no
@@ -2963,7 +2964,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const override = laneOverrideFor(entry.cwd);
     const requested = override?.model ? normalizeModel(override.model) : laneModel;
     const own = resolveMappedModel(requested, currentModelMapping());
-    const current = entry.fallbackPlan?.modelOverrides?.[hop.model] ?? hop.model;
+    const current = resolvePlanModel(hop.model, entry.fallbackPlan);
     if (!own || own.toLowerCase() === current.toLowerCase()) return;
     const sk = entry.sessionKey;
     entry.hopReturn = { lastAt: now(), inFlight: true };
@@ -2983,7 +2984,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           log(`sweep: lane ${sk} still on ${hop.model} (model hop); canary on ${own}: ${verdict}`);
           return;
         }
-        const from = entry.fallbackPlan?.modelOverrides?.[hop.model] ?? hop.model;
+        const from = resolvePlanModel(hop.model, entry.fallbackPlan);
         log(`sweep: lane ${sk} canary ok on ${own}; leaving ${from} (model hop) — recycling back`);
         try {
           onStatus?.(sk, `🔀 ${own} 好返，轉返用 ${own} / ${own} is answering again — back on it`);
@@ -3356,7 +3357,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       const leftWire = curWire ?? "default";
       entry.modelHop = { owedAt, model: m, left: [...left, leftWire] };
       entry.ladder = { owedAt, step: "hopped" };
-      const target = entry.fallbackPlan?.modelOverrides?.[m] ?? m;
+      const target = resolvePlanModel(m, entry.fallbackPlan);
       log(`sweep: lane ${sk} recovery ladder: canary failed on ${leftWire}, passed on ${target}; hopping (owed ${owedS}s)`);
       try {
         onStatus?.(sk, `🔀 ${leftWire} 上游連簡單 request 都覆唔到，轉用 ${target} 再試 / ${leftWire} failed a trivial request upstream — retrying on ${target}`);
@@ -3694,7 +3695,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // is a stale render of the same error, never a second hop.
               const cooled = upstreamBlock?.cooldownModel;
               const hopChain = entry.fallbackPlan?.fallbackModel ?? [];
-              const wireOf = (m: string) => (entry.fallbackPlan?.modelOverrides?.[m] ?? m).toLowerCase();
+              const wireOf = (m: string) => (resolvePlanModel(m, entry.fallbackPlan)).toLowerCase();
               const cooledAt = cooled === undefined ? -1 : hopChain.findIndex((m) => wireOf(m) === cooled);
               const hopIndex = Math.max(hopChain.indexOf(entry.launchModel ?? ""), cooledAt) + 1;
               const onClaude = entry.launchModel === undefined || isNativeModelId(wireOf(entry.launchModel));
@@ -3855,7 +3856,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // chain falls through to the hold exactly as before. The lane stays on
                 // that model until its next spawn for a different owed row (see modelHop).
                 entry.modelHop = { owedAt, model: cooldownHop, left: [...(entry.modelHop?.left ?? []), cooled] };
-                const target = entry.fallbackPlan?.modelOverrides?.[cooldownHop] ?? cooldownHop;
+                const target = resolvePlanModel(cooldownHop, entry.fallbackPlan);
                 const hopPos = cooledClaudePool ? hopChain.indexOf(cooldownHop) + 1 : hopIndex + 1;
                 log(`sweep: lane ${entry.sessionKey} SLA breach on a model cooldown (${cooled}${cooledClaudePool ? ", whole Claude pool" : ""}: ${upstreamBlock?.line}); hopping to ${target} (${hopPos}/${hopChain.length}), owed ${owedS}s`);
                 try {
@@ -3874,7 +3875,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // comes back to Claude on its next spawn for a different owed row.
                 const leftWire = entry.launchModel !== undefined ? wireOf(entry.launchModel) : "default";
                 entry.modelHop = { owedAt, model: noAuthHop, left: [...(entry.modelHop?.left ?? []), leftWire] };
-                const target = entry.fallbackPlan?.modelOverrides?.[noAuthHop] ?? noAuthHop;
+                const target = resolvePlanModel(noAuthHop, entry.fallbackPlan);
                 const providers = noAuthProviders.join(",");
                 log(`sweep: lane ${entry.sessionKey} SLA breach on auth_unavailable (${providers}: ${upstreamBlock?.line}); hopping to ${target}, owed ${owedS}s`);
                 try {

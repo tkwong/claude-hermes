@@ -118,8 +118,11 @@ describe("metered model mapping", () => {
           streaming ? sink : undefined
         );
         expect(JSON.parse(result.stdout)).toEqual({
-          model: "claude-sonnet-4-6",
-          settings: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" } },
+          model: "claude-sonnet-4-6[1m]",
+          settings: {
+            modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" },
+            autoCompactWindow: 1000000,
+          },
         });
         const log = await readLog(`mapped-${streaming}`);
         expect(log).toContain("Requested model: claude-opus-5-5");
@@ -146,8 +149,11 @@ describe("metered model mapping", () => {
       process.env.HERMES_FAKE_CALLS_FILE = calls;
       await runner.compactCurrentSession();
       expect(JSON.parse((await readFile(calls, "utf8")).trim())).toEqual({
-        model: "claude-sonnet-4-6",
-        settings: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" } },
+        model: "claude-sonnet-4-6[1m]",
+        settings: {
+          modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" },
+          autoCompactWindow: 1000000,
+        },
       });
     });
   });

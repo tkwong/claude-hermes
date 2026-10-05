@@ -424,14 +424,15 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.ensureSession("workspace:mapped", "/tmp/mapped");
     const argv = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
     const settings = JSON.parse(readFileSync(join(dir, "lane-settings.json"), "utf8"));
-    expect(argv).toContain("--model claude-sonnet-4-6");
+    expect(argv).toContain("--model 'claude-sonnet-4-6[1m]'");
+    expect(settings.autoCompactWindow).toBe(1000000);
     expect(argv).not.toContain("--model claude-opus-5-5");
-    expect(settings.fallbackModel).toEqual(["claude-haiku-4-5-20251001"]);
+    expect(settings.fallbackModel).toEqual(["claude-haiku-4-5-20251001[1m]"]);
     expect(settings.modelOverrides).toEqual({
       "claude-sonnet-4-6": "gpt-6.1-sol",
       "claude-haiku-4-5-20251001": "gpt-6-astra",
     });
-    expect(sup.get("workspace:mapped")?.launchModel).toBe("claude-sonnet-4-6");
+    expect(sup.get("workspace:mapped")?.launchModel).toBe("claude-sonnet-4-6[1m]");
     expect(sup.get("workspace:mapped")?.requestedModel).toBe("claude-opus-5-5");
     await sup.shutdown();
   });
@@ -441,7 +442,9 @@ describe("session supervisor (stubbed spawn)", () => {
     const { sup, calls } = makeSup({ model: "opus", modelMapping: () => mapping });
     const backend = (key: string) => {
       const lane = sup.get(key)!;
-      return lane.fallbackPlan?.modelOverrides?.[lane.launchModel!] ?? lane.launchModel;
+      return (
+        lane.fallbackPlan?.modelOverrides?.[lane.launchModel!.replace(/\[1m\]$/, "")] ?? lane.launchModel
+      );
     };
     const latestSettings = () => {
       const spawn = calls.filter((c) => c.args[0] === "new-session").at(-1)!;
@@ -454,6 +457,7 @@ describe("session supervisor (stubbed spawn)", () => {
       expect(backend("workspace:old")).toBe("gpt-6.1-sol");
       const original = latestSettings();
       expect(original.settings.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-6.1-sol" });
+      expect(original.settings.autoCompactWindow).toBe(1000000);
       mapping = { opus: "gpt-6-astra" };
       expect(backend("workspace:old")).toBe("gpt-6.1-sol");
       await sup.ensureSession("workspace:new", "/tmp/new");
@@ -473,6 +477,8 @@ describe("session supervisor (stubbed spawn)", () => {
       await sup.recycleSession("workspace:old", "mapping cleared", true);
       expect(backend("workspace:old")).toBe("opus");
       expect(latestSettings().settings.modelOverrides).toBeUndefined();
+      expect(latestSettings().settings.autoCompactWindow).toBeUndefined();
+      expect(JSON.parse(readFileSync(original.path, "utf8")).autoCompactWindow).toBe(1000000);
     } finally {
       await sup.shutdown();
     }
@@ -2497,13 +2503,13 @@ describe("session supervisor (stubbed spawn)", () => {
     await h.start();
     await h.breach();
     expect(h.spawns()).toHaveLength(2);
-    expect(h.spawns()[1]).toContain("--model claude-haiku-4-5-20251001");
+    expect(h.spawns()[1]).toContain("--model 'claude-haiku-4-5-20251001[1m]'");
     h.lane.owed = null;
     h.lane.pane = "done\n❯ ";
     h.lane.clock += 80_000;
     await h.sup.sweep();
     expect(probed).toEqual(["gpt-6.1-sol"]);
-    expect(h.spawns()[2]).toContain("--model claude-sonnet-4-6");
+    expect(h.spawns()[2]).toContain("--model 'claude-sonnet-4-6[1m]'");
     expect(h.statuses.join("\n")).not.toContain("claude-opus-5-5 好返");
     await h.sup.shutdown();
   });
@@ -2524,7 +2530,9 @@ describe("session supervisor (stubbed spawn)", () => {
       await h.start();
       await h.breach();
       const lane = h.sup.get(HOP_KEY)!;
-      expect(lane.fallbackPlan?.modelOverrides?.[lane.launchModel!]).toBe("gpt-6-astra");
+      expect(lane.fallbackPlan?.modelOverrides?.[lane.launchModel!.replace(/\[1m\]$/, "")]).toBe(
+        "gpt-6-astra"
+      );
       mapping = { opus: "gpt-6-sol", fable: "gpt-6-astra" };
       h.lane.owed = null;
       h.lane.pane = "done\n❯ ";
@@ -2532,7 +2540,7 @@ describe("session supervisor (stubbed spawn)", () => {
       await h.sup.sweep();
       expect(probed).toEqual(["gpt-6-sol"]);
       expect(h.spawns()).toHaveLength(3);
-      expect(lane.fallbackPlan?.modelOverrides?.[lane.launchModel!]).toBe("gpt-6-sol");
+      expect(lane.fallbackPlan?.modelOverrides?.[lane.launchModel!.replace(/\[1m\]$/, "")]).toBe("gpt-6-sol");
     } finally {
       await h.sup.shutdown();
     }

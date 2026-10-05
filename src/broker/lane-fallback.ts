@@ -58,6 +58,20 @@ const NATIVE_ALIASES = new Set(["default", "opus", "sonnet", "haiku"]);
 
 export type ModelMapping = Readonly<Record<string, string>>;
 
+// 1M 係 CC lane budget；唔用 proxy registry metadata 當 backend 容量硬上限。
+const BACKEND_COMPACT_WINDOWS = new Map([
+  ["gpt-6.1-sol", 1000000],
+  ["gpt-6-astra", 1000000],
+]);
+
+function bareModelId(model: string): string {
+  return model.trim().replace(/\[1m\]$/i, "");
+}
+
+export function resolvePlanModel(model: string, plan?: LaneFallbackPlan): string {
+  return plan?.modelOverrides?.[model] ?? plan?.modelOverrides?.[bareModelId(model)] ?? model;
+}
+
 /** Resolve exactly once; prototype properties are never model routes. */
 export function resolveMappedModel(model: string, mapping?: ModelMapping): string {
   const id = model.trim();
@@ -72,6 +86,7 @@ export interface LaneFallbackPlan {
   fallbackModel?: string[];
   /** `modelOverrides` for the lane's --settings; undefined when no decoy needed. */
   modelOverrides?: Record<string, string>;
+  autoCompactWindow?: number;
   /** Chain entries dropped because no decoy was available. Caller should log. */
   skipped: string[];
 }
@@ -101,7 +116,7 @@ export function planLaneFallback(
   if (backend && !isNativeModelId(backend)) {
     const plan = planLaneFallback([backend, ...(mappedChain ?? [])], "", decoyPool);
     const primaryModel = plan.fallbackModel?.[0];
-    if (!primaryModel || plan.modelOverrides?.[primaryModel] !== backend) {
+    if (!primaryModel || resolvePlanModel(primaryModel, plan) !== backend) {
       throw new Error(`No decoy available for primary model: ${backend}`);
     }
     return {
@@ -115,14 +130,14 @@ export function planLaneFallback(
   const skipped: string[] = [];
   if (!chain || chain.length === 0) return { skipped };
 
-  const primary = spawnModel.trim().toLowerCase();
+  const primary = bareModelId(spawnModel).toLowerCase();
   const seen = new Set<string>();
   const entries: string[] = [];
   for (const raw of chain) {
     if (typeof raw !== "string") continue;
     const id = raw.trim();
     if (!id) continue;
-    const key = id.toLowerCase();
+    const key = bareModelId(id).toLowerCase();
     // Falling back to the model that just failed is a no-op, not an error.
     if (key === primary || seen.has(key)) continue;
     seen.add(key);
@@ -136,6 +151,8 @@ export function planLaneFallback(
   const usedDecoys = new Set<string>();
   const fallbackModel: string[] = [];
   const modelOverrides: Record<string, string> = {};
+  const foreignWindows: number[] = [];
+  let wideContext = false;
 
   for (const id of entries) {
     if (isNativeModelId(id)) {
@@ -143,20 +160,25 @@ export function planLaneFallback(
       continue;
     }
     const decoy = decoyPool.find(
-      (d) => !reserved.has(d.trim().toLowerCase()) && !usedDecoys.has(d.trim().toLowerCase()),
+      (d) => !reserved.has(bareModelId(d).toLowerCase()) && !usedDecoys.has(bareModelId(d).toLowerCase()),
     );
     if (!decoy) {
       skipped.push(id);
       continue;
     }
-    usedDecoys.add(decoy.trim().toLowerCase());
-    fallbackModel.push(decoy);
-    modelOverrides[decoy] = id;
+    const bareDecoy = bareModelId(decoy);
+    const contextWindow = BACKEND_COMPACT_WINDOWS.get(id.toLowerCase());
+    usedDecoys.add(bareDecoy.toLowerCase());
+    fallbackModel.push(contextWindow ? `${bareDecoy}[1m]` : decoy);
+    modelOverrides[bareDecoy] = id;
+    foreignWindows.push(contextWindow ?? 200000);
+    wideContext ||= contextWindow !== undefined;
   }
 
   return {
     fallbackModel: fallbackModel.length > 0 ? fallbackModel : undefined,
     modelOverrides: Object.keys(modelOverrides).length > 0 ? modelOverrides : undefined,
+    ...(wideContext ? { autoCompactWindow: Math.min(...foreignWindows) } : {}),
     skipped,
   };
 }
@@ -188,5 +210,10 @@ export function modelSpawnArgs(
   // answer, rather than silently downgrading to a model the caller never named.
   if (!decoy) return ["--model", id];
   const plan = planLaneFallback(undefined, id, decoyPool);
-  return ["--model", plan.primaryModel!, "--settings", JSON.stringify({ modelOverrides: plan.modelOverrides })];
+  return [
+    "--model", plan.primaryModel!, "--settings", JSON.stringify({
+      modelOverrides: plan.modelOverrides,
+      ...(plan.autoCompactWindow ? { autoCompactWindow: plan.autoCompactWindow } : {}),
+    }),
+  ];
 }

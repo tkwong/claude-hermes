@@ -1290,7 +1290,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
   test("model report distinguishes configured Sol from a live lane hopped to Astra", () => {
     const report = COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol", {
       state: "live",
-      launchModel: "claude-haiku-4-5-20251001",
+      launchModel: "claude-haiku-4-5-20251001[1m]",
       fallbackPlan: {
         modelOverrides: { "claude-haiku-4-5-20251001": "gpt-6-astra" },
         skipped: [],

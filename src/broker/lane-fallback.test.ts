@@ -91,9 +91,10 @@ describe("primary model mapping", () => {
 
   test("mapped primary is decoyed even without a fallback chain", () => {
     expect(planLaneFallback(undefined, "claude-opus-5-5", DEFAULT_DECOY_POOL, mapping)).toEqual({
-      primaryModel: "claude-sonnet-4-6",
+      primaryModel: "claude-sonnet-4-6[1m]",
       fallbackModel: undefined,
       modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" },
+      autoCompactWindow: 1000000,
       skipped: [],
     });
   });
@@ -105,8 +106,9 @@ describe("primary model mapping", () => {
       DEFAULT_DECOY_POOL,
       mapping
     );
-    expect(plan.primaryModel).toBe("claude-haiku-4-5-20251001");
-    expect(plan.fallbackModel).toEqual(["claude-opus-4-6", "claude-sonnet-4-6"]);
+    expect(plan.primaryModel).toBe("claude-haiku-4-5-20251001[1m]");
+    expect(plan.fallbackModel).toEqual(["claude-opus-4-6[1m]", "claude-sonnet-4-6"]);
+    expect(plan.autoCompactWindow).toBe(1000000);
     expect(plan.modelOverrides).toEqual({
       "claude-haiku-4-5-20251001": "gpt-6.1-sol",
       "claude-opus-4-6": "gpt-6-astra",
@@ -130,10 +132,56 @@ describe("primary model mapping", () => {
   test("metered primary uses the same mapping", () => {
     expect(modelSpawnArgs("opus", DEFAULT_DECOY_POOL, mapping)).toEqual([
       "--model",
-      "claude-sonnet-4-6",
+      "claude-sonnet-4-6[1m]",
       "--settings",
-      JSON.stringify({ modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" } }),
+      JSON.stringify({ modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, autoCompactWindow: 1000000 }),
     ]);
+  });
+});
+
+describe("backend context budget", () => {
+  for (const backend of ["gpt-6.1-sol", "gpt-6-astra", "GPT-6.1-SOL"]) {
+    test(`${backend} reaches attached and metered settings with a 1M compact budget`, () => {
+      const plan = planLaneFallback(undefined, backend);
+      expect(plan.primaryModel).toBe("claude-sonnet-4-6[1m]");
+      expect(plan.modelOverrides).toEqual({ "claude-sonnet-4-6": backend });
+      expect(plan).toHaveProperty("autoCompactWindow", 1000000);
+      const args = modelSpawnArgs(backend);
+      expect(args[1]).toBe("claude-sonnet-4-6[1m]");
+      expect(JSON.parse(args[3]!)).toEqual({
+        modelOverrides: { "claude-sonnet-4-6": backend },
+        autoCompactWindow: 1000000,
+      });
+    });
+  }
+
+  test("the default native fallback does not shrink the mapped primary's 1M budget", () => {
+    const plan = planLaneFallback(["claude-sonnet-5-5"], "claude-opus-5-5", DEFAULT_DECOY_POOL, {
+      "claude-opus-5-5": "gpt-6.1-sol",
+    });
+    expect(plan.primaryModel).toBe("claude-sonnet-4-6[1m]");
+    expect(plan.fallbackModel).toEqual(["claude-sonnet-5-5"]);
+    expect(plan.autoCompactWindow).toBe(1000000);
+  });
+
+  test("an unknown foreign fallback caps a wide primary at the old 200K budget", () => {
+    const plan = planLaneFallback(["gpt-5.6-sol"], "gpt-6.1-sol");
+    expect(plan.primaryModel).toBe("claude-sonnet-4-6[1m]");
+    expect(plan.fallbackModel).toEqual(["claude-haiku-4-5-20251001"]);
+    expect(plan).toHaveProperty("autoCompactWindow", 200000);
+  });
+
+  test("a native 1M primary reserves its bare model id against decoy reuse", () => {
+    const plan = planLaneFallback(["gpt-6.1-sol"], "claude-sonnet-4-6[1m]");
+    expect(plan.modelOverrides?.["claude-sonnet-4-6"]).toBeUndefined();
+    expect(plan.modelOverrides).toEqual({ "claude-haiku-4-5-20251001": "gpt-6.1-sol" });
+    expect(plan).toHaveProperty("autoCompactWindow", 1000000);
+  });
+
+  test("unknown and native models do not inherit a wider window", () => {
+    expect(planLaneFallback(undefined, "deepseek-chat")).not.toHaveProperty("autoCompactWindow");
+    expect(modelSpawnArgs("deepseek-chat")[1]).toBe("claude-sonnet-4-6");
+    expect(planLaneFallback(undefined, "claude-opus-5-5[1m]")).toEqual({ skipped: [] });
   });
 });
 
