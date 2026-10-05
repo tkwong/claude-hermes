@@ -1277,6 +1277,54 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(COMMAND_NOTICES.laneTierSet("model", "opus", false)).toContain("next lane spawn");
   });
 
+  test("model notices distinguish logical choice from mapped backend", () => {
+    expect(COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol")).toContain(
+      "backend: gpt-6.1-sol"
+    );
+    expect(COMMAND_NOTICES.laneTierSet("model", "fable", true, "gpt-6-astra")).toContain(
+      "fable → gpt-6-astra"
+    );
+    expect(COMMAND_NOTICES.laneTierSet("effort", "max", true)).not.toContain("backend");
+  });
+
+  test("model report distinguishes configured Sol from a live lane hopped to Astra", () => {
+    const report = COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol", {
+      state: "live",
+      launchModel: "claude-haiku-4-5-20251001",
+      fallbackPlan: {
+        modelOverrides: { "claude-haiku-4-5-20251001": "gpt-6-astra" },
+        skipped: [],
+      },
+    });
+    expect(report).toContain("configured backend: gpt-6.1-sol");
+    expect(report).toContain("active backend: gpt-6-astra (last spawn)");
+    expect(report).not.toContain("active backend: gpt-6.1-sol");
+  });
+
+  test("model report does not claim a configured backend is active when no lane is running", () => {
+    const absent = COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol", null);
+    expect(absent).toContain("configured backend: gpt-6.1-sol");
+    expect(absent).toContain("active backend: unavailable");
+    const held = COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol", {
+      state: "backoff",
+      launchModel: "claude-sonnet-4-6",
+      fallbackPlan: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, skipped: [] },
+    });
+    expect(held).toContain("active backend: unavailable (backoff)");
+    expect(held).not.toContain("active backend: gpt-6.1-sol");
+  });
+
+  test("model report retains the live backend when the configured mapping has changed", () => {
+    const report = COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6-astra", {
+      state: "live",
+      launchModel: "claude-sonnet-4-6",
+      fallbackPlan: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, skipped: [] },
+    });
+    expect(report).toContain("configured backend: gpt-6-astra");
+    expect(report).toContain("active backend: gpt-6.1-sol (last spawn)");
+    expect(report).toContain("next lane spawn");
+  });
+
   test("recycleNoLane still surfaces the truncated session key", () => {
     expect(COMMAND_NOTICES.recycleNoLane("workspace:abcdef123456")).toContain("`workspace:ab`");
   });

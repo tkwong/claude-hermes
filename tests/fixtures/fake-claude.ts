@@ -24,7 +24,7 @@
  * When a scenario file is present its fields win over env vars.
  */
 
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 
 interface Scenario {
   reply?: string;
@@ -43,6 +43,7 @@ interface ParsedArgs {
   prompt: string;
   resume?: string;
   model?: string;
+  settings?: unknown;
   appendSystemPrompt?: string;
   print: boolean;
   verbose: boolean;
@@ -73,6 +74,9 @@ function parseArgs(argv: string[]): ParsedArgs {
         break;
       case "--model":
         out.model = argv[++i];
+        break;
+      case "--settings":
+        out.settings = JSON.parse(argv[++i]!);
         break;
       case "--append-system-prompt":
         out.appendSystemPrompt = argv[++i];
@@ -165,7 +169,18 @@ async function main() {
       : scenario.echoPrompt
         ? `echo: ${prompt}`.trim()
         : "ok");
-  const reply = scenario.echoPrompt && !scenario.reply ? `echo: ${prompt}`.trim() : baseReply;
+  const reply =
+    process.env.HERMES_FAKE_ECHO_MODEL === "1"
+      ? JSON.stringify({ model: args.model, settings: args.settings })
+      : scenario.echoPrompt && !scenario.reply
+        ? `echo: ${prompt}`.trim()
+        : baseReply;
+  if (process.env.HERMES_FAKE_CALLS_FILE) {
+    await appendFile(
+      process.env.HERMES_FAKE_CALLS_FILE,
+      JSON.stringify({ model: args.model, settings: args.settings }) + "\n"
+    );
+  }
 
   if (scenario.rateLimit) {
     process.stderr.write("You've hit your limit. Out of extra usage.\n");

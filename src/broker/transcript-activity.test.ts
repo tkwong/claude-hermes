@@ -295,6 +295,27 @@ test("paneUpstreamBlock: the cliproxy 429 that broke the fleet → rate-limit", 
   const hit = paneUpstreamBlock(pane);
   expect(hit?.kind).toBe("rate-limit");
   expect(hit?.line).toContain("429");
+  expect(hit?.cooldownModel).toBe("claude-fable-5");
+  expect(hit?.cooldownProvider).toBe("claude");
+});
+
+test("paneUpstreamBlock: the 2026/10/04 render (provider + last error, wrapped at 80 cols) → provider claude", () => {
+  const pane = [
+    "  ⎿  API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are",
+    "     cooling down via provider claude (last error: rate_limit_error: …)",
+    "❯ ",
+  ].join("\n");
+  const hit = paneUpstreamBlock(pane);
+  expect(hit?.cooldownModel).toBe("claude-opus-5-5");
+  expect(hit?.cooldownProvider).toBe("claude");
+});
+
+test("paneUpstreamBlock: a cooldown render with no provider leaves cooldownProvider unset", () => {
+  const hit = paneUpstreamBlock(
+    "  ⎿  API Error: Request rejected (429) · All credentials for model claude-opus-5 are cooling down\n❯ "
+  );
+  expect(hit?.cooldownModel).toBe("claude-opus-5");
+  expect(hit?.cooldownProvider).toBeUndefined();
 });
 
 test("paneUpstreamBlock: Anthropic's own limit banner → rate-limit (no Error: prefix)", () => {

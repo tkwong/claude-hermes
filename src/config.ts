@@ -1,3 +1,8 @@
+import {
+  DEFAULT_EMAIL_WATCH_INTERVAL_MS,
+  type EmailWatchAccount,
+  type EmailWatcherConfig,
+} from "./broker/email-watcher";
 import { isAbsolute, relative, resolve } from "path";
 import { mkdir } from "fs/promises";
 import { existsSync } from "fs";
@@ -275,6 +280,15 @@ export interface Settings {
    * restart (spawn-time config, like model/effort).
    */
   laneApi?: { baseUrl: string; keychainService: string };
+  /**
+   * Email watcher (broker/email-watcher.ts): the mailboxes event-driven
+   * `watch_task` email watches are matched against. Credential FILE PATHS only
+   * — never a key inline. Absent / no valid account = watcher off, and every
+   * email watch fires on its deadline only (the pre-watcher behaviour).
+   * Boot-time config: changing it needs a daemon restart.
+   */
+  emailWatcher?: EmailWatcherConfig;
+  modelMapping?: Record<string, string>;
   effort?: EffortLevel; // Passed to `claude --effort`; unset = CLI default
   fallback: ModelConfig;
   agentic: AgenticConfig;
@@ -619,6 +633,50 @@ function parseLegacyBots(rawList: unknown): TelegramLegacyBot[] {
   return out;
 }
 
+/**
+ * `emailWatcher: { accounts: [{ email, serviceAccountKeyFile } | { email,
+ * oauthCredentialsFile }], intervalMs? }`. Malformed accounts are dropped, not
+ * fatal — one typo must not take the other mailboxes (or the daemon) down.
+ */
+export function parseEmailWatcher(raw: unknown): EmailWatcherConfig | undefined {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const accounts: EmailWatchAccount[] = [];
+  for (const a of Array.isArray(r.accounts) ? r.accounts : []) {
+    if (a === null || typeof a !== "object") continue;
+    const e = a as Record<string, unknown>;
+    const email = typeof e.email === "string" ? e.email.trim().toLowerCase() : "";
+    if (!email.includes("@")) continue;
+    if (typeof e.serviceAccountKeyFile === "string" && e.serviceAccountKeyFile.trim()) {
+      accounts.push({ email, serviceAccountKeyFile: e.serviceAccountKeyFile.trim() });
+    } else if (typeof e.oauthCredentialsFile === "string" && e.oauthCredentialsFile.trim()) {
+      accounts.push({ email, oauthCredentialsFile: e.oauthCredentialsFile.trim() });
+    }
+  }
+  if (accounts.length === 0) return undefined;
+  const iv = Number(r.intervalMs);
+  // Floor at 15s: Gmail quota is generous, but a typo'd `45` (seconds meant as
+  // ms) would otherwise hammer three mailboxes 22 times a second.
+  const intervalMs = Number.isFinite(iv) && iv >= 15_000 ? Math.round(iv) : DEFAULT_EMAIL_WATCH_INTERVAL_MS;
+  return { accounts, intervalMs };
+}
+
+function parseModelMapping(raw: unknown): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("modelMapping must be an object of model ids");
+  }
+  const mapping: Record<string, string> = Object.create(null);
+  for (const [key, value] of Object.entries(raw)) {
+    const id = key.trim().toLowerCase();
+    if (!id || typeof value !== "string" || !value.trim() || Object.hasOwn(mapping, id)) {
+      throw new Error("modelMapping requires unique non-empty model ids and string backends");
+    }
+    mapping[id] = value.trim();
+  }
+  return mapping;
+}
+
 function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings {
   // Precision-safe id lists regex'd straight from the raw JSON text (see
   // extractRawIdLists / #81). Empty when parseSettings is called with an
@@ -635,6 +693,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
 
   return {
     model: typeof raw.model === "string" ? raw.model.trim() : "",
+    modelMapping: parseModelMapping(raw.modelMapping),
     api: typeof raw.api === "string" ? raw.api.trim() : "",
     // cliproxy flip (2026-07-20): both fields required or the block is dropped;
     // trailing slashes trimmed (claude appends /v1/... itself).
@@ -648,6 +707,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
             keychainService: raw.laneApi.keychainService.trim(),
           }
         : undefined,
+    emailWatcher: parseEmailWatcher(raw.emailWatcher),
     effort:
       raw.effort === "low" || raw.effort === "medium" || raw.effort === "high" || raw.effort === "xhigh" || raw.effort === "max"
         ? raw.effort

@@ -56,7 +56,18 @@ export const DEFAULT_DECOY_POOL: readonly string[] = [
 /** Bare aliases Claude Code resolves itself; treated as native, never decoyed. */
 const NATIVE_ALIASES = new Set(["default", "opus", "sonnet", "haiku"]);
 
+export type ModelMapping = Readonly<Record<string, string>>;
+
+/** Resolve exactly once; prototype properties are never model routes. */
+export function resolveMappedModel(model: string, mapping?: ModelMapping): string {
+  const id = model.trim();
+  const key = id.toLowerCase();
+  return mapping && Object.hasOwn(mapping, key) ? mapping[key]!.trim() : id;
+}
+
 export interface LaneFallbackPlan {
+  /** Primary decoy, when the requested backend is not native. */
+  primaryModel?: string;
   /** `fallbackModel` for the lane's --settings; undefined when nothing to add. */
   fallbackModel?: string[];
   /** `modelOverrides` for the lane's --settings; undefined when no decoy needed. */
@@ -83,7 +94,24 @@ export function planLaneFallback(
   chain: readonly string[] | undefined,
   spawnModel: string,
   decoyPool: readonly string[] = DEFAULT_DECOY_POOL,
+  modelMapping?: ModelMapping,
 ): LaneFallbackPlan {
+  const backend = resolveMappedModel(spawnModel, modelMapping);
+  const mappedChain = chain?.map((id) => resolveMappedModel(id, modelMapping));
+  if (backend && !isNativeModelId(backend)) {
+    const plan = planLaneFallback([backend, ...(mappedChain ?? [])], "", decoyPool);
+    const primaryModel = plan.fallbackModel?.[0];
+    if (!primaryModel || plan.modelOverrides?.[primaryModel] !== backend) {
+      throw new Error(`No decoy available for primary model: ${backend}`);
+    }
+    return {
+      ...plan,
+      primaryModel,
+      fallbackModel: plan.fallbackModel!.length > 1 ? plan.fallbackModel!.slice(1) : undefined,
+    };
+  }
+  chain = mappedChain;
+  spawnModel = backend;
   const skipped: string[] = [];
   if (!chain || chain.length === 0) return { skipped };
 
@@ -150,13 +178,15 @@ export function planLaneFallback(
 export function modelSpawnArgs(
   model: string,
   decoyPool: readonly string[] = DEFAULT_DECOY_POOL,
+  modelMapping?: ModelMapping,
 ): string[] {
-  const id = model.trim();
+  const id = resolveMappedModel(model, modelMapping);
   if (!id) return [];
   if (isNativeModelId(id)) return ["--model", id];
   const decoy = decoyPool[0];
   // No pool means no way to reach it; ask for it straight and let the provider
   // answer, rather than silently downgrading to a model the caller never named.
   if (!decoy) return ["--model", id];
-  return ["--model", decoy, "--settings", JSON.stringify({ modelOverrides: { [decoy]: id } })];
+  const plan = planLaneFallback(undefined, id, decoyPool);
+  return ["--model", plan.primaryModel!, "--settings", JSON.stringify({ modelOverrides: plan.modelOverrides })];
 }
