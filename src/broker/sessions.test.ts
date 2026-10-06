@@ -29,11 +29,14 @@ import {
   sanitizeTmuxName,
   sessionUuidFor,
   transcriptMtimeMs,
+  transcriptAssistantTextMs,
+  transcriptWorkMs,
   transcriptPathFor,
   type ProcRow,
   type SessionSupervisor,
   type TmuxResult,
 } from "./sessions";
+import { lastActualWorkMs } from "./transcript-activity";
 
 test("transcriptPathFor uses the [^a-zA-Z0-9]→- encoder; transcriptMtimeMs reads mtime or null", () => {
   const home = mkdtempSync(join(tmpdir(), "hermes-tx-"));
@@ -48,6 +51,42 @@ test("transcriptPathFor uses the [^a-zA-Z0-9]→- encoder; transcriptMtimeMs rea
   utimesSync(p, t, t);
   expect(transcriptMtimeMs(cwd, uuid, home)).toBe(t * 1000);
   rmSync(home, { recursive: true, force: true });
+});
+
+test("transcriptWorkMs uses a bounded 512KiB tail, ignores queue writes, and keeps prose semantics separate", () => {
+  const home = mkdtempSync(join(tmpdir(), "hermes-work-tail-"));
+  const cwd = "/tmp/work-tail";
+  const uuid = "test-work";
+  const p = transcriptPathFor(cwd, uuid, home);
+  const row = (type: string, timestamp: string, content: unknown) =>
+    JSON.stringify({ type, timestamp, message: { content } });
+  try {
+    expect(transcriptWorkMs(cwd, uuid, home)).toBeNull();
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, "");
+    expect(transcriptWorkMs(cwd, uuid, home)).toBeNull();
+    const old = row("assistant", "2026-10-06T00:00:00.000Z", [{ type: "text", text: "old answer" }]);
+    const queue = JSON.stringify({
+      type: "queue-operation",
+      timestamp: "2026-10-06T02:00:00.000Z",
+      content: "x".repeat(600 * 1024),
+    });
+    writeFileSync(p, `${old}\n${queue}\n`);
+    expect(transcriptWorkMs(cwd, uuid, home)).toBeNull(); // old answer is OUTSIDE the tail
+    const returned = row("user", "2026-10-06T01:00:00.000Z", [
+      { type: "tool_result", tool_use_id: "tool-1", content: "" },
+    ]);
+    const prompt = row("user", "2026-10-06T02:00:00.000Z", [{ type: "text", text: "new follow-up" }]);
+    writeFileSync(p, `${old}\n${queue}\n${returned}\n${prompt}\n{"type":"queue-operation"`);
+    expect(transcriptWorkMs(cwd, uuid, home)).toBe(Date.parse("2026-10-06T01:00:00.000Z"));
+    expect(transcriptAssistantTextMs(cwd, uuid, home)).toBeNull(); // tool result is not a written answer
+    const prose = row("assistant", "2026-10-06T01:30:00.000Z", [{ type: "text", text: "answer" }]);
+    writeFileSync(p, `${prose}\n${prompt}\n`);
+    expect(transcriptWorkMs(cwd, uuid, home)).toBe(Date.parse("2026-10-06T01:30:00.000Z"));
+    expect(transcriptAssistantTextMs(cwd, uuid, home)).toBe(Date.parse("2026-10-06T01:30:00.000Z"));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 describe("buildChannelOnlyMcpConfig (the escape hatch --strict-mcp-config needs)", () => {
@@ -216,6 +255,10 @@ describe("session supervisor (stubbed spawn)", () => {
       // Never read the host's real process table / memory from a test.
       listProcesses: () => [],
       readProcessMemory: () => new Map(),
+      // Legacy fixtures used mtime to stand for actual model work. Keep that
+      // meaning in TESTS only; queue regressions inject an independent work clock.
+      transcriptWorkMs: supExtra.transcriptMtimeMs ?? (() => null),
+      transcriptAssistantTextMs: () => null,
       ...supExtra,
     });
     return { sup, calls, live };
@@ -1516,6 +1559,327 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(compareVersionDirs("1.0.0-beta", "1.0.0-alpha")).toBeGreaterThan(0);
   });
 
+  describe("reply-SLA actual activity (2026/10/06)", () => {
+    function activityLane(extra: Parameters<typeof makeSup>[0] = {}) {
+      let clock = 9_000_000;
+      let owed: number | null = clock;
+      let work: number | null = null;
+      let pane = "";
+      const statuses: Array<{ at: number; text: string }> = [];
+      const made = makeSup({
+        now: () => clock,
+        idleReapMs: 0,
+        staleLanePongMs: 90_000,
+        nudgeMaxCount: 0,
+        transcriptMtimeMs: () => clock,
+        transcriptWorkMs: () => work,
+        transcriptAssistantTextMs: () => null,
+        oldestUnansweredAt: () => owed,
+        capturePaneText: () => pane,
+        onStatus: (_sk, text) => statuses.push({ at: clock, text }),
+        ...extra,
+      });
+      const key = "workspace:actual-work";
+      const reconciledKills = made.calls.filter((c) => c.args[0] === "kill-session").length;
+      return {
+        ...made,
+        key,
+        statuses,
+        get clock() {
+          return clock;
+        },
+        get owed() {
+          return owed;
+        },
+        set owed(value: number | null) {
+          owed = value;
+        },
+        get work() {
+          return work;
+        },
+        set work(value: number | null) {
+          work = value;
+        },
+        get pane() {
+          return pane;
+        },
+        set pane(value: string) {
+          pane = value;
+        },
+        async start() {
+          await made.sup.ensureSession(key, "/tmp/p");
+          made.sup.markPong(key);
+          await made.sup.sweep();
+        },
+        async tick(ms = 30_000) {
+          clock += ms;
+          made.sup.markPong(key);
+          await made.sup.sweep();
+        },
+        kills() {
+          return made.calls.filter((c) => c.args[0] === "kill-session").length - reconciledKills;
+        },
+      };
+    }
+
+    test("fresh queue mtime and new follow-ups cannot hold a lane with no work past ten minutes", async () => {
+      const lane = activityLane();
+      await lane.start();
+      for (let i = 0; i < 20; i++) {
+        await lane.sup.ensureSession(lane.key, "/tmp/p"); // inbound touches lastActivityAt
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(0); // full initial allowance
+      await lane.tick();
+      expect(lane.kills()).toBe(1); // mtime stays fresh throughout
+      expect(lane.sup.get(lane.key)?.slaRecycles).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("parent and subagent token growth protect work beyond ten minutes", async () => {
+      for (const subagent of [false, true]) {
+        const lane = activityLane({ transcriptMtimeMs: () => 1 });
+        lane.pane = subagent
+          ? "○ general-purpose Private task 1s · ↓ 1k tokens"
+          : "✶ Thinking… (1s · ↓ 1k tokens)";
+        await lane.start();
+        for (let i = 1; i <= 30; i++) {
+          lane.pane = subagent
+            ? `○ general-purpose Private task ${i * 30}s · ↓ ${i + 1}k tokens`
+            : `✶ Thinking… (${i * 30}s · ↓ ${i + 1}k tokens)`;
+          await lane.tick();
+        }
+        expect(lane.kills()).toBe(0);
+        expect(lane.statuses.some((s) => s.text.includes("still active"))).toBe(true);
+        expect(
+          lane.statuses.every((s) => !s.text.includes("Private task") && !s.text.includes("Thinking"))
+        ).toBe(true);
+        await lane.sup.shutdown();
+      }
+    });
+
+    test("Gum mixed-CJK native token growth protects the lane without leaking its caption", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      lane.pane = "· 核對 cutover gate… (26m 18s · ↓ 43.8k tokens)";
+      await lane.start();
+      for (let i = 1; i <= 30; i++) {
+        lane.pane = `· 核對 cutover gate… (${1578 + i * 30}s · ↓ ${43.8 + i}k tokens)`;
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(0);
+      expect(lane.statuses.some((s) => s.text.includes("still active"))).toBe(true);
+      expect(lane.statuses.every((s) => !s.text.includes("cutover gate"))).toBe(true);
+      await lane.sup.shutdown();
+    });
+
+    test("elapsed-only spinner and description changes cannot defer recovery indefinitely", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      lane.pane = "✶ Thinking… (1s · ↓ 4k tokens)";
+      await lane.start();
+      for (let i = 1; i <= 21; i++) {
+        lane.pane = `${i % 2 ? "✶ Working" : "✶ Thinking"}… (${i * 30}s · ↓ 4k tokens)\n○ general-purpose Task ${i} ${i * 30}s · ↓ 9k tokens`;
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("counter disappearance, decreases and redisplayed old footer are baselines, not fresh output", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      lane.pane = "✶ Thinking… (1s · ↓ 100k tokens)";
+      await lane.start();
+      for (let i = 0; i < 21; i++) {
+        lane.pane = i % 3 === 0 ? "" : `✶ Thinking… (${i * 30}s · ↓ ${i % 3 === 1 ? 1 : 100}k tokens)`;
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("real work before a latest follow-up is remembered even after queue-tail eviction", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      lane.owed = null;
+      lane.work = lane.clock;
+      await lane.start();
+      await lane.tick(500_000);
+      lane.work = lane.clock;
+      await lane.tick(1);
+      lane.owed = lane.clock; // follow-up arrived AFTER the real work
+      lane.work = null; // queue-heavy bounded tail no longer contains it
+      await lane.tick(500_000);
+      expect(lane.kills()).toBe(0);
+      await lane.tick(100_001);
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("an observed work timestamp survives queue-tail eviction while the original row remains owed", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      await lane.start();
+      await lane.tick(500_000);
+      lane.work = lane.clock;
+      await lane.tick(1);
+      lane.work = null;
+      await lane.tick(500_000);
+      expect(lane.kills()).toBe(0); // oldest row is 1000s old; known work is only 500s old
+      await lane.tick(100_001);
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("fresh main-chain Agent work permits a new child token epoch below an old high-water", async () => {
+      let transcript = "";
+      const lane = activityLane({
+        transcriptMtimeMs: () => 1,
+        transcriptWorkMs: () => lastActualWorkMs(transcript),
+      });
+      lane.pane = "○ general-purpose Previous task 1s · ↓ 900k tokens";
+      await lane.start();
+      lane.pane = "○ general-purpose Previous task 2s · ↓ 901k tokens";
+      await lane.tick(100_000); // observed token activity newer than the next transcript timestamp
+      transcript = JSON.stringify({
+        type: "assistant",
+        isSidechain: false,
+        timestamp: new Date(lane.clock - 60_000).toISOString(),
+        message: { content: [{ type: "tool_use", name: "Agent", input: {} }] },
+      });
+      lane.pane = "○ general-purpose New task 1s · ↓ 1k tokens";
+      await lane.tick(1); // a newly flushed Agent event still establishes a new child epoch
+      transcript = JSON.stringify({ type: "queue-operation", operation: "enqueue" });
+      for (let i = 0; i < 30; i++) {
+        lane.pane = `○ general-purpose New task ${i * 30}s · ↓ ${i + 2}k tokens`;
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(0);
+      await lane.sup.shutdown();
+    });
+
+    test("child-only counter reset below the old peak is conservatively unproven without main-chain work", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      lane.pane = "○ general-purpose Previous task 1s · ↓ 900k tokens";
+      await lane.start();
+      for (let i = 0; i < 21; i++) {
+        lane.pane = `○ general-purpose New task ${i * 30}s · ↓ ${i + 1}k tokens`;
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(1); // no reliable new-child identity in native pane output
+      await lane.sup.shutdown();
+    });
+
+    test("an elapsed-only spinner cannot mask a known 529 after real activity expires", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      await lane.start();
+      for (let i = 0; i < 21; i++) {
+        lane.pane = `⏺ API Error: Repeated 529 Overloaded errors. The API is at capacity\n✶ Thinking… (${i * 30}s · ↓ 4k tokens)\n❯ `;
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(0); // known upstream failure holds; no generic recycle
+      expect(lane.sup.get(lane.key)?.upstreamHold).toBeDefined();
+      expect(lane.statuses.some((s) => s.text.includes("upstream overloaded"))).toBe(true);
+      expect(lane.sup.get(lane.key)?.lastEgressAt).toBeUndefined();
+      await lane.sup.shutdown();
+    });
+
+    test("an elapsed-only spinner cannot mask a usage-policy refusal's quarantine-before-reset", async () => {
+      let quarantines = 0;
+      const lane = activityLane({
+        transcriptMtimeMs: () => 1,
+        quarantineOwed: () => {
+          quarantines++;
+          lane.owed = null;
+          return 1;
+        },
+      });
+      await lane.start();
+      for (let i = 0; i < 21; i++) {
+        lane.pane = `⏺ API Error: Claude Code is unable to respond: violates our usage policy\n✶ Thinking… (${i * 30}s · ↓ 4k tokens)\n❯ `;
+        await lane.tick();
+      }
+      expect(quarantines).toBe(1);
+      expect(lane.sup.get(lane.key)?.freshSessionId).toBeDefined();
+      expect(lane.sup.get(lane.key)?.slaRecycles).toBeUndefined();
+      expect(lane.kills()).toBe(1); // the policy-specific fresh reset, not resume recycling
+      await lane.sup.shutdown();
+    });
+
+    test("nonfinite or future transcript probe values never manufacture activity", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      await lane.start();
+      for (let i = 0; i < 21; i++) {
+        lane.work = i % 2 === 0 ? NaN : lane.clock + 10_000_000;
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("agent progress before a follow-up protects work, then genuinely expires", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      lane.owed = null;
+      await lane.start();
+      await lane.tick(100_000);
+      lane.sup.markActivity(lane.key); // explicit agent progress, not broker status
+      await lane.tick(1);
+      lane.owed = lane.clock;
+      await lane.tick(550_000);
+      expect(lane.kills()).toBe(0);
+      await lane.tick(50_001);
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("a fresh prompt on a long-idle healthy lane receives its own initial allowance", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      lane.owed = null;
+      await lane.start();
+      await lane.tick(1_000_000);
+      lane.owed = lane.clock;
+      await lane.tick(300_001);
+      expect(lane.kills()).toBe(0);
+      await lane.tick(300_000);
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+
+    test("automatic status cadence is bounded at 120s, resets when clear, and never keeps a lane alive", async () => {
+      const lane = activityLane();
+      await lane.start();
+      await lane.tick(119_999);
+      expect(lane.statuses).toHaveLength(0);
+      await lane.tick(1);
+      expect(lane.statuses).toHaveLength(1);
+      expect(lane.statuses[0].text).toContain("no new activity for 2m");
+      expect(lane.sup.get(lane.key)?.lastEgressAt).toBeUndefined();
+      for (let i = 0; i < 4; i++) await lane.tick();
+      expect(lane.statuses).toHaveLength(2);
+      lane.owed = null;
+      await lane.tick();
+      const before = lane.statuses.length;
+      lane.owed = lane.clock;
+      await lane.tick(119_999);
+      expect(lane.statuses).toHaveLength(before);
+      await lane.tick(1);
+      expect(lane.statuses).toHaveLength(before + 1);
+      await lane.tick(480_001);
+      expect(lane.kills()).toBe(1);
+      expect(lane.sup.get(lane.key)?.lastEgressAt).toBeUndefined();
+      await lane.sup.shutdown();
+    });
+
+    test("fresh explicit agent progress shields an older owed row without a native spinner", async () => {
+      const lane = activityLane({ transcriptMtimeMs: () => 1 });
+      await lane.start();
+      for (let i = 0; i < 30; i++) {
+        if (i % 10 === 0) lane.sup.markActivity(lane.key);
+        await lane.tick();
+      }
+      expect(lane.kills()).toBe(0);
+      await lane.tick(600_001);
+      expect(lane.kills()).toBe(1);
+      await lane.sup.shutdown();
+    });
+  });
+
   test("reply-SLA: pong fresh but transcript silent past N while owing a reply → status + recycle; working lane → no trip", async () => {
     let clock = 9_000_000;
     let txMtime = clock;
@@ -1545,7 +1909,8 @@ describe("session supervisor (stubbed spawn)", () => {
       await sup.sweep();
     }
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
-    expect(statuses).toHaveLength(0);
+    expect(statuses).toHaveLength(3); // metadata-only activity updates every 120s
+    expect(statuses.every((s) => s.text.includes("still active"))).toBe(true);
 
     // Phase 2 — claude WEDGES: shim STILL pongs (connected-but-mute), transcript frozen,
     // reply still owed → SLA trips (pong-wedge can't see it, pong is fresh).
@@ -3138,9 +3503,8 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("reply-SLA usage-policy: a live spinner below an old refusal is work, not the wedge — no quarantine", async () => {
-    // The refusal is the lane's LAST act only while the pane is idle. A ticking
-    // status line means it has moved on to a later turn.
+  test("reply-SLA usage-policy: growing tokens below an old refusal prove later work — no quarantine", async () => {
+    // 真 token output 證明已經繼續工作；elapsed-only 嘅負 control 另有測試。
     let clock = 9_000_000;
     let quarantines = 0;
     const { sup } = makeSup({
@@ -3154,9 +3518,10 @@ describe("session supervisor (stubbed spawn)", () => {
         quarantines++;
         return 1;
       },
-      // The elapsed counter ticks with the clock, so it is never read as frozen.
       capturePaneText: () =>
-        slaPolicyPane(`✶ Germinating… (${Math.round((clock - 9_000_000) / 1000)}s · esc to interrupt)`),
+        slaPolicyPane(
+          `✶ Germinating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ ${(clock - 9_000_000) / 1000} tokens)`
+        ),
     });
     await sup.ensureSession("workspace:aup-busy", "/tmp/p");
     sup.markPong("workspace:aup-busy");
@@ -3658,16 +4023,13 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("visibility: a nudge posts a user-visible status; a busy-defer posts ONE per owed row (2026-07-18 '又無提示' complaint)", async () => {
-    // The nudge/defer machinery held recycles silently (log-only) — from the
-    // channel the lane just looked dead for longer. Each nudge now posts a 💬
-    // status (bounded by the nudge budget); the busy-defer posts a single ⏳
-    // one-shot per owed row (NOT one per 30s sweep).
+  test("visibility: active-work status uses a lane-wide 120s cadence, not one post per follow-up", async () => {
+    // Real token growth holds recovery, while metadata notices remain bounded
+    // per lane even when the oldest owed row changes.
     let clock = 9_000_000;
     let owed = 9_000_000;
     const statuses: string[] = [];
-    // Busy pane: parsePaneStatus non-null → the #76 defer branch. The elapsed
-    // counter MOVES — a static one now reads as a frozen render and recycles.
+    // Both elapsed time and token output move; only token growth proves work.
     const { sup } = makeSup({
       now: () => clock,
       sweepIntervalMs: 30_000,
@@ -3675,7 +4037,8 @@ describe("session supervisor (stubbed spawn)", () => {
       staleLanePongMs: 90_000,
       transcriptMtimeMs: () => 1, // ancient → txStale always > replySlaMs
       oldestUnansweredAt: () => owed,
-      capturePaneText: () => `✶ Cogitating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ 4.1k tokens)`,
+      capturePaneText: () =>
+        `✶ Cogitating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ ${4 + (clock - 9_000_000) / 1000}k tokens)`,
       onStatus: (_sk, text) => {
         statuses.push(text);
       },
@@ -3683,7 +4046,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.ensureSession("workspace:vis", "/tmp/p");
     sup.markPong("workspace:vis");
     await sup.sweep();
-    // Three trips while busy → exactly ONE ⏳ one-shot, no spam.
+    // Three sweeps while busy → only one 120s update so far.
     clock += 80_000;
     sup.markPong("workspace:vis");
     await sup.sweep();
@@ -3693,8 +4056,8 @@ describe("session supervisor (stubbed spawn)", () => {
     clock += 80_000;
     sup.markPong("workspace:vis");
     await sup.sweep();
-    expect(statuses.filter((t) => t.includes("⏳")).length).toBe(1);
-    // A NEW owed row → one fresh one-shot.
+    expect(statuses.filter((t) => t.includes("reply pending")).length).toBe(1);
+    // A NEW owed row does not restart the cadence or cause an immediate post.
     owed = clock + 5_000;
     clock += 80_000;
     sup.markPong("workspace:vis");
@@ -3702,7 +4065,7 @@ describe("session supervisor (stubbed spawn)", () => {
     clock += 80_000;
     sup.markPong("workspace:vis");
     await sup.sweep();
-    expect(statuses.filter((t) => t.includes("⏳")).length).toBe(2);
+    expect(statuses.filter((t) => t.includes("reply pending")).length).toBe(2);
     await sup.shutdown();
   });
 
@@ -4007,9 +4370,8 @@ describe("session supervisor (stubbed spawn)", () => {
     // had STOPPED moving. The iMac logged the byte-identical "✦ Germinating…
     // (4m 11s · ↓ 5.9k tokens · thought for 2s)" every sweep for six hours while
     // the lane sat on a dead Bash call, so it "deferred recycle" forever and the
-    // channel saw ⏳ with nothing behind it. A LIVE spinner's elapsed counter
-    // ticks every second, so the same string on two consecutive sweeps IS the
-    // wedge signal — no new timer needed.
+    // channel saw ⏳ with nothing behind it. A static token count supplies no
+    // activity even on first observation; elapsed rendering is not evidence.
     let clock = 9_000_000;
     const owed = 9_000_000;
     const frozen = "✦ Germinating… (4m 11s · ↓ 5.9k tokens · thought for 2s)";
@@ -4024,23 +4386,20 @@ describe("session supervisor (stubbed spawn)", () => {
       capturePaneText: () => frozen, // never changes: the wedge
     });
     await sup.ensureSession("workspace:frozen", "/tmp/p");
-    clock += 80_000; // past replySlaMs, so the SLA arms on the very first sweep
+    clock += 50_000;
     sup.markPong("workspace:frozen");
-    await sup.sweep(); // first sighting: nothing to compare against → defer
-    const killsAfterFirst = calls.filter((c) => c.args[0] === "kill-session").length;
-    expect(killsAfterFirst).toBe(0);
-    clock += 80_000;
+    await sup.sweep(); // first sighting is a baseline, not new output
+    expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(0);
+    clock += 30_000;
     sup.markPong("workspace:frozen");
-    await sup.sweep(); // same string twice in a row → wedged, recycle
+    await sup.sweep(); // 80s idle > explicitly tuned 60s allowance
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(1);
     await sup.shutdown();
   });
 
-  test("reply-SLA: a MOVING spinner still defers — the frozen check must not kill working lanes (#76)", async () => {
-    // The counterpart to the test above, and the reason the check compares the
-    // STRING rather than starting a timer: a lane blocked on a long subagent is
-    // legitimately busy, and killing it was the original 2026-06-26 false
-    // positive. Its elapsed counter moves, so it must keep deferring forever.
+  test("reply-SLA: increasing native tokens protect a working lane (#76)", async () => {
+    // The counterpart to the stalled-spinner tests: genuine token output, not
+    // changing elapsed text, must keep a long-running lane alive.
     let clock = 9_000_000;
     const owed = 9_000_000;
     let secs = 61;
@@ -4051,9 +4410,11 @@ describe("session supervisor (stubbed spawn)", () => {
       staleLanePongMs: 90_000,
       transcriptMtimeMs: () => 1,
       oldestUnansweredAt: () => owed,
-      capturePaneText: () => `✦ Cogitating… (${(secs += 80)}s · ↓ 4.1k tokens)`,
+      capturePaneText: () => `✦ Cogitating… (${(secs += 80)}s · ↓ ${secs} tokens)`,
     });
     await sup.ensureSession("workspace:busy", "/tmp/p");
+    sup.markPong("workspace:busy");
+    await sup.sweep(); // baseline the native counter before the tuned idle allowance
     for (let i = 0; i < 6; i++) {
       clock += 80_000;
       sup.markPong("workspace:busy");
@@ -4224,9 +4585,9 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(sent[0]).toContain("completed_seqs");
     expect(sent[0]).toContain("chan-42");
     expect(sent[0]).not.toContain("send");
-    // No channel post: the user already HAS the answer, so "wrote it but never
-    // sent it" would be false, and the extra 💬 line is the very noise this fixes.
-    expect(status).toHaveLength(0);
+    // No resend notice: the user already HAS the answer. The owed-row metadata
+    // cadence is independent, but must never claim the answer failed to send.
+    expect(status.filter((s) => !s.includes("reply pending"))).toHaveLength(0);
     // ...and it still holds the recycle, exactly like the resend branch.
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
     await sup.shutdown();
@@ -4271,7 +4632,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.sweep();
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain("send");
-    expect(status).toHaveLength(1);
+    expect(status.filter((s) => !s.includes("reply pending"))).toHaveLength(1);
     await sup.shutdown();
   });
 
@@ -4416,7 +4777,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("post-final working indicator: an open owed row suppresses it (typing owns that phase) — and skips the pane capture", async () => {
+  test("post-final working indicator: an open row suppresses the feed; SLA captures once per sweep", async () => {
     let clock = 9_000_000;
     let captures = 0;
     const calls: Array<string | null> = [];
@@ -4444,7 +4805,7 @@ describe("session supervisor (stubbed spawn)", () => {
     sup.markPong("workspace:wo");
     await sup.sweep();
     expect(calls).toHaveLength(0);
-    expect(captures).toBe(0); // owed phase never captures for the indicator
+    expect(captures).toBe(3); // only the actual-activity probe, not an extra feed capture
     await sup.shutdown();
   });
 
@@ -4649,6 +5010,7 @@ describe("session supervisor (stubbed spawn)", () => {
       now: () => clock,
       sweepIntervalMs: 30_000,
       staleLanePongMs: 90_000,
+      replySlaMs: 0, // isolate the unwired working indicator from SLA activity sampling
       transcriptMtimeMs: () => 1,
       oldestUnansweredAt: () => null,
       capturePaneText: () => {
@@ -4997,7 +5359,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("#76: SLA breach with a live pane status line (busy) defers instead of recycling", async () => {
+  test("#76: ongoing parent/subagent token output defers instead of recycling", async () => {
     let clock = 9_000_000;
     const txFrozen = clock;
     const { sup, calls } = makeSup({
@@ -5006,11 +5368,10 @@ describe("session supervisor (stubbed spawn)", () => {
       staleLanePongMs: 90_000_000, // pong wedge out of the way
       transcriptMtimeMs: () => txFrozen, // transcript stale
       oldestUnansweredAt: () => 9_000_000, // owed since the start
-      // The elapsed counter MOVES (2026-08-24): a status line that never changes
-      // is a frozen render, not a busy lane, and the SLA now recycles it — see
-      // "a FROZEN spinner recycles instead of deferring forever".
+      // Real output grows, not just the elapsed counter. Fixed parent tokens
+      // also exercise protection from a growing background subagent alone.
       capturePaneText: () =>
-        `✶ Cogitating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ 40k tokens)\n○ general-purpose Long build 6m 2s · ↓ 300k tokens\n❯ `,
+        `✶ Cogitating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ 40k tokens)\n○ general-purpose Long build 6m 2s · ↓ ${300 + (clock - 9_000_000) / 1000}k tokens\n❯ `,
     });
     await sup.ensureSession("workspace:busy", "/tmp/p");
     const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;

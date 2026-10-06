@@ -46,7 +46,9 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { hermesDir } from "../paths";
 import {
+  lastActualWorkMs,
   lastAssistantTextMs,
+  parsePaneTokenCounters,
   paneAutocompactThrash,
   panePolicyRefusal,
   paneUpstreamBlock,
@@ -178,14 +180,14 @@ export interface SessionEntry {
   /** sweepHopReturn bookkeeping: when the last canary on the lane's own model
    *  was started, and whether one is still out. */
   hopReturn?: { lastAt: number; inFlight: boolean };
-  /** The owedAt already announced by the busy-defer's ⏳ one-shot status, so a
-   *  long busy stretch posts ONE notice per owed row, not one per 30s sweep. */
-  deferNotedOwedAt?: number;
-  /** The status line the busy-defer saw on the PREVIOUS sweep. A live spinner's
-   *  elapsed counter ticks every second, so an identical string two sweeps
-   *  running means the render is frozen and the lane is wedged, not working
-   *  (2026-08-24). Runtime-only; a cold-started entry just re-observes. */
-  deferSpinner?: string;
+  /** queue 將 row 推出 bounded tail，都要記住真 activity。 */
+  lastWorkAt?: number;
+  /** transcript sample 同較新嘅 token observation 要分開記。 */
+  lastTranscriptWorkAt?: number;
+  /** 舊 footer 再出現，唔可以幫 activity clock 續命。 */
+  workTokenPeaks?: Record<string, number>;
+  /** Runtime-only 120s status cadence，唔係 agent egress。 */
+  slaStatusAt?: number;
   /** The owedAt already announced by the upstream-block hold, so a limit that
    *  lasts hours raises ONE alert + ONE channel notice, not one per sweep. */
   blockNotedOwedAt?: number;
@@ -336,17 +338,11 @@ export interface SessionSupervisorOptions {
    * cadence. Default 1 hour; 0 disables. NOT bumped by heartbeat pongs.
    */
   idleReapMs?: number;
-  /** Reply-SLA: a live lane that owes a reply (oldest open inbox row older than
-   *  this) AND whose transcript has been silent this long is wedged — post a
-   *  status + recycle. Default 5 min; 0 disables. */
+  /** Real-work idle allowance, not unanswered age. Boot/oldest-row grace avoids
+   *  killing a newly requested turn. Default 10 min; 0 disables. */
   replySlaMs?: number;
-  /**
-   * After an explicit progress/reply egress for the CURRENT owed row,
-   * keep the reply-SLA from recycling for this long. This is deliberately longer
-   * than replySlaMs: background task notifications can land a little over five
-   * minutes apart, and an explicit status heartbeat must not lose a race to the
-   * 30s sweep. Default 2 × replySlaMs (10 min); 0 disables the extra hold.
-   */
+  /** Explicit agent egress grace, including work before a follow-up; broker
+   *  notices never count. Default 10 min; 0 disables the extra hold. */
   replyProgressGraceMs?: number;
   /**
    * Reply-SLA N-cap: after this many consecutive SLA recycles of the SAME owed
@@ -671,11 +667,11 @@ export interface SessionSupervisorOptions {
    * resume-crash fallback deterministically.
    */
   claudeSessionExists?: (cwd: string, uuid: string) => boolean;
-  /** Injectable transcript-mtime probe (epoch-ms or null). Default = real statSync
-   *  of the lane's .jsonl. Idle-reap AND the reply-SLA treat a freshly-written
-   *  transcript as "actively working" so a silent long job is never reaped or
-   *  recycled. */
+  /** Injectable transcript-mtime probe for idle-reap/context relief, not reply-SLA. */
   transcriptMtimeMs?: (cwd: string, uuid: string) => number | null;
+  /** Injectable newest main-chain model/tool activity probe (epoch-ms or null).
+   *  Default tail-reads at most 512 KiB; queue/bookkeeping writes are ignored. */
+  transcriptWorkMs?: (cwd: string, uuid: string) => number | null;
   /** Injectable "when did claude last write PROSE?" probe (epoch-ms or null).
    *  Default = tail-read of the lane's .jsonl. The reply-SLA uses this, not the
    *  mtime above, to decide whether an owed row was already answered — an
@@ -1582,8 +1578,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const sessionExists = opts.claudeSessionExists ?? claudeSessionExists;
   const transcriptMtimeFn = opts.transcriptMtimeMs ?? transcriptMtimeMs;
   const transcriptAssistantTextFn = opts.transcriptAssistantTextMs ?? transcriptAssistantTextMs;
-  const replySlaMs = opts.replySlaMs ?? 300_000;
-  const replyProgressGraceMs = opts.replyProgressGraceMs ?? replySlaMs * 2;
+  const transcriptWorkFn = opts.transcriptWorkMs ?? transcriptWorkMs;
+  const replySlaMs = opts.replySlaMs ?? 600_000;
+  const replyProgressGraceMs = opts.replyProgressGraceMs ?? 600_000;
   const slaMaxRecycles = opts.slaMaxRecycles ?? DEFAULT_SLA_MAX_RECYCLES;
   const relayBoundMs = opts.relayBoundMs ?? 600_000;
   const capturePaneFn = opts.capturePaneText ?? tmuxCapturePane;
@@ -2339,6 +2336,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   function trySpawn(entry: SessionEntry): boolean {
     entry.state = "spawning";
     entry.bootAt = now();
+    entry.workTokenPeaks = undefined;
     const res = tmuxSpawnLane(entry);
     if (res.ok) {
       entry.state = "spawning"; // promoted to 'live' on first hello/pong
@@ -2799,6 +2797,37 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   /** Returns the lane's current transcript mtime (epoch-ms) or null. */
   function laneTranscriptMtime(entry: SessionEntry): number | null {
     return transcriptMtimeFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
+  }
+
+  /** 延遲寫入嘅 Agent row，仍然可以證明 child counter 開咗新 epoch。 */
+  function observeActualWork(entry: SessionEntry, pane: string): void {
+    const tx = transcriptWorkFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
+    if (tx !== null && Number.isFinite(tx) && tx <= now() && tx > (entry.lastTranscriptWorkAt ?? -Infinity)) {
+      entry.lastTranscriptWorkAt = tx;
+      entry.lastWorkAt = Math.max(entry.lastWorkAt ?? tx, tx);
+      // 舊 history 唔可以當成新 counter reset 嘅證據。
+      if (tx >= entry.bootAt && now() - tx <= replySlaMs) entry.workTokenPeaks = undefined;
+    }
+    const counters = parsePaneTokenCounters(parsePaneStatus(pane));
+    const peaks = entry.workTokenPeaks ??= {};
+    for (const [key, value] of Object.entries(counters)) {
+      const previous = peaks[key];
+      if (previous !== undefined && value > previous) entry.lastWorkAt = now();
+      peaks[key] = Math.max(previous ?? value, value);
+    }
+  }
+
+  function pendingActivityStatus(entry: SessionEntry, owedAt: number, activityAt: number): void {
+    const since = entry.slaStatusAt ?? Math.max(entry.bootAt, owedAt);
+    if (now() - since < 120_000) return;
+    entry.slaStatusAt = now();
+    const idleMs = now() - activityAt;
+    const recent = entry.lastWorkAt !== undefined && now() - entry.lastWorkAt < 120_000 ||
+      entry.lastEgressAt !== undefined && now() - entry.lastEgressAt < 120_000;
+    const text = recent
+      ? "仲有活動，等緊回覆 / still active; reply pending"
+      : `已經 ${Math.floor(idleMs / 60_000)} 分鐘冇新活動，等緊回覆 / no new activity for ${Math.floor(idleMs / 60_000)}m; reply pending`;
+    try { onStatus?.(entry.sessionKey, text); } catch { /* never crash the sweep */ }
   }
 
   /** Returns when the lane last wrote assistant PROSE (epoch-ms) or null. */
@@ -3527,6 +3556,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           void persist().catch(() => undefined);
         }
         const alive = tmuxHasSession(entry.tmuxName);
+        let activityPane: string | undefined;
         if (!alive) {
           log(`sweep: lane ${entry.sessionKey} tmux gone while live; recycling`);
           pending.push(recycleSession(entry.sessionKey, "tmux session died (sweep)").catch(() => undefined));
@@ -3591,11 +3621,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
             log(`sweep: lane ${entry.sessionKey} relay prompt expired but lane no longer owes a reply; disarmed without recycle`);
           }
         }
-        // Reply-SLA watchdog: a live connected lane that owes a reply (oldest open
-        // inbox row older than replySlaMs) AND whose transcript has been silent for
-        // that long is wedged in a way the pong-age check can't see (it's connected
-        // and the shim pings, but claude isn't producing output). Capture the pane
-        // once to detect an interactive prompt; post a status then recycle.
+        // 只計真 activity；boot 同 oldest owed row 都有初始 grace，唔會一收新 prompt 就 kill。
         if (
           replySlaMs > 0 &&
           oldestUnansweredAt &&
@@ -3605,27 +3631,20 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           now() - entry.lastPongAt <= staleLanePongMs // pong fresh: this is the connected-but-mute case; a stale pong is the wedge's job (avoids a double recycle)
         ) {
           const owedAt = oldestUnansweredAt(entry.sessionKey);
-          const slaTx = laneTranscriptMtime(entry);
-          // No transcript yet is NOT infinite silence — it is a lane that has not
-          // written its first turn. Measure the silence from this lane's own boot
-          // instead. `Infinity` here was self-perpetuating: a lane recycled by this
-          // very watchdog comes back with no transcript, is judged infinitely
-          // silent, and is recycled again 30s later before it can ever write one
-          // (2026-09-06: 65 daemon boots on the iMac from a single stuck row).
-          // A genuinely boot-hung lane still breaches once bootAt ages past the SLA.
-          const txStale = slaTx === null ? now() - entry.bootAt : now() - slaTx;
-          // An explicit progress/non-final reply is stronger evidence than a
-          // transcript mtime: it was successfully delivered to the user-facing
-          // status surface. Give that heartbeat a wider grace than the base SLA
-          // so a healthy ~5m background monitor cadence cannot race the 30s sweep.
-          // It must post-date THIS owed row; a prior turn's status cannot mask a
-          // newly wedged turn. Once stale, the normal nudge/recycle path resumes.
+          const pane = activityPane = capturePaneFn(entry.tmuxName);
+          observeActualWork(entry, pane); // also observe work BEFORE a follow-up arrives
+          const activityAt = Math.max(entry.bootAt, entry.lastWorkAt ?? 0);
+          const txStale = now() - activityAt;
           const recentEgress =
             replyProgressGraceMs > 0 &&
-            owedAt !== null &&
             entry.lastEgressAt !== undefined &&
-            entry.lastEgressAt > owedAt &&
             now() - entry.lastEgressAt <= replyProgressGraceMs;
+          if (owedAt === null) {
+            entry.slaStatusAt = undefined;
+          } else if (!entry.relayPending && !hasInteractiveSelector(pane)) {
+            // A selector already has its own prompt/button surface.
+            pendingActivityStatus(entry, owedAt, Math.max(activityAt, entry.lastEgressAt ?? 0));
+          }
           if (
             owedAt !== null &&
             now() - owedAt > replySlaMs &&
@@ -3637,43 +3656,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // already awaiting a human answer within the bound — wait (the
               // bound-timeout is handled unconditionally above, #71)
             } else {
-              const pane = capturePaneFn(entry.tmuxName);
-              const busyStatus = parsePaneStatus(pane);
-              // Only consulted when the pane is otherwise idle — a live spinner
-              // always wins (the lane is working, whatever else is on screen).
-              // The pane is the first witness, but it cannot see a notification
-              // the CLIENT threw away: that never reaches the model, so it never
-              // renders. laneProtocolError reads the client's own MCP log, which
-              // is the only place that rejection is recorded (2026/09/06 mute).
-              const upstreamBlock =
-                busyStatus === null
-                  ? (paneUpstreamBlock(pane) ??
-                    laneProtocolErrorFn(entry.cwd, owedAt - PROTOCOL_LOOKBACK_MS))
-                  : null;
-              // NOT gated on an idle pane, unlike the block above: a thrashing
-              // lane renders "✳ Compacting conversation…" nearly all the time, so
-              // an idle-gated check here would be dead code (2026-08-14).
+              // 真 activity 已經過期；舊 spinner 唔可以遮住 known error 或 MCP rejection。
+              const upstreamBlock = paneUpstreamBlock(pane) ??
+                laneProtocolErrorFn(entry.cwd, owedAt - PROTOCOL_LOOKBACK_MS);
               const thrash = paneAutocompactThrash(pane);
-              // Idle-gated like upstreamBlock: the refusal is the lane's LAST act,
-              // so a live spinner means it has since moved on.
-              const policyRefusal = busyStatus === null ? panePolicyRefusal(pane) : null;
-              // #76 busy-defer, hardened 2026-08-24: only a MOVING status line
-              // counts as active work. A live one's elapsed counter ticks every
-              // second, so the byte-identical string on two consecutive sweeps
-              // means the render is FROZEN — the iMac showed the same
-              // "✶ Germinating… (4m 11s · ↓ 5.9k tokens · thought for 2s)" for six
-              // hours while the lane sat on a dead Bash call, deferring the
-              // recycle every sweep and showing the channel a ⏳ with nothing
-              // behind it. Comparing the string needs no new timer and no new
-              // state machine: the counter is the clock.
-              const spinnerFrozen = busyStatus !== null && entry.deferSpinner === busyStatus;
-              if (spinnerFrozen) {
-                log(`sweep: lane ${entry.sessionKey} status line frozen at "${busyStatus.split("\n")[0]}" across two sweeps; treating as wedged, not active work`);
-              }
-              // Re-arm on every look, and clear once we've acted on a freeze, so
-              // the respawned lane always gets a first sighting (one sweep of
-              // grace) before it can be judged frozen again.
-              entry.deferSpinner = spinnerFrozen ? undefined : busyStatus ?? undefined;
+              const policyRefusal = panePolicyRefusal(pane);
               // An "unknown" block is a GUESS — the pane tail ends in an error we
               // have no rule for. Hold it like a real block (a poke is cheap; a
               // wrongly-recycled lane is not), but only for a bounded number of
@@ -3826,24 +3813,6 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   }
                   try {
                     onAlert?.(entry.sessionKey, `lane owes a reply but autocompact is thrashing — SLA holding, no recycle; context-relief will auto-reset: ${thrash.line}`);
-                  } catch {
-                    /* never crash the sweep */
-                  }
-                }
-              } else if (busyStatus !== null && !spinnerFrozen) {
-                // #76: the pane shows the native "working" status line (spinner /
-                // subagent tree) — the lane is legitimately busy (e.g. blocked on a
-                // long background subagent whose work doesn't touch THIS lane's
-                // transcript). Recycling now would kill an active build (live
-                // false-positive 2026-06-26). Defer; a genuinely wedged lane has no
-                // live status line and still recycles.
-                log(`sweep: lane ${entry.sessionKey} SLA breach but pane shows active work (${busyStatus.split("\n")[0]}); deferring recycle`);
-                // Visibility (2026-07-18 "又無提示" complaint): a silent hold reads
-                // as a dead lane from the channel. ONE ⏳ notice per owed row.
-                if (entry.deferNotedOwedAt !== owedAt) {
-                  entry.deferNotedOwedAt = owedAt;
-                  try {
-                    onStatus?.(entry.sessionKey, "⏳ 佢仲做緊嘢（見到 active work），唔重啟住 / still working — holding");
                   } catch {
                     /* never crash the sweep */
                   }
@@ -4144,7 +4113,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
             // without stamping the min-gap (see endWorkingBurst).
             endWorkingBurst(entry, { stampGap: false });
           } else {
-            const wPane = capturePaneFn(entry.tmuxName);
+            const wPane = activityPane ?? capturePaneFn(entry.tmuxName);
             const wStatus = parsePaneStatus(wPane);
             const wTx = laneTranscriptMtime(entry);
             const wBusy = wStatus !== null || (wTx !== null && now() - wTx < workingActiveWindowMs);
@@ -4484,6 +4453,24 @@ export function transcriptAssistantTextMs(
   uuid: string,
   home = process.env.HOME ?? homedir(),
 ): number | null {
+  return transcriptTailTimestamp(cwd, uuid, home, lastAssistantTextMs);
+}
+
+/** Real model/tool activity, read with the same bounded tail I/O as prose. */
+export function transcriptWorkMs(
+  cwd: string,
+  uuid: string,
+  home = process.env.HOME ?? homedir(),
+): number | null {
+  return transcriptTailTimestamp(cwd, uuid, home, lastActualWorkMs);
+}
+
+function transcriptTailTimestamp(
+  cwd: string,
+  uuid: string,
+  home: string,
+  parse: (jsonl: string) => number | null,
+): number | null {
   let fd: number | null = null;
   try {
     const p = transcriptPathFor(cwd, uuid, home);
@@ -4495,7 +4482,7 @@ export function transcriptAssistantTextMs(
     // Starting mid-file can split a UTF-8 sequence; that only mangles the head
     // fragment, which is not a whole JSON row and is skipped either way.
     const read = readSync(fd, buf, 0, len, size - len);
-    return lastAssistantTextMs(buf.toString("utf8", 0, read));
+    return parse(buf.toString("utf8", 0, read));
   } catch {
     return null; // no transcript yet (brand-new session) or unreadable
   } finally {
