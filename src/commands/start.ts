@@ -52,6 +52,7 @@ import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
 import { toFtsMatchQuery } from "../memory/scoring";
 import { watchWorkflow, type WorkflowWatcher } from "./workflow-progress";
+import { createActivityFeed } from "./activity-feed";
 import type { ActivityWatcher } from "../broker/transcript-activity";
 import { getDayAndMinuteAtOffset } from "../timezone";
 import {
@@ -1108,47 +1109,7 @@ export async function start(args: string[] = []) {
       const t = egressTarget(source);
       return t === "telegram" ? feedTx.telegram : t === "mattermost" ? feedTx.mattermost : feedTx.discord;
     };
-    const feedMsg = new Map<string, { id: string; source: MessageSource }>();
-    // #67: per-chat serialization + generation guard for the feed.
-    //  - inFlight: a watcher tick that fires while the previous post/edit is
-    //    still awaiting (Telegram flood-limit retries can hold one for minutes)
-    //    must be DROPPED, not start a second post — the second resolves as a
-    //    duplicate message the map forgets, orphaned in the channel forever.
-    //  - feedGen: a post that resolves AFTER disarmFeed→feedClear must not
-    //    re-insert a live entry (it would pin a stale status message up forever);
-    //    the generation bump at clear time detects it and deletes the stray.
-    const feedInFlight = new Set<string>();
-    const feedGen = new Map<string, number>();
-    async function feedStatus(chatId: string, text: string, source: MessageSource): Promise<void> {
-      if (feedInFlight.has(chatId)) return; // a tick is already posting/editing — skip this one
-      feedInFlight.add(chatId);
-      const gen = feedGen.get(chatId) ?? 0;
-      const tx = feedFor(source);
-      try {
-        const entry = feedMsg.get(chatId);
-        if (entry) {
-          await tx.edit(chatId, entry.id, text);
-        } else {
-          const id = await tx.post(chatId, text);
-          if ((feedGen.get(chatId) ?? 0) !== gen) {
-            // disarmed while the post was in flight — remove the stray message
-            void tx.del(chatId, id).catch(() => {});
-          } else {
-            feedMsg.set(chatId, { id, source });
-          }
-        }
-      } catch {
-        feedMsg.delete(chatId); // lost the message → forget it; next post re-creates
-      } finally {
-        feedInFlight.delete(chatId);
-      }
-    }
-    async function feedClear(chatId: string): Promise<void> {
-      feedGen.set(chatId, (feedGen.get(chatId) ?? 0) + 1); // invalidate in-flight posts (#67)
-      const entry = feedMsg.get(chatId);
-      feedMsg.delete(chatId);
-      if (entry) await feedFor(entry.source).del(chatId, entry.id).catch(() => {});
-    }
+    const { status: feedStatus, clear: feedClear, clearAll: clearAllFeeds } = createActivityFeed(feedFor);
     const streamWatchers = new Map<string, ActivityWatcher>();
     // #81: read streamChannels LIVE from currentSettings (which reloadSettings
     // keeps updated) so a settings change hot-reloads without a daemon restart —
@@ -1390,13 +1351,13 @@ export async function start(args: string[] = []) {
       // (post/edit/delete, source-aware, #67 guards), deleted on burst-end
       // (text=null) and by the existing disarmFeed calls when a new turn starts
       // or the final reply lands. Off-switch: <platform>.workingIndicator=false.
-      onWorking: (sk, text) => {
+      onWorking: (sk, text, owner) => {
         const chatId = latestChatFor(inboxDb, sk);
         if (!chatId) return;
         if (text === null) {
           // Clears run regardless of the flag — a mid-burst settings flip must
           // not strand a posted indicator.
-          void feedClear(chatId).catch(() => {});
+          void feedClear(chatId, owner).catch(() => {});
           return;
         }
         const src = latestChatSource(inboxDb, sk, chatId);
@@ -1411,7 +1372,7 @@ export async function start(args: string[] = []) {
         // A live activity feed (streamChannels) already shows richer status —
         // don't fight it for the same chat's feed message slot.
         if (streamWatchers.has(chatId)) return;
-        void feedStatus(chatId, text, src);
+        void feedStatus(chatId, text, src, owner);
       },
       // Prompt egress: post a structured selector as Discord buttons so the user
       // can click to answer instead of typing. #72: Telegram lanes (no buttons
@@ -1567,7 +1528,7 @@ export async function start(args: string[] = []) {
         // #65: disarm the activity feed on the FINAL reply for BOTH platforms.
         // This was Discord-branch-only, so a Telegram stream chat's watcher kept
         // capture-pane-polling forever and its stale feed message never cleared.
-        // disarmFeed/feedClear are source-aware via feedMsg's stored source.
+        // disarmFeed/feedClear keep the source attached to the actual feed message.
         if (plan.teardown) disarmFeed(chatId);
         const replyTarget = egressTarget(source);
         if (replyTarget === "telegram") {
@@ -2080,7 +2041,7 @@ export async function start(args: string[] = []) {
       // Stop every live activity-feed watcher (opt-in streamChannels).
       for (const w of streamWatchers.values()) w.stop();
       streamWatchers.clear();
-      await Promise.all([...feedMsg.keys()].map((c) => feedClear(c)));
+      await clearAllFeeds();
       // Delete any live "⏳ …" status messages so a restart that kills in-flight
       // lanes doesn't leave them stranded (the killed lane can't clear its own).
       await clearAllBrokerStatus().catch(() => {});

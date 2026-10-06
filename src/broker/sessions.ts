@@ -188,6 +188,7 @@ export interface SessionEntry {
   workTokenPeaks?: Record<string, number>;
   /** Runtime-only 120s status cadence，唔係 agent egress。 */
   slaStatusAt?: number;
+  slaPendingActive?: boolean;
   /** The owedAt already announced by the upstream-block hold, so a limit that
    *  lasts hours raises ONE alert + ONE channel notice, not one per sweep. */
   blockNotedOwedAt?: number;
@@ -470,16 +471,8 @@ export interface SessionSupervisorOptions {
   sendKeys?: (tmuxName: string, keys: string, opts: { enter: boolean }) => boolean | void;
   /** Post a language-neutral symbol status to the lane's channel (egress). */
   onStatus?: (sessionKey: string, text: string) => void;
-  /**
-   * Post-final working indicator (spec 2026-07-19). A lane with NO owed row whose
-   * pane/transcript show sustained work replied final and kept going — invisible
-   * from the channel (the typing indicator follows open inbounds). The sweep
-   * calls onWorking(sessionKey, text) to post/edit ONE ⏳ status and
-   * onWorking(sessionKey, null) to clear it when the burst ends. The feature is
-   * off unless this callback is wired; text re-emits only on CHANGE (a Telegram
-   * edit with identical text 400s).
-   */
-  onWorking?: (sessionKey: string, text: string | null) => void;
+  /** 共用 editable activity surface；pending 同 post-final 狀態互相交接，null 清除。 */
+  onWorking?: (sessionKey: string, text: string | null, owner: "working" | "pending") => void;
   /** Transcript mtime younger than this = active work. Default 45s. */
   workingActiveWindowMs?: number;
   /** Busy must sustain this long before the ⏳ posts. Must be ≥ the active window
@@ -2616,6 +2609,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // A stale ⏳ working indicator must not outlive the process it described
       // (spec 2026-07-19) — the respawned lane re-detects if it works again.
       endWorkingBurst(entry, { stampGap: true });
+      clearPendingActivityStatus(entry);
       log(`recycling lane ${sessionKey} (${manual ? "manual" : "auto"}): ${reason}`);
       // #84: count this committed recycle (entry exists → tmux is about to be
       // killed). A manual (/reset, /recycle) recycle is bucketed as "manual" via
@@ -2817,7 +2811,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     }
   }
 
+  function clearPendingActivityStatus(entry: SessionEntry): void {
+    entry.slaStatusAt = undefined;
+    if (!entry.slaPendingActive) return;
+    entry.slaPendingActive = false;
+    try { onWorking?.(entry.sessionKey, null, "pending"); } catch { /* never crash the sweep */ }
+  }
+
   function pendingActivityStatus(entry: SessionEntry, owedAt: number, activityAt: number): void {
+    if (!onWorking) return;
+    endWorkingBurst(entry, { stampGap: false });
     const since = entry.slaStatusAt ?? Math.max(entry.bootAt, owedAt);
     if (now() - since < 120_000) return;
     entry.slaStatusAt = now();
@@ -2827,7 +2830,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const text = recent
       ? "仲有活動，等緊回覆 / still active; reply pending"
       : `已經 ${Math.floor(idleMs / 60_000)} 分鐘冇新活動，等緊回覆 / no new activity for ${Math.floor(idleMs / 60_000)}m; reply pending`;
-    try { onStatus?.(entry.sessionKey, text); } catch { /* never crash the sweep */ }
+    entry.slaPendingActive = true;
+    try { onWorking(entry.sessionKey, text, "pending"); } catch { /* never crash the sweep */ }
   }
 
   /** Returns when the lane last wrote assistant PROSE (epoch-ms) or null. */
@@ -2851,7 +2855,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (!w.noted) return;
     if (o.stampGap) entry.workingLastEndAt = now();
     try {
-      onWorking?.(entry.sessionKey, null);
+      onWorking?.(entry.sessionKey, null, "working");
     } catch {
       /* never crash the sweep/recycle */
     }
@@ -3640,7 +3644,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
             entry.lastEgressAt !== undefined &&
             now() - entry.lastEgressAt <= replyProgressGraceMs;
           if (owedAt === null) {
-            entry.slaStatusAt = undefined;
+            clearPendingActivityStatus(entry);
           } else if (!entry.relayPending && !hasInteractiveSelector(pane)) {
             // A selector already has its own prompt/button surface.
             pendingActivityStatus(entry, owedAt, Math.max(activityAt, entry.lastEgressAt ?? 0));
@@ -4137,7 +4141,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   w.noted = true;
                   w.lastText = text;
                   try {
-                    onWorking(entry.sessionKey, text);
+                    onWorking(entry.sessionKey, text, "working");
                   } catch {
                     /* never crash the sweep */
                   }
