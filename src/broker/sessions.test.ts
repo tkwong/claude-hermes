@@ -37,6 +37,7 @@ import {
   type TmuxResult,
 } from "./sessions";
 import { lastActualWorkMs } from "./transcript-activity";
+import { createActivityFeed } from "../commands/activity-feed";
 
 test("transcriptPathFor uses the [^a-zA-Z0-9]→- encoder; transcriptMtimeMs reads mtime or null", () => {
   const home = mkdtempSync(join(tmpdir(), "hermes-tx-"));
@@ -1577,6 +1578,10 @@ describe("session supervisor (stubbed spawn)", () => {
         oldestUnansweredAt: () => owed,
         capturePaneText: () => pane,
         onStatus: (_sk, text) => statuses.push({ at: clock, text }),
+        onWorking: (_sk, text) => {
+          if (text !== null) statuses.push({ at: clock, text });
+        },
+        workingGraceMs: Number.MAX_SAFE_INTEGER,
         ...extra,
       });
       const key = "workspace:actual-work";
@@ -1621,6 +1626,116 @@ describe("session supervisor (stubbed spawn)", () => {
         },
       };
     }
+
+    test("routine pending activity uses a deduplicated editable indicator, not channel notices", async () => {
+      const indicators: Array<string | null> = [];
+      const notices: string[] = [];
+      const feed = createActivityFeed(() => ({
+        async post(_chat, text) {
+          indicators.push(text);
+          return "status";
+        },
+        async edit(_chat, _id, text) {
+          indicators.push(text);
+        },
+        async del() {
+          indicators.push(null);
+        },
+      }));
+      const lane = activityLane({
+        onWorking: (_sk, text, owner) => {
+          void (text === null ? feed.clear("chat", owner) : feed.status("chat", text, "telegram", owner));
+        },
+        onStatus: (_sk, text) => notices.push(text),
+      });
+      await lane.start();
+      for (let i = 0; i < 20; i++) {
+        lane.work = lane.clock;
+        await lane.tick();
+      }
+      expect(notices).toHaveLength(0);
+      expect(indicators).toEqual(["仲有活動，等緊回覆 / still active; reply pending"]);
+      expect(lane.sup.get(lane.key)?.lastEgressAt).toBeUndefined();
+      expect(lane.kills()).toBe(0);
+      lane.owed = null;
+      await lane.tick();
+      expect(indicators.at(-1)).toBeNull();
+      await lane.sup.shutdown();
+    });
+
+    for (const boundary of ["follow-up", "final then new turn"]) {
+      test(`pending status is offered again after ${boundary} removes its surface`, async () => {
+        let visible = "";
+        const lane = activityLane({
+          onWorking: (_sk, text) => {
+            visible = text ?? "";
+          },
+        });
+        await lane.start();
+        for (let i = 0; i < 4; i++) {
+          lane.work = lane.clock;
+          await lane.tick();
+        }
+        expect(visible).toContain("still active");
+        visible = "";
+        if (boundary === "final then new turn") lane.owed = lane.clock;
+        for (let i = 0; i < 4; i++) {
+          lane.work = lane.clock;
+          await lane.tick();
+        }
+        expect(visible).toContain("still active");
+        await lane.sup.shutdown();
+      });
+    }
+
+    test("failed pending delivery can retry without manufacturing fresh activity", async () => {
+      let attempts = 0;
+      let visible = "";
+      const lane = activityLane({
+        onWorking: (_sk, text) => {
+          if (++attempts === 1) throw new Error("transport failed");
+          visible = text ?? "";
+        },
+      });
+      await lane.start();
+      for (let i = 0; i < 8; i++) {
+        lane.work = lane.clock;
+        await lane.tick();
+      }
+      expect(attempts).toBe(2);
+      expect(visible).toContain("still active");
+      expect(lane.sup.get(lane.key)?.lastEgressAt).toBeUndefined();
+      await lane.sup.shutdown();
+    });
+
+    test("pending indicator clears on recycle but recovery still emits its channel notice", async () => {
+      const indicators: Array<string | null> = [];
+      const notices: string[] = [];
+      const lane = activityLane({
+        onWorking: (_sk, text) => indicators.push(text),
+        onStatus: (_sk, text) => notices.push(text),
+      });
+      await lane.start();
+      await lane.tick(120_000);
+      expect(indicators[0]).toContain("no new activity for 2m");
+      expect(notices).toHaveLength(0);
+      await lane.tick(480_001);
+      expect(lane.kills()).toBe(1);
+      expect(indicators.at(-1)).toBeNull();
+      expect(notices).toHaveLength(1);
+      expect(lane.sup.get(lane.key)?.lastEgressAt).toBeUndefined();
+      await lane.sup.shutdown();
+    });
+
+    test("a pending turn does not reuse the channel-notice fallback when the indicator is unwired", async () => {
+      const notices: string[] = [];
+      const lane = activityLane({ onStatus: (_sk, text) => notices.push(text), onWorking: undefined });
+      await lane.start();
+      lane.work = lane.clock;
+      await lane.tick(120_000);
+      expect(notices).toHaveLength(0);
+      await lane.sup.shutdown();
+    });
 
     test("fresh queue mtime and new follow-ups cannot hold a lane with no work past ten minutes", async () => {
       const lane = activityLane();
@@ -1909,8 +2024,7 @@ describe("session supervisor (stubbed spawn)", () => {
       await sup.sweep();
     }
     expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(killsBefore);
-    expect(statuses).toHaveLength(3); // metadata-only activity updates every 120s
-    expect(statuses.every((s) => s.text.includes("still active"))).toBe(true);
+    expect(statuses).toHaveLength(0); // No editable indicator callback is wired here.
 
     // Phase 2 — claude WEDGES: shim STILL pongs (connected-but-mute), transcript frozen,
     // reply still owed → SLA trips (pong-wedge can't see it, pong is fresh).
@@ -4039,8 +4153,8 @@ describe("session supervisor (stubbed spawn)", () => {
       oldestUnansweredAt: () => owed,
       capturePaneText: () =>
         `✶ Cogitating… (${Math.round((clock - 9_000_000) / 1000)}s · ↓ ${4 + (clock - 9_000_000) / 1000}k tokens)`,
-      onStatus: (_sk, text) => {
-        statuses.push(text);
+      onWorking: (_sk, text) => {
+        if (text !== null) statuses.push(text);
       },
     });
     await sup.ensureSession("workspace:vis", "/tmp/p");
@@ -4065,7 +4179,7 @@ describe("session supervisor (stubbed spawn)", () => {
     clock += 80_000;
     sup.markPong("workspace:vis");
     await sup.sweep();
-    expect(statuses.filter((t) => t.includes("reply pending")).length).toBe(2);
+    expect(statuses.filter((t) => t.includes("reply pending")).length).toBe(2); // The message owner deduplicates successful deliveries.
     await sup.shutdown();
   });
 
@@ -4777,7 +4891,7 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("post-final working indicator: an open row suppresses the feed; SLA captures once per sweep", async () => {
+  test("an open row uses pending status instead of post-final activity; SLA captures once per sweep", async () => {
     let clock = 9_000_000;
     let captures = 0;
     const calls: Array<string | null> = [];
@@ -4804,7 +4918,9 @@ describe("session supervisor (stubbed spawn)", () => {
     clock += 80_000;
     sup.markPong("workspace:wo");
     await sup.sweep();
-    expect(calls).toHaveLength(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("reply pending");
+    expect(calls[0]).not.toContain("⏳");
     expect(captures).toBe(3); // only the actual-activity probe, not an extra feed capture
     await sup.shutdown();
   });
@@ -4929,8 +5045,9 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(calls[1]).toBeNull();
     clock += 80_000;
     sup.markPong("workspace:wi");
-    await sup.sweep(); // still owed → no further calls
-    expect(calls).toHaveLength(2);
+    await sup.sweep(); // Pending activity now owns the same editable surface.
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toContain("reply pending");
     owed = null; // the lane replied final again and keeps working
     clock += 80_000;
     sup.markPong("workspace:wi");
@@ -4938,8 +5055,9 @@ describe("session supervisor (stubbed spawn)", () => {
     clock += 80_000;
     sup.markPong("workspace:wi");
     await sup.sweep(); // grace passed → posts (no min-gap from the handoff)
-    expect(calls).toHaveLength(3);
-    expect(calls[2]).toContain("⏳");
+    expect(calls).toHaveLength(5);
+    expect(calls[3]).toBeNull();
+    expect(calls[4]).toContain("⏳");
     await sup.shutdown();
   });
 

@@ -35,7 +35,7 @@ export function parsePaneStatus(paneText: string): string | null {
   // status line would win the last-match scan and get posted as bogus status.
   // Native caption 可以 CJK/English 混合；限制長度同 elapsed 格式，唔好將 prose 當 status。
   const statusRe =
-    /^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z\u{4e00}-\u{9fff}][a-zA-Z0-9\u{4e00}-\u{9fff} _/-]{0,79})(?:…|\.\.\.)\s*\(((?:\d+h(?:\s*\d+m)?(?:\s*\d+s)?|\d+m(?:\s*\d+s)?|\d+s)(?:\s*·[^)]{0,160})?)\)/u;
+    /^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z\u{4e00}-\u{9fff}][a-zA-Z0-9\u{4e00}-\u{9fff} #_/-]{0,79})(?:…|\.\.\.)\s*\(((?:\d+h(?:\s*\d+m)?(?:\s*\d+s)?|\d+m(?:\s*\d+s)?|\d+s)(?:\s*·[^)]{0,160})?)\)/u;
 
   // Take the LAST matching line (closest to input box = live one).
   let statusLine: string | null = null;

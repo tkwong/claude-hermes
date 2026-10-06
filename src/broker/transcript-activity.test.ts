@@ -96,6 +96,34 @@ test("parsePaneStatus: exact Gum mixed-CJK native caption and token output are v
   );
 });
 
+test("parsePaneStatus: issue-number caption replaces an older visible spinner", () => {
+  const pane = [
+    "✶ Deliberating… (2m 40s · ↓ 5.6k tokens)",
+    "· 修正同驗收 #98 ACL 解析… (7m 29s · ↓ 17.6k tokens)",
+  ].join("\n");
+  expect(parsePaneStatus(pane)).toBe("✶ 修正同驗收 #98 ACL 解析… (7m 29s · ↓ 17.6k tokens)");
+  expect(parsePaneTokenCounters(parsePaneStatus(pane))).toEqual({ parent: 17600 });
+});
+
+test("activity watcher updates from the old caption to issue-number progress", async () => {
+  let pane = "✶ Deliberating… (2m 40s · ↓ 5.6k tokens)";
+  const posted: string[] = [];
+  const watcher = watchTranscriptActivity({
+    readActivity: () => parsePaneStatus(pane),
+    postActivity: (text) => posted.push(text),
+    pollMs: 5,
+  });
+  try {
+    await waitUntil(() => posted.length === 1);
+    expect(posted).toHaveLength(1);
+    pane += "\n· 修正同驗收 #98 ACL 解析… (7m 29s · ↓ 17.6k tokens)";
+    await waitUntil(() => posted.length === 2);
+    expect(posted[1]).toBe("✶ 修正同驗收 #98 ACL 解析… (7m 29s · ↓ 17.6k tokens)");
+  } finally {
+    watcher.stop();
+  }
+});
+
 test("parsePaneStatus: CJK captions still require a native glyph, bounded caption and elapsed format", () => {
   for (const pane of [
     "核對 cutover gate… (26m 18s · ↓ 43.8k tokens)",
