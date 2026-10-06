@@ -566,18 +566,6 @@ function parseAgenticConfig(raw: any): AgenticConfig {
   };
 }
 
-/**
- * Parse a `userLanes` map defensively — the same "drop, never coerce" stance as
- * `strictMcpConfig`, for the same reason: this map decides who reaches which
- * project, so a typo must degrade to "no entry" (user behaves as unscoped, and
- * the existing fail-closed `allowedUserIds` gate still applies) rather than to
- * an accidental scope. Values that are not arrays are dropped whole; non-string
- * elements inside an otherwise-valid array are dropped individually. An empty
- * array SURVIVES — it is the deliberate "this user reaches nothing" lockout.
- *
- * Returns undefined when nothing usable was configured, so `isLaneAllowedForUser`
- * can take its cheap "no ACL at all" path.
- */
 /** id → path map, dropping any entry whose value is not a string. */
 function parseStringMap(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object") return {};
@@ -588,14 +576,18 @@ function parseStringMap(raw: unknown): Record<string, string> {
   );
 }
 
-function parseUserLanes(raw: unknown): Record<string, string[]> | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const out: Record<string, string[]> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!Array.isArray(value)) continue;
-    out[String(key)] = value.filter((v): v is string => typeof v === "string").map((v) => v.trim());
+function parseUserLanes(raw: unknown, field: string): Record<string, string[]> | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${field}: expected an object mapping user IDs to path arrays`);
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+  const entries = Object.entries(raw).map(([key, value], index) => {
+    if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || !v.trim())) {
+      throw new Error(`${field}: entry ${index + 1} must be an array of non-empty path strings`);
+    }
+    return [key, value.map((v: string) => v.trim())];
+  });
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 /**
@@ -763,7 +755,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
             .map((v: unknown) => Number(v))
             .filter((n: number) => Number.isFinite(n))
         : [],
-      userLanes: parseUserLanes(raw.telegram?.userLanes),
+      userLanes: parseUserLanes(raw.telegram?.userLanes, "telegram.userLanes"),
       groupDirectories:
         raw.telegram?.groupDirectories && typeof raw.telegram.groupDirectories === "object"
           ? Object.fromEntries(
@@ -826,7 +818,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
                 .map(([k, v]) => [String(k), v as boolean]),
             )
           : {},
-      userLanes: parseUserLanes(raw.mattermost?.userLanes),
+      userLanes: parseUserLanes(raw.mattermost?.userLanes, "mattermost.userLanes"),
       workingIndicator: raw.mattermost?.workingIndicator !== false,
     },
     discord: {
@@ -842,7 +834,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
       // No raw-source rescue needed here, unlike allowedUserIds above: these
       // snowflakes are JSON *object keys*, which JSON.parse always hands back
       // as strings — the 2^53 precision trap only bites unquoted array numbers.
-      userLanes: parseUserLanes(raw.discord?.userLanes),
+      userLanes: parseUserLanes(raw.discord?.userLanes, "discord.userLanes"),
       // Raw-source extraction preserves unquoted 64-bit snowflakes (#81); the
       // map(String) fallback covers in-memory test injection (no rawIds passed).
       listenChannels: (rawIds?.discordListenChannels.length ?? 0) > 0
