@@ -33,12 +33,9 @@ export function parsePaneStatus(paneText: string): string | null {
   // ANCHORED to a spinner glyph at line start (#82): without the anchor, any
   // "Word… (parenthetical)" in claude's own streamed prose below the real
   // status line would win the last-match scan and get posted as bogus status.
-  // The verb may be a PHRASE ("Compacting conversation"): a single-word-only
-  // capture read a compacting lane as idle, so the channel showed no activity
-  // for the whole compaction. Continuation words are lowercase and bounded to
-  // keep the nested quantifier cheap.
+  // Native caption 可以 CJK/English 混合；限制長度同 elapsed 格式，唔好將 prose 當 status。
   const statusRe =
-    /^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z][a-zA-Z]+(?:\s+[a-z]+){0,3})(?:…|\.\.\.)\s*\(([^)]*)\)/;
+    /^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z\u{4e00}-\u{9fff}][a-zA-Z0-9\u{4e00}-\u{9fff} _/-]{0,79})(?:…|\.\.\.)\s*\(((?:\d+h(?:\s*\d+m)?(?:\s*\d+s)?|\d+m(?:\s*\d+s)?|\d+s)(?:\s*·[^)]{0,160})?)\)/u;
 
   // Take the LAST matching line (closest to input box = live one).
   let statusLine: string | null = null;
@@ -483,6 +480,49 @@ export function lastAssistantTextMs(jsonl: string): number | null {
     return ms;
   }
   return null;
+}
+
+/** 只回傳 main-chain 真工作嘅 timestamp；queue、compact、API error 唔計。 */
+export function lastActualWorkMs(jsonl: string): number | null {
+  const lines = jsonl.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let row: TranscriptRow;
+    try { row = JSON.parse(lines[i]) as TranscriptRow; } catch { continue; }
+    if (row?.type !== "assistant" && row?.type !== "user") continue;
+    if (row.isSidechain === true || row.isCompactSummary || row.isApiErrorMessage === true) continue;
+    if (row.message?.model === "<synthetic>") continue;
+    const content = row.message?.content;
+    if (!Array.isArray(content)) continue;
+    const work = content.some((block) => {
+      if (typeof block !== "object" || block === null) return false;
+      if (row.type === "user") return block.type === "tool_result";
+      if (block.type === "tool_use") return typeof block.name === "string" && block.name.trim() !== "";
+      const text = block.type === "text" ? block.text : block.type === "thinking" ? block.thinking : null;
+      return typeof text === "string" && text.trim() !== "";
+    });
+    if (!work || typeof row.timestamp !== "string") continue;
+    const ms = Date.parse(row.timestamp);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+/** 只讀 parsePaneStatus 嘅 counters；唔帶 caption，亦唔將 missing 當 zero。 */
+export function parsePaneTokenCounters(status: string | null): Record<string, number> {
+  const counters: Record<string, number> = {};
+  let agent = 0;
+  for (const line of status?.split("\n") ?? []) {
+    const parent = /^✶ [^(]+\(([^)]*)\)$/.exec(line);
+    const child = /^  ○ .+? \d+(?:h(?:\s*\d+m)?|m(?:\s*\d+s)?|s) · (.*)$/.exec(line);
+    const key = parent ? "parent" : child ? `agent:${agent++}` : null;
+    if (key === null) continue;
+    const count = /(?:^|·)\s*(?:[↓↑]\s*)?(\d[\d,]*(?:\.\d+)?)([kKmM]?)\s+tokens?\b/.exec((parent ?? child)![1]);
+    if (!count) continue;
+    const scale = count[2].toLowerCase();
+    const value = Number(count[1].replaceAll(",", "")) * (scale === "k" ? 1000 : scale === "m" ? 1_000_000 : 1);
+    if (Number.isFinite(value)) counters[key] = value;
+  }
+  return counters;
 }
 
 export interface ActivityWatcher { stop: () => void; }

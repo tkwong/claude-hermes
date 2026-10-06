@@ -87,6 +87,27 @@ test("parsePaneStatus: multi-word verb still requires the spinner anchor (#82)",
   expect(parsePaneStatus(pane)).toBeNull();
 });
 
+test("parsePaneStatus: exact Gum mixed-CJK native caption and token output are visible", () => {
+  const pane = "· 核對 cutover gate… (26m 18s · ↓ 43.8k tokens)";
+  expect(parsePaneStatus(pane)).toBe("✶ 核對 cutover gate… (26m 18s · ↓ 43.8k tokens)");
+  expect(parsePaneTokenCounters(parsePaneStatus(pane))).toEqual({ parent: 43800 });
+  expect(parsePaneStatus("✶ Checking cutover 狀態… (1s · ↓ 2k tokens)")).toBe(
+    "✶ Checking cutover 狀態… (1s · ↓ 2k tokens)"
+  );
+});
+
+test("parsePaneStatus: CJK captions still require a native glyph, bounded caption and elapsed format", () => {
+  for (const pane of [
+    "核對 cutover gate… (26m 18s · ↓ 43.8k tokens)",
+    '"· 核對 cutover gate… (26m 18s · ↓ 43.8k tokens)"',
+    "The pane said · 核對 cutover gate… (26m 18s · ↓ 43.8k tokens)",
+    `· ${"核對".repeat(50)}… (26m 18s · ↓ 43.8k tokens)`,
+    "· 核對 cutover gate… (not a native elapsed field)",
+    "✶ Checking cutover… (not a native elapsed field)",
+  ])
+    expect(parsePaneStatus(pane)).toBeNull();
+});
+
 test("parsePaneStatus: multi-word verb stops at the ellipsis, not at prose", () => {
   // Only lowercase continuation words belong to the verb phrase; the capture
   // must not run past the ellipsis into the parenthetical.
@@ -668,7 +689,7 @@ test("panePolicyRefusal: ordinary idle pane / empty pane → null", () => {
 // bumps the file mtime, which is exactly why the mtime cannot answer this
 // question.
 
-import { lastAssistantTextMs } from "./transcript-activity";
+import { lastActualWorkMs, lastAssistantTextMs, parsePaneTokenCounters } from "./transcript-activity";
 
 const T1 = "2026-08-14T02:00:00.000Z";
 const T2 = "2026-08-14T03:00:00.000Z";
@@ -811,6 +832,89 @@ test("lastAssistantTextMs: prose at T1 then an API error at T2 → still T1", ()
 test("lastAssistantTextMs: a <synthetic> model row without the flag is still not an answer", () => {
   const unflagged = rowApiError(T2, { isApiErrorMessage: undefined });
   expect(lastAssistantTextMs(unflagged)).toBeNull();
+});
+
+// Actual work is not file activity, and work is not necessarily a text answer.
+const rowToolResult = (ts: string) =>
+  JSON.stringify({
+    type: "user",
+    timestamp: ts,
+    isSidechain: false,
+    message: { content: [{ type: "tool_result", tool_use_id: "tool-1", content: "" }] },
+  });
+
+test("lastActualWorkMs: text, thinking, tool calls and returned tool results are work", () => {
+  for (const row of [rowAssistantText(T1), rowThinking(T1), rowToolUse(T1), rowToolResult(T1)]) {
+    expect(lastActualWorkMs(row)).toBe(Date.parse(T1));
+  }
+  expect(lastActualWorkMs([rowToolUse(T1), rowToolResult(T2)].join("\n"))).toBe(Date.parse(T2));
+  expect(lastAssistantTextMs(rowThinking(T1))).toBeNull(); // answer predicate stays narrow
+});
+
+test("lastActualWorkMs: fresh queue, prompts, summaries and bookkeeping leave old work untouched", () => {
+  const ignored = [
+    { type: "queue-operation", operation: "enqueue", content: "notification" },
+    { type: "user", message: { content: [{ type: "text", text: "follow-up" }] } },
+    { type: "system", message: { content: [{ type: "tool_result", content: "bookkeeping" }] } },
+    { type: "progress", data: { type: "hook_progress" } },
+    { type: "last-prompt", lastPrompt: "follow-up" },
+    { type: "assistant", isSidechain: true, message: { content: [{ type: "text", text: "child" }] } },
+    { type: "user", isSidechain: true, message: { content: [{ type: "tool_result" }] } },
+    { type: "assistant", isCompactSummary: true, message: { content: [{ type: "text", text: "summary" }] } },
+  ].map((row) => JSON.stringify({ timestamp: T2, ...row }));
+  ignored.push(rowCompactSummary(T2), rowApiError(T2), rowApiError(T2, { isApiErrorMessage: undefined }));
+  expect(lastActualWorkMs([rowThinking(T1), ...ignored].join("\n"))).toBe(Date.parse(T1));
+  expect(lastActualWorkMs(ignored.join("\n"))).toBeNull();
+});
+
+test("lastActualWorkMs: fragmented rows, empty blocks and invalid timestamps are skipped", () => {
+  const emptyThinking = JSON.stringify({
+    type: "assistant",
+    timestamp: T2,
+    message: { content: [{ type: "thinking", thinking: "  " }] },
+  });
+  expect(
+    lastActualWorkMs(
+      [
+        "broken-head",
+        rowToolResult(T1),
+        emptyThinking,
+        rowAssistantText(T2, " "),
+        rowToolUse("bad-date"),
+        '{"type":"assistant"',
+      ].join("\n")
+    )
+  ).toBe(Date.parse(T1));
+  expect(lastActualWorkMs("null\n{}\n[]\n")).toBeNull();
+  expect(lastActualWorkMs(rowToolUse("bad-date"))).toBeNull();
+});
+
+test("parsePaneTokenCounters: native parent and subagent token output only, never prose", () => {
+  const status = parsePaneStatus(
+    [
+      "ordinary prose: 999k tokens",
+      "✶ Cogitating… (1m 17s · ↓ 4.9k tokens)",
+      "○ general-purpose A private description 16s · ↓ 65.2k tokens",
+      "○ general-purpose Other task 2m 4s · ↓ 1,234 tokens",
+      "❯ ",
+    ].join("\n")
+  );
+  expect(parsePaneTokenCounters(status)).toEqual({ parent: 4900, "agent:0": 65200, "agent:1": 1234 });
+  expect(parsePaneTokenCounters(parsePaneStatus("✶ Thinking… (20s · ↓ 1.2M tokens)"))).toEqual({
+    parent: 1200000,
+  });
+  expect(parsePaneTokenCounters(parsePaneStatus("prose mentions 123 tokens\n❯ "))).toEqual({});
+  expect(parsePaneTokenCounters(parsePaneStatus("✶ Thinking… (20s)"))).toEqual({});
+});
+
+test("parsePaneTokenCounters: elapsed, verbs and subagent descriptions do not affect counts", () => {
+  expect(parsePaneTokenCounters(parsePaneStatus("✶ Cogitating… (1s · ↓ 2k tokens)"))).toEqual(
+    parsePaneTokenCounters(parsePaneStatus("✶ Working… (9m · ↓ 2k tokens)"))
+  );
+  expect(
+    parsePaneTokenCounters(parsePaneStatus("○ general-purpose quoted 999k tokens 1s · ↓ 2k tokens"))
+  ).toEqual({ "agent:0": 2000 });
+  expect(parsePaneTokenCounters(null)).toEqual({});
 });
 
 // ── 529 / upstream overload (2026-08-24, the #infra "Asset Management IB
