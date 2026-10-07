@@ -57,6 +57,7 @@ import {
   type UpstreamBlock,
 } from "./transcript-activity";
 import { laneProtocolError } from "./lane-protocol-error";
+import { cleanupStaleLaneEnvs, createLaneEnvHandoff, LANE_ENV_NAMES, type LaneEnvHandoff } from "./lane-env";
 
 /**
  * How far before the owed row to look for a client-side rejection. The reject
@@ -483,15 +484,7 @@ export interface SessionSupervisorOptions {
   /** Min gap between burst posts (message-churn bound for a flapping lane).
    *  Not stamped on an inbound handoff. Default 120s. */
   workingMinGapMs?: number;
-  /**
-   * Route lanes through an Anthropic-compatible proxy (2026-07-20 cliproxy
-   * flip): inject ANTHROPIC_BASE_URL + the keychain-read token into the lane
-   * env at spawn (tmux -e, same mechanism as HERMES_*). Absent = direct-OAuth
-   * behavior (the pre-flip default). The token is read from the macOS keychain
-   * at each spawn — it never touches settings.json, argv files, or the repo.
-   * A failed keychain read falls back to direct OAuth + ONE alert per daemon
-   * (a broken keychain must not hold the fleet hostage).
-   */
+  /** 每次 spawn 讀 keychain，經短命 private handoff 交畀 pane；讀唔到仍沿用 OAuth fallback。 */
   laneApi?: { baseUrl: string; keychainService: string };
   /** Injectable keychain reader (tests). Default shells out to
    *  `security find-generic-password -w`. Null/empty = read failed. */
@@ -1616,6 +1609,22 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
   const registry = new Map<string, SessionEntry>();
+  const laneEnvRoot = join(dirname(sockPath), "lane-env");
+  const laneEnvFiles = new Map<string, LaneEnvHandoff>();
+  let laneEnvSwept = false;
+
+  function releaseLaneEnv(tmuxName: string): boolean {
+    const handoff = laneEnvFiles.get(tmuxName);
+    if (!handoff) return true;
+    try {
+      handoff.dispose();
+      laneEnvFiles.delete(tmuxName);
+      return true;
+    } catch {
+      log("lane environment handoff cleanup failed");
+      return false;
+    }
+  }
   // sessionKey → freshSessionId carried over from a PRIOR broker's persisted
   // registry by reconcileOnBoot. The breaker half-open path mints freshSessionId
   // to abandon a transcript that crashes claude on --resume; it persists, but the
@@ -1847,6 +1856,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   function tmuxKillSession(tmuxName: string): void {
+    releaseLaneEnv(tmuxName);
     // `kill-session` closes the pane but does NOT reliably kill what was running
     // inside it: claude survives the SIGHUP tmux sends, is reparented to the tmux
     // server, and keeps running with its OLD token — re-hello'ing every 10s
@@ -2246,39 +2256,55 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       .map(shellQuote)
       .join(" ");
 
-    // HERMES_* MUST be injected via tmux `-e` (per-session environment). Passing
-    // them only through the spawn env reaches the tmux CLIENT process, not the
-    // pane: when a tmux server is already running, it hands new panes the SERVER's
-    // environment (refreshed only for update-environment vars like DISPLAY/SSH_*),
-    // so arbitrary HERMES_* would be dropped — the shim then sees no SOCK, falls
-    // back to POC self-inject mode, and never reaches the broker (the connect
-    // timeout we observed). `-e` sets them on the session so the pane inherits
-    // them (verified live: env_has_SOCK=true inside the spawned plugin subprocess).
-    const r = tmux(
-      [
-        "new-session",
-        "-d",
-        "-s",
-        entry.tmuxName,
-        "-c",
+    // 新 tmux server 會保存 client env；secret 只交畀 pane。
+    const privateEnv: Record<string, string> = {};
+    const oauthFallback = !!laneApi && apiEnv === null;
+    for (const name of LANE_ENV_NAMES) {
+      if (typeof childEnv[name] === "string" && (name === "HERMES_TOKEN" || !oauthFallback)) privateEnv[name] = childEnv[name];
+      delete childEnv[name];
+    }
+    if (!releaseLaneEnv(entry.tmuxName)) {
+      return { ok: false, stderr: "pending lane environment cleanup failed; refusing a new handoff" };
+    }
+    let handoff: LaneEnvHandoff;
+    try {
+      if (!laneEnvSwept) {
+        cleanupStaleLaneEnvs(laneEnvRoot);
+        laneEnvSwept = true;
+      }
+      handoff = createLaneEnvHandoff(laneEnvRoot, privateEnv);
+      laneEnvFiles.set(entry.tmuxName, handoff);
+    } catch {
+      return { ok: false, stderr: "lane environment handoff unavailable; refusing inline fallback" };
+    }
+    const launcher = ["exec", "/bin/sh", shellQuote(join(import.meta.dir, "lane-env.sh")), shellQuote(handoff.path), claudeCmd].join(" ");
+    let r: TmuxResult;
+    try {
+      r = tmux(
+        [
+          "new-session",
+          "-d",
+          "-s",
+          entry.tmuxName,
+          "-c",
+          entry.cwd,
+          "-e",
+          `HERMES_BROKER_SOCK=${sockPath}`,
+          "-e",
+          `HERMES_SESSION_KEY=${entry.sessionKey}`,
+          "-e",
+          "DISABLE_AUTOUPDATER=1",
+          launcher,
+        ],
         entry.cwd,
-        "-e",
-        `HERMES_BROKER_SOCK=${sockPath}`,
-        "-e",
-        `HERMES_SESSION_KEY=${entry.sessionKey}`,
-        "-e",
-        `HERMES_TOKEN=${entry.token}`,
-        "-e",
-        "DISABLE_AUTOUPDATER=1",
-        // cliproxy env rides the same -e path as HERMES_* (spawn env alone only
-        // reaches the tmux CLIENT — see the comment above).
-        ...(apiEnv ? Object.entries(apiEnv).flatMap(([k, v]) => ["-e", `${k}=${v}`]) : []),
-        claudeCmd,
-      ],
-      entry.cwd,
-      childEnv,
-    );
+        childEnv,
+      );
+    } catch {
+      releaseLaneEnv(entry.tmuxName);
+      return { ok: false, stderr: "tmux lane launch failed" };
+    }
     if (r.status !== 0) {
+      releaseLaneEnv(entry.tmuxName);
       return { ok: false, stderr: r.stderr || `tmux new-session exited ${r.status}` };
     }
     // Best-effort pane pid for orphan diagnostics; failure is non-fatal.
@@ -2748,6 +2774,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   function markPong(sessionKey: string): void {
     const entry = registry.get(sessionKey);
     if (!entry) return;
+    releaseLaneEnv(entry.tmuxName);
     entry.lastPongAt = now();
     // The socket is demonstrably up — clear any prior disconnect so the conn-count
     // watchdog doesn't recycle a lane that has reconnected and is ponging again.
@@ -4218,6 +4245,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     }
     // Flush any in-flight lane chains and the final persisted snapshot.
     await Promise.allSettled(Array.from(laneChains.values()));
+    for (const tmuxName of laneEnvFiles.keys()) releaseLaneEnv(tmuxName);
     await persist();
     await writeChain.catch(() => undefined);
   }
