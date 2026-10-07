@@ -52,7 +52,7 @@ import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
 import { toFtsMatchQuery } from "../memory/scoring";
 import { watchWorkflow, type WorkflowWatcher } from "./workflow-progress";
-import { createActivityFeed } from "./activity-feed";
+import { activityFeedText, createActivityFeed, createProgressRouting } from "./activity-feed";
 import type { ActivityWatcher } from "../broker/transcript-activity";
 import { getDayAndMinuteAtOffset } from "../timezone";
 import {
@@ -940,6 +940,8 @@ export async function start(args: string[] = []) {
       brokerCreateThread,
       brokerSendTyping,
       brokerProgress,
+      brokerStatusTransport,
+      setBrokerProgressRedirect,
       clearBrokerStatus,
       clearChatRedirect,
       clearAllBrokerStatus,
@@ -1088,20 +1090,9 @@ export async function start(args: string[] = []) {
       edit: (chatId, msgId, text) => statusTransport.patchMessage(chatId, msgId, text),
       del: (chatId, msgId) => statusTransport.deleteMessage(chatId, msgId),
     });
-    // Opt-in activity feed: a DEDICATED post-first/edit-after status message
-    // (NOT makeStatusPoster — its first call only arms a debounce, which would
-    // swallow a single-tool turn). Own message id map, separate from statusPoster
-    // and brokerStatusMsg.
-    // Unified feed transport per source — Discord uses the REST status helper,
-    // Telegram its sendMessage/editMessageText. The feed keeps its OWN message
-    // (separate from statusPoster / brokerTelegramProgress), and remembers each
-    // chat's source so feedClear deletes via the right API.
+    // Discord 共用已持久化嘅 status id，避免 crash 後留低進度訊息。
     const feedTx = {
-      discord: {
-        post: (c: string, t: string) => statusTransport.postMessage(c, t).then((r) => r.id),
-        edit: (c: string, id: string, t: string) => statusTransport.patchMessage(c, id, t),
-        del: (c: string, id: string) => statusTransport.deleteMessage(c, id),
-      },
+      discord: brokerStatusTransport(),
       telegram: { post: tgFeedTx.post, edit: tgFeedTx.edit, del: tgFeedTx.del },
       mattermost: { post: mmFeedTx.post, edit: mmFeedTx.edit, del: mmFeedTx.del },
     };
@@ -1109,7 +1100,12 @@ export async function start(args: string[] = []) {
       const t = egressTarget(source);
       return t === "telegram" ? feedTx.telegram : t === "mattermost" ? feedTx.mattermost : feedTx.discord;
     };
-    const { status: feedStatus, clear: feedClear, clearAll: clearAllFeeds } = createActivityFeed(feedFor);
+    const feed = createActivityFeed(feedFor);
+    const { status: feedStatus, clear: feedClear } = feed;
+    const progressRouting = createProgressRouting(feed, brokerProgress);
+    setBrokerProgressRedirect((from, to) => {
+      void progressRouting.redirect(from, to).catch(() => {});
+    });
     const streamWatchers = new Map<string, ActivityWatcher>();
     // #81: read streamChannels LIVE from currentSettings (which reloadSettings
     // keeps updated) so a settings change hot-reloads without a daemon restart —
@@ -1129,7 +1125,7 @@ export async function start(args: string[] = []) {
     function disarmFeed(chatId: string): void {
       streamWatchers.get(chatId)?.stop();
       streamWatchers.delete(chatId);
-      void feedClear(chatId).catch(() => {});
+      void progressRouting.clear(chatId).catch(() => {});
     }
     function armFeed(sessionKey: string, chatId: string): void {
       if (!streamKeyFor(chatId)) return;
@@ -1138,9 +1134,12 @@ export async function start(args: string[] = []) {
       streamWatchers.set(chatId, watchTranscriptActivity({
         readActivity: () => {
           const pane = supervisor.capturePane(sessionKey);
-          return pane ? parsePaneStatus(pane) : null;
+          if (egressTarget(source) !== "discord") return pane ? parsePaneStatus(pane) : null;
+          return pane
+            ? activityFeedText(pane, Boolean(supervisor.get(sessionKey)?.relayPending))
+            : "暫時未能讀取進度 / Progress unavailable";
         },
-        postActivity: (t) => void feedStatus(chatId, t, source),
+        postActivity: (t) => void feedStatus(progressRouting.target(chatId), t, source),
         // Telegram editMessageText is flood-limited tighter than Discord → poll
         // slower. Mattermost's PUT /posts is self-hosted but every edit
         // broadcasts to every websocket client in the channel, so keep it slow too.
@@ -1447,7 +1446,7 @@ export async function start(args: string[] = []) {
           } else if (wfTarget === "mattermost") {
             void brokerMattermostProgress(wfSessionKey, cid, text).catch(() => {});
           } else {
-            void brokerProgress(wfSessionKey, cid, text).catch(() => {});
+            void progressRouting.progress(wfSessionKey, cid, text).catch(() => {});
           }
         },
         // On GENUINE completion, inject a durable synthetic inbound so the LANE
@@ -1647,7 +1646,7 @@ export async function start(args: string[] = []) {
         if (pgTarget === "mattermost") {
           return brokerMattermostProgress(sessionKey, chatId, text);
         }
-        return brokerProgress(sessionKey, chatId, text);
+        return progressRouting.progress(sessionKey, chatId, text);
       },
       onCreateThread: async ({ sessionKey, parentChatId, name, seedText }) => {
         // The lane's reply is going into the new thread, not the parent channel,
@@ -2041,7 +2040,8 @@ export async function start(args: string[] = []) {
       // Stop every live activity-feed watcher (opt-in streamChannels).
       for (const w of streamWatchers.values()) w.stop();
       streamWatchers.clear();
-      await clearAllFeeds();
+      setBrokerProgressRedirect(null);
+      await progressRouting.stop();
       // Delete any live "⏳ …" status messages so a restart that kills in-flight
       // lanes doesn't leave them stranded (the killed lane can't clear its own).
       await clearAllBrokerStatus().catch(() => {});
