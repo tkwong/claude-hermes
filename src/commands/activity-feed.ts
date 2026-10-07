@@ -21,7 +21,7 @@ export function activityFeedText(pane: string, waitingForUser = false): string {
     }[block.kind];
     return `遇到阻礙 / Blocked: ${reason}`;
   }
-  return "等候下一步回報 / Awaiting next update";
+  return "暫未讀到進度 / Progress not observed";
 }
 
 export interface ActivityFeedTransport {
@@ -39,9 +39,9 @@ type FeedContent = {
 
 function render(content: FeedContent): string {
   if (!content.progress) return truncateSurrogateSafe(content.activity?.text ?? "", 1900);
-  const progress = truncateSurrogateSafe(content.progress, 1250);
+  const progress = `**【進度 / Progress】** ${truncateSurrogateSafe(content.progress, 1250)}`;
   return content.activity
-    ? `最近回報 / Last update: ${progress}\n${truncateSurrogateSafe(content.activity.text, 600)}`
+    ? `${progress}\n\n${truncateSurrogateSafe(content.activity.text, 600)}`
     : progress;
 }
 
