@@ -19,16 +19,18 @@ for (const pane of [
     expect(parsePaneStatus(pane)).toBeNull();
     const displayed = activityFeed.activityFeedText(pane);
     expect(displayed).toContain("令現存 mini/iMac lanes 載入新 MCP");
-    expect(displayed).not.toContain("Awaiting");
+    expect(displayed).not.toContain("Progress not observed");
     expect(parsePaneStatus(pane)).toBeNull();
   });
 }
 
 test("still-thinking display keeps anchor, privacy and explicit-wait guards", () => {
   expect(activityFeed.activityFeedText("Output says Working… (still thinking with high effort)")).toContain(
-    "Awaiting"
+    "Progress not observed"
   );
-  expect(activityFeed.activityFeedText("· Working… (some arbitrary description)")).toContain("Awaiting");
+  expect(activityFeed.activityFeedText("· Working… (some arbitrary description)")).toContain(
+    "Progress not observed"
+  );
   const pane = `· Checking ${"A1".repeat(20)}… (still thinking with high effort)`;
   expect(activityFeed.activityFeedText(pane)).not.toContain("A1".repeat(20));
   expect(activityFeed.activityFeedText(pane)).toContain("Working");
@@ -52,10 +54,10 @@ test("display exposes a blocker category but not its credential-bearing error li
 });
 
 test("an idle pane is awaiting an update, never declared complete or working", () => {
-  expect(activityFeed.activityFeedText?.("Last result\n❯ ")).toContain("Awaiting");
+  expect(activityFeed.activityFeedText?.("Last result\n❯ ")).toContain("Progress not observed");
   expect(
     activityFeed.activityFeedText?.("Output says Working… (deep in thought with high effort)\n❯ ")
-  ).toContain("Awaiting");
+  ).toContain("Progress not observed");
 });
 
 test("automatic captions do not broadcast token-shaped strings", () => {
@@ -111,7 +113,7 @@ test("redirect migrates the existing progress without needing another agent upda
   if (!routing) return;
   await routing.progress("lane", "parent", "核對設定");
   await routing.redirect("parent", "thread");
-  expect([...visible.values()]).toEqual([{ chat: "thread", text: "核對設定" }]);
+  expect([...visible.values()]).toEqual([{ chat: "thread", text: "**【進度 / Progress】** 核對設定" }]);
   expect(routing.target("parent")).toBe("thread");
 });
 
@@ -150,7 +152,7 @@ test("follow-up returns progress routing to the parent and invalidates an older 
   release();
   await old;
   expect(routing.target("parent")).toBe("parent");
-  expect([...visible.values()]).toEqual([{ chat: "parent", text: "核對設定" }]);
+  expect([...visible.values()]).toEqual([{ chat: "parent", text: "**【進度 / Progress】** 核對設定" }]);
 });
 
 test("final teardown during redirect DELETE cannot resurrect progress in the thread", async () => {
@@ -223,6 +225,15 @@ test("delivery status reports failure and only acknowledges successful delivery 
   expect(await f.feed.status("chat", "active", "discord", "automatic")).toBe(true);
   expect(await f.feed.status("chat", "active", "discord", "automatic")).toBe(true);
   expect(f.calls).toEqual(["post:1"]);
+});
+
+test("manual progress has a short source prefix even without automatic activity", async () => {
+  const f = fixture();
+  await f.feed.status("chat", "核對最新配額", "discord", "progress");
+  expect(f.visible.get("1")).toBe("**【進度 / Progress】** 核對最新配額");
+  await f.feed.status("chat", "**【Claude Code】** ✽ Whirlpooling… (1s)", "discord", "automatic");
+  expect(f.visible.get("1")).toContain("核對最新配額\n\n**【Claude Code】**");
+  expect(f.calls.filter((call) => call.startsWith("post:"))).toHaveLength(1);
 });
 
 test("agent progress and native activity share one message without erasing the task", async () => {
