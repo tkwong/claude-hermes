@@ -243,6 +243,11 @@ export function getKnownThreadInfo(
 // id; when the message being answered spawns a thread, the user has moved there,
 // so the in-flight progress/reply should land in the thread, not the channel.
 const channelTurn = new Map<string, { msgId: string; thread?: string }>();
+let brokerProgressRedirect: ((from: string, to: string) => void) | null = null;
+
+export function setBrokerProgressRedirect(handler: typeof brokerProgressRedirect): void {
+  brokerProgressRedirect = handler;
+}
 
 /**
  * Drop the per-boot authorization caches (verified DMs, triggered channels).
@@ -276,6 +281,7 @@ export function maybeRedirectThreadedTurn(parentId: string, threadId: string): b
   // so clearBrokerStatus resolves to the parent, not the thread), then redirect.
   clearBrokerStatus(parentId);
   turn.thread = threadId;
+  brokerProgressRedirect?.(parentId, threadId);
   return true;
 }
 
@@ -997,6 +1003,32 @@ function debugLog(message: string): void {
 
 // --- Message sending ---
 
+export function brokerStatusTransport() {
+  const transport = () => {
+    const token = getSettings().discord.token;
+    if (!token) throw new Error("Discord is not configured");
+    return discordStatusTransport(token);
+  };
+  return {
+    async post(chatId: string, text: string): Promise<string> {
+      const { id } = await transport().postMessage(chatId, text);
+      brokerStatusMsg.set(chatId, id);
+      persistBrokerStatusMap();
+      return id;
+    },
+    async edit(chatId: string, id: string, text: string): Promise<void> {
+      await transport().patchMessage(chatId, id, text);
+    },
+    async del(chatId: string, id: string): Promise<void> {
+      if (brokerStatusMsg.get(chatId) === id) {
+        brokerStatusMsg.delete(chatId);
+        persistBrokerStatusMap();
+      }
+      await transport().deleteMessage(chatId, id);
+    },
+  };
+}
+
 export function discordStatusTransport(token: string): DiscordTransport {
   return {
     async postMessage(channelId, content) {
@@ -1463,7 +1495,12 @@ export async function brokerReply(
  * only the post/edit itself is best-effort (a failed edit — e.g. message
  * deleted — just forgets the tracked id).
  */
-export async function brokerProgress(sessionKey: string, chatId: string, text: string): Promise<void> {
+export async function brokerProgress(
+  sessionKey: string,
+  chatId: string,
+  text: string,
+  publish?: (target: string, clean: string) => Promise<void>,
+): Promise<void> {
   const config = getSettings().discord;
   const token = config.token;
   if (!token) return;
@@ -1472,6 +1509,7 @@ export async function brokerProgress(sessionKey: string, chatId: string, text: s
   // conversation into the thread (tracked under the thread id, not the channel).
   const target = redirectTarget(chatId);
   const clean = text.replace(/\[react:[^\]\r\n]+\]/gi, "").trim().slice(0, 2000) || "⏳ …";
+  if (publish) return publish(target, clean);
   const existing = brokerStatusMsg.get(target);
   try {
     if (existing) {

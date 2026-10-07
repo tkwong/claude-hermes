@@ -1,5 +1,42 @@
 import { expect, test } from "bun:test";
 import { createActivityFeed, type ActivityFeedTransport } from "./activity-feed";
+import * as activityFeed from "./activity-feed";
+import { parsePaneStatus } from "../broker/transcript-activity";
+
+test("display recognizes the no-elapsed screenshot caption without changing the watchdog parser", () => {
+  const pane = "* 令現存 mini/iMac lanes 載入新 MCP… (deep in thought with high effort)\n❯ ";
+  expect(parsePaneStatus(pane)).toBeNull();
+  expect(activityFeed.activityFeedText?.(pane)).toContain("令現存 mini/iMac lanes 載入新 MCP");
+});
+
+test("confirmed interactive wait is visible without exposing the prompt", () => {
+  expect(activityFeed.activityFeedText?.("private prompt content", true)).toContain("Waiting for you");
+  expect(activityFeed.activityFeedText?.("private prompt content", true)).not.toContain("private prompt");
+});
+
+test("display keeps a normal native status and compaction visible", () => {
+  expect(activityFeed.activityFeedText?.("✶ Working… (4s · ↓ 2k tokens)")).toContain("Working");
+  expect(activityFeed.activityFeedText?.("✳ Compacting conversation… (12s)")).toContain("Compacting");
+});
+
+test("display exposes a blocker category but not its credential-bearing error line", () => {
+  const pane = "API Error: 503 auth_unavailable: no auth available (providers=example) private-value\n❯ ";
+  expect(activityFeed.activityFeedText?.(pane)).toContain("Blocked");
+  expect(activityFeed.activityFeedText?.(pane)).not.toContain("private-value");
+});
+
+test("an idle pane is awaiting an update, never declared complete or working", () => {
+  expect(activityFeed.activityFeedText?.("Last result\n❯ ")).toContain("Awaiting");
+  expect(
+    activityFeed.activityFeedText?.("Output says Working… (deep in thought with high effort)\n❯ ")
+  ).toContain("Awaiting");
+});
+
+test("automatic captions do not broadcast token-shaped strings", () => {
+  const pane = `* Checking ${"A1".repeat(20)}… (deep in thought with high effort)\n❯ `;
+  expect(activityFeed.activityFeedText?.(pane)).not.toContain("A1".repeat(20));
+  expect(activityFeed.activityFeedText?.(pane)).toContain("Working");
+});
 
 function fixture() {
   const visible = new Map<string, string>();
@@ -24,6 +61,163 @@ function fixture() {
   };
   return { visible, calls, transport, feed: createActivityFeed(() => transport) };
 }
+
+test("redirect migrates the existing progress without needing another agent update", async () => {
+  const visible = new Map<string, { chat: string; text: string }>();
+  let next = 0;
+  const feed = createActivityFeed(() => ({
+    async post(chat, text) {
+      const id = String(++next);
+      visible.set(id, { chat, text });
+      return id;
+    },
+    async edit(chat, id, text) {
+      visible.set(id, { chat, text });
+    },
+    async del(_chat, id) {
+      visible.delete(id);
+    },
+  }));
+  const routing = activityFeed.createProgressRouting?.(feed, async (_sk, chat, text, publish) =>
+    publish(chat, text)
+  );
+  expect(routing).toBeDefined();
+  if (!routing) return;
+  await routing.progress("lane", "parent", "核對設定");
+  await routing.redirect("parent", "thread");
+  expect([...visible.values()]).toEqual([{ chat: "thread", text: "核對設定" }]);
+  expect(routing.target("parent")).toBe("thread");
+});
+
+test("final teardown during redirect DELETE cannot resurrect progress in the thread", async () => {
+  const f = fixture();
+  let resolve!: () => void;
+  const routing = activityFeed.createProgressRouting?.(f.feed, async (_sk, chat, text, publish) =>
+    publish(chat, text)
+  );
+  expect(routing).toBeDefined();
+  if (!routing) return;
+  await routing.progress("lane", "parent", "核對設定");
+  const del = f.transport.del;
+  f.transport.del = async (chat, id) => {
+    await new Promise<void>((done) => {
+      resolve = done;
+    });
+    await del(chat, id);
+  };
+  const redirecting = routing.redirect("parent", "thread");
+  const clearing = routing.clear("parent");
+  f.transport.del = del;
+  resolve();
+  await Promise.all([redirecting, clearing]);
+  expect(f.visible.size).toBe(0);
+});
+
+test("a final reply invalidates progress still awaiting the egress gate", async () => {
+  const f = fixture();
+  let release!: () => void;
+  const routing = activityFeed.createProgressRouting?.(f.feed, async (_sk, chat, text, publish) => {
+    await new Promise<void>((done) => {
+      release = done;
+    });
+    await publish(chat, text);
+  });
+  expect(routing).toBeDefined();
+  if (!routing) return;
+  const progress = routing.progress("lane", "chat", "核對設定");
+  await routing.clear("chat");
+  release();
+  await progress;
+  expect(f.visible.size).toBe(0);
+});
+
+test("shutdown invalidates pending progress authorization", async () => {
+  const f = fixture();
+  let release!: () => void;
+  const routing = activityFeed.createProgressRouting(f.feed, async (_sk, chat, text, publish) => {
+    await new Promise<void>((done) => {
+      release = done;
+    });
+    await publish(chat, text);
+  });
+  const progress = routing.progress("lane", "chat", "核對設定");
+  expect(routing.stop).toBeDefined();
+  await routing.stop?.();
+  release();
+  await progress;
+  expect(f.visible.size).toBe(0);
+});
+
+test("agent progress and native activity share one message without erasing the task", async () => {
+  const f = fixture();
+  await f.feed.status("chat", "核對部署設定", "discord", "progress");
+  await f.feed.status("chat", "Working (15s)", "discord", "native");
+  expect(f.visible.size).toBe(1);
+  expect(f.visible.get("1")).toContain("核對部署設定");
+  expect(f.visible.get("1")).toContain("Working (15s)");
+  await f.feed.status("chat", "執行測試", "discord", "progress");
+  expect(f.visible.get("1")).toContain("執行測試");
+  expect(f.visible.get("1")).not.toContain("核對部署設定");
+  expect(f.calls.filter((c) => c.startsWith("post:"))).toHaveLength(1);
+});
+
+test("owner cleanup removes only automatic status, final cleanup also forgets agent progress", async () => {
+  const f = fixture();
+  await f.feed.status("chat", "核對部署設定", "discord", "progress");
+  await f.feed.status("chat", "waiting", "discord", "pending");
+  await f.feed.clear("chat", "pending");
+  expect(f.visible.size).toBe(1);
+  expect(f.visible.get("1")).toContain("核對部署設定");
+  expect(f.visible.get("1")).not.toContain("waiting");
+  await f.feed.clear("chat");
+  expect(f.visible.size).toBe(0);
+  await f.feed.status("chat", "new turn", "discord", "native");
+  expect([...f.visible.values()]).toEqual(["new turn"]);
+});
+
+test("a one-shot progress update arriving during an automatic post is delivered without another call", async () => {
+  const f = fixture();
+  let resolve!: (id: string) => void;
+  f.transport.post = () =>
+    new Promise<string>((done) => {
+      resolve = done;
+    });
+  const posting = f.feed.status("chat", "Working (15s)", "discord", "native");
+  await f.feed.status("chat", "執行測試", "discord", "progress");
+  await f.feed.status("chat", "Working (18s)", "discord", "native");
+  f.visible.set("late", "Working (15s)");
+  resolve("late");
+  await posting;
+  expect(f.visible.size).toBe(1);
+  expect(f.visible.get("late")).toContain("執行測試");
+  expect(f.visible.get("late")).toContain("Working (18s)");
+});
+
+test("final clear discards an update queued behind an in-flight post", async () => {
+  const f = fixture();
+  let resolve!: (id: string) => void;
+  f.transport.post = () =>
+    new Promise<string>((done) => {
+      resolve = done;
+    });
+  const posting = f.feed.status("chat", "Working", "discord");
+  await f.feed.status("chat", "執行測試", "discord", "progress");
+  await f.feed.clear("chat");
+  f.visible.set("late", "Working");
+  resolve("late");
+  await posting;
+  expect(f.visible.size).toBe(0);
+});
+
+test("composed progress fits Discord's limit without splitting a surrogate pair", async () => {
+  const f = fixture();
+  await f.feed.status("chat", "𠮷".repeat(1000), "discord", "progress");
+  await f.feed.status("chat", "x".repeat(600), "discord", "native");
+  const text = [...f.visible.values()][0];
+  expect(text.length).toBeLessThanOrEqual(2000);
+  expect(text).toContain("xxx");
+  expect(text.isWellFormed()).toBe(true);
+});
 
 test("dedup applies to a successfully delivered message, not every status attempt", async () => {
   const f = fixture();

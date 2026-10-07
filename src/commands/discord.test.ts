@@ -5,6 +5,8 @@ import { join } from "node:path";
 
 import { reloadSettings, resetSettingsCacheForTest } from "../config";
 import { threadKey, workspaceKey } from "../router/session-key";
+import * as discord from "./discord";
+import { createActivityFeed, createProgressRouting } from "./activity-feed";
 import {
   addressesAnotherBot,
   allInboundAttachments,
@@ -332,6 +334,72 @@ describe("brokerReply — DM egress", () => {
     const post = ok.find((c) => c.method === "POST" && c.url.includes("/channels/900001/messages"));
     expect(post).toBeDefined();
     expect(post!.body).toContain("reading memory");
+  });
+
+  test("unified progress sink still rejects a foreign channel before publishing", async () => {
+    mockDiscord({ type: 0 });
+    const published: string[] = [];
+    await expect(
+      brokerProgress(sessionKey, "900008", "核對設定", async (_chat, text) => {
+        published.push(text);
+      })
+    ).rejects.toThrow(/not allowlisted/);
+    expect(published).toEqual([]);
+  });
+
+  test("unified progress sink receives cleaned text without a second legacy status POST", async () => {
+    const calls = mockDiscord(null);
+    const published: Array<[string, string]> = [];
+    await brokerProgress(sessionKey, "900001", "  [react:ok]核對設定  ", async (chat, text) => {
+      published.push([chat, text]);
+    });
+    expect(published).toEqual([["900001", "核對設定"]]);
+    expect(calls.filter((c) => c.method === "POST" || c.method === "PATCH")).toEqual([]);
+  });
+
+  test("unified Discord transport keeps progress registered for crash cleanup", async () => {
+    mockDiscord(null);
+    const transport = discord.brokerStatusTransport?.();
+    expect(transport).toBeDefined();
+    if (!transport) return;
+    await transport.post("900009", "核對設定");
+    const file = Bun.file(join(tempDir, ".claude", "hermes", "broker-status-msgs.json"));
+    let persisted: Record<string, string> = {};
+    for (let i = 0; i < 100; i++) {
+      try {
+        persisted = await file.json();
+      } catch {}
+      if (persisted["900009"] === "m1") break;
+      await Bun.sleep(5);
+    }
+    expect(persisted["900009"]).toBe("m1");
+    await transport.del("900009", "m1");
+  });
+
+  test("unified Discord transport resolves a rotated token for every operation", async () => {
+    const transport = discord.brokerStatusTransport?.();
+    expect(transport).toBeDefined();
+    if (!transport) return;
+    const auth: string[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      auth.push(new Headers(init?.headers).get("Authorization") ?? "");
+      return new Response(JSON.stringify({ id: "rotation-id" }), { status: 200 });
+    }) as typeof fetch;
+    const path = join(tempDir, ".claude", "hermes", "settings.json");
+    const original = await Bun.file(path).text();
+    try {
+      await transport.post("900010", "before rotation");
+      const changed = JSON.parse(original);
+      changed.discord.token = "rotated-test-token";
+      await Bun.write(path, JSON.stringify(changed));
+      await reloadSettings();
+      await transport.edit("900010", "rotation-id", "after rotation");
+      await transport.del("900010", "rotation-id");
+      expect(auth).toEqual(["Bot fake-token", "Bot rotated-test-token", "Bot rotated-test-token"]);
+    } finally {
+      await Bun.write(path, original);
+      await reloadSettings();
+    }
   });
 
   // #39: negative cache — a type-3 channel should NOT pay a fresh GET every time
@@ -696,6 +764,32 @@ describe("thread redirect — channel message threaded mid-turn", () => {
     expect(maybeRedirectThreadedTurn(PARENT, "SOME-OTHER-ID")).toBe(false);
     // The message the lane is actually answering → redirect installed.
     expect(maybeRedirectThreadedTurn(PARENT, "1500000000000000001")).toBe(true);
+  });
+
+  test("thread creation migrates unified progress through the actual redirect hook", async () => {
+    const calls = captureFetch();
+    const transport = discord.brokerStatusTransport?.();
+    expect(transport).toBeDefined();
+    if (!transport) return;
+    const feed = createActivityFeed(() => transport);
+    const routing = createProgressRouting(feed, brokerProgress);
+    let migrated: Promise<void> | undefined;
+    discord.setBrokerProgressRedirect?.((from, to) => {
+      migrated = routing.redirect(from, to);
+    });
+    try {
+      noteChannelTurn(PARENT, "1500000000000000001");
+      await routing.progress(sessionKey, PARENT, "核對設定");
+      expect(maybeRedirectThreadedTurn(PARENT, "1500000000000000001")).toBe(true);
+      await migrated;
+      expect(calls.filter((c) => c.method === "POST").map((c) => c.url.split("/channels/")[1])).toEqual([
+        "555/messages",
+        "1500000000000000001/messages",
+      ]);
+      await routing.clear(PARENT);
+    } finally {
+      discord.setBrokerProgressRedirect?.(null);
+    }
   });
 
   test("brokerReply redirects the answer into the thread and drops the reply reference", async () => {

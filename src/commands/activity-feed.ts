@@ -1,4 +1,27 @@
 import type { MessageSource } from "../broker/inbox";
+import { paneUpstreamBlock, parsePaneStatus, truncateSurrogateSafe } from "../broker/transcript-activity";
+
+export function activityFeedText(pane: string, waitingForUser = false): string {
+  if (waitingForUser) return "等緊你回應 / Waiting for you";
+  const native = parsePaneStatus(pane);
+  if (native) return /[A-Za-z0-9_-]{24,}/.test(native) ? "處理中 / Working" : native;
+  const captions = [...pane.matchAll(/^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z\u{4e00}-\u{9fff}][a-zA-Z0-9\u{4e00}-\u{9fff} #_/-]{0,79})(?:…|\.\.\.)\s*\(deep in thought with (?:low|medium|high|xhigh|max) effort\)/gmu)];
+  const caption = captions.at(-1)?.[1];
+  if (caption) return /[A-Za-z0-9_-]{24,}/.test(caption) ? "處理中 / Working" : `處理中 / Working: ${caption}`;
+  const block = paneUpstreamBlock(pane);
+  if (block) {
+    const reason = {
+      "rate-limit": "等候服務額度 / service rate limit",
+      auth: "服務登入需要處理 / authentication required",
+      "no-auth": "服務憑證不可用 / credentials unavailable",
+      overload: "服務繁忙 / service overloaded",
+      protocol: "連線協定出錯 / protocol error",
+      unknown: "服務或工具出錯 / service or tool error",
+    }[block.kind];
+    return `遇到阻礙 / Blocked: ${reason}`;
+  }
+  return "等候下一步回報 / Awaiting next update";
+}
 
 export interface ActivityFeedTransport {
   post(chatId: string, text: string): Promise<string>;
@@ -6,56 +29,154 @@ export interface ActivityFeedTransport {
   del(chatId: string, messageId: string): Promise<unknown>;
 }
 
-type FeedOwner = "native" | "working" | "pending";
+type FeedOwner = "native" | "working" | "pending" | "progress";
+type FeedContent = {
+  source: MessageSource;
+  progress?: string;
+  activity?: { text: string; owner: Exclude<FeedOwner, "progress"> };
+};
+
+function render(content: FeedContent): string {
+  if (!content.progress) return truncateSurrogateSafe(content.activity?.text ?? "", 1900);
+  const progress = truncateSurrogateSafe(content.progress, 1250);
+  return content.activity
+    ? `最近回報 / Last update: ${progress}\n${truncateSurrogateSafe(content.activity.text, 600)}`
+    : progress;
+}
 
 export function createActivityFeed(forSource: (source: MessageSource) => ActivityFeedTransport) {
-  const messages = new Map<string, { id: string; source: MessageSource; text: string; owner: FeedOwner }>();
-  const inFlight = new Map<string, FeedOwner>();
+  const messages = new Map<string, { id: string; source: MessageSource; text: string }>();
+  const contents = new Map<string, FeedContent>();
+  const inFlight = new Set<string>();
   const generations = new Map<string, number>();
 
-  async function status(chatId: string, text: string, source: MessageSource, owner: FeedOwner = "native"): Promise<void> {
+  async function flush(chatId: string): Promise<void> {
     if (inFlight.has(chatId)) return;
-    const entry = messages.get(chatId);
-    if (entry?.text === text) {
-      entry.owner = owner;
-      return;
-    }
-    inFlight.set(chatId, owner);
-    const generation = generations.get(chatId) ?? 0;
-    const transport = forSource(source);
+    inFlight.add(chatId);
     try {
-      if (entry) {
-        await transport.edit(chatId, entry.id, text);
-        if ((generations.get(chatId) ?? 0) === generation) {
-          messages.set(chatId, { id: entry.id, source, text, owner });
-        }
-      } else {
-        const id = await transport.post(chatId, text);
-        if ((generations.get(chatId) ?? 0) !== generation) {
-          await transport.del(chatId, id).catch(() => {});
-        } else {
-          messages.set(chatId, { id, source, text, owner });
+      while (true) {
+        const content = contents.get(chatId);
+        if (!content) return;
+        const text = render(content);
+        const source = content.source;
+        const entry = messages.get(chatId);
+        if (entry?.text === text) return;
+        const generation = generations.get(chatId) ?? 0;
+        const transport = forSource(source);
+        try {
+          if (entry) {
+            await transport.edit(chatId, entry.id, text);
+            if ((generations.get(chatId) ?? 0) === generation) {
+              messages.set(chatId, { id: entry.id, source, text });
+            }
+          } else {
+            const id = await transport.post(chatId, text);
+            if ((generations.get(chatId) ?? 0) !== generation) {
+              await transport.del(chatId, id).catch(() => {});
+            } else {
+              messages.set(chatId, { id, source, text });
+            }
+          }
+        } catch {
+          if ((generations.get(chatId) ?? 0) === generation) messages.delete(chatId);
+          return;
         }
       }
-    } catch {
-      if ((generations.get(chatId) ?? 0) === generation) messages.delete(chatId);
     } finally {
       inFlight.delete(chatId);
     }
   }
 
+  async function status(chatId: string, text: string, source: MessageSource, owner: FeedOwner = "native"): Promise<void> {
+    const content = contents.get(chatId) ?? { source };
+    content.source = source;
+    if (owner === "progress") content.progress = text;
+    else content.activity = { text, owner };
+    contents.set(chatId, content);
+    await flush(chatId);
+  }
+
   async function clear(chatId: string, owner?: FeedOwner): Promise<void> {
-    const entry = messages.get(chatId);
-    if (owner !== undefined && (inFlight.get(chatId) ?? entry?.owner) !== owner) return;
+    const content = contents.get(chatId);
+    if (owner !== undefined) {
+      if (!content) return;
+      if (owner === "progress") delete content.progress;
+      else if (content.activity?.owner === owner) delete content.activity;
+      else return;
+      if (content.progress || content.activity) {
+        await flush(chatId);
+        return;
+      }
+    }
     generations.set(chatId, (generations.get(chatId) ?? 0) + 1);
+    contents.delete(chatId);
+    const entry = messages.get(chatId);
     messages.delete(chatId);
     if (entry) await forSource(entry.source).del(chatId, entry.id).catch(() => {});
   }
 
   async function clearAll(): Promise<void> {
-    const chats = new Set([...messages.keys(), ...inFlight.keys()]);
+    const chats = new Set([...contents.keys(), ...messages.keys(), ...inFlight]);
     await Promise.all([...chats].map((chatId) => clear(chatId)));
   }
 
-  return { status, clear, clearAll };
+  async function move(from: string, to: string): Promise<void> {
+    if (from === to) return;
+    const content = contents.get(from);
+    const clearing = clear(from);
+    if (content) {
+      contents.set(to, { ...content });
+      await flush(to);
+    }
+    await clearing;
+  }
+
+  return { status, clear, clearAll, move };
+}
+
+export function createProgressRouting(
+  feed: ReturnType<typeof createActivityFeed>,
+  gate: (sessionKey: string, chatId: string, text: string, publish: (target: string, clean: string) => Promise<void>) => Promise<void>,
+) {
+  const targets = new Map<string, string>();
+  const generations = new Map<string, number>();
+  let stopped = false;
+  const target = (chatId: string) => targets.get(chatId) ?? chatId;
+
+  function redirect(from: string, to: string): Promise<void> {
+    const previous = target(from);
+    targets.set(from, to);
+    return feed.move(previous, to);
+  }
+
+  async function progress(sessionKey: string, chatId: string, text: string): Promise<void> {
+    const generation = generations.get(chatId) ?? 0;
+    await gate(sessionKey, chatId, text, async (destination, clean) => {
+      if (stopped || (generations.get(chatId) ?? 0) !== generation) return;
+      if (target(chatId) !== destination) await redirect(chatId, destination);
+      if (stopped || (generations.get(chatId) ?? 0) !== generation) return;
+      await feed.status(destination, clean, "discord", "progress");
+    });
+  }
+
+  async function clear(chatId: string): Promise<void> {
+    const chats = new Set([chatId, target(chatId)]);
+    generations.set(chatId, (generations.get(chatId) ?? 0) + 1);
+    for (const [from, to] of targets) {
+      if (from !== chatId && to !== chatId) continue;
+      generations.set(from, (generations.get(from) ?? 0) + 1);
+      targets.delete(from);
+      chats.add(from);
+      chats.add(to);
+    }
+    await Promise.all([...chats].map((id) => feed.clear(id)));
+  }
+
+  async function stop(): Promise<void> {
+    stopped = true;
+    targets.clear();
+    await feed.clearAll();
+  }
+
+  return { progress, redirect, clear, target, stop };
 }
