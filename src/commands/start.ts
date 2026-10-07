@@ -52,7 +52,8 @@ import { search as searchMessages } from "../state/repos/messages";
 import { buildRuntimeMemoryDigest } from "../memory/runtime-digest";
 import { toFtsMatchQuery } from "../memory/scoring";
 import { watchWorkflow, type WorkflowWatcher } from "./workflow-progress";
-import { activityFeedText, createActivityFeed, createProgressRouting } from "./activity-feed";
+import { createActivityFeed, createProgressRouting } from "./activity-feed";
+import { createAutomaticProgress } from "./automatic-progress";
 import type { ActivityWatcher } from "../broker/transcript-activity";
 import { getDayAndMinuteAtOffset } from "../timezone";
 import {
@@ -1106,6 +1107,14 @@ export async function start(args: string[] = []) {
     setBrokerProgressRedirect((from, to) => {
       void progressRouting.redirect(from, to).catch(() => {});
     });
+    const automaticProgress = createAutomaticProgress({
+      supervisor: {
+        get: (sessionKey) => supervisor.get(sessionKey),
+        capturePane: (sessionKey) => supervisor.capturePane(sessionKey),
+      },
+      post: (chatId, text) => feedStatus(progressRouting.target(chatId), text, "discord", "automatic"),
+      clear: (chatId) => feedClear(progressRouting.target(chatId), "automatic"),
+    });
     const streamWatchers = new Map<string, ActivityWatcher>();
     // #81: read streamChannels LIVE from currentSettings (which reloadSettings
     // keeps updated) so a settings change hot-reloads without a daemon restart —
@@ -1123,6 +1132,7 @@ export async function start(args: string[] = []) {
       return ids.some((id) => discordOn.includes(id) || telegramOn.includes(id));
     };
     function disarmFeed(chatId: string): void {
+      automaticProgress.disarm(chatId);
       streamWatchers.get(chatId)?.stop();
       streamWatchers.delete(chatId);
       void progressRouting.clear(chatId).catch(() => {});
@@ -1131,13 +1141,14 @@ export async function start(args: string[] = []) {
       if (!streamKeyFor(chatId)) return;
       if (!supervisor.get(sessionKey)) return;
       const source = latestChatSource(inboxDb, sessionKey, chatId);
+      if (egressTarget(source) === "discord") {
+        automaticProgress.arm(sessionKey, chatId);
+        return;
+      }
       streamWatchers.set(chatId, watchTranscriptActivity({
         readActivity: () => {
           const pane = supervisor.capturePane(sessionKey);
-          if (egressTarget(source) !== "discord") return pane ? parsePaneStatus(pane) : null;
-          return pane
-            ? activityFeedText(pane, Boolean(supervisor.get(sessionKey)?.relayPending))
-            : "暫時未能讀取進度 / Progress unavailable";
+          return pane ? parsePaneStatus(pane) : null;
         },
         postActivity: (t) => void feedStatus(progressRouting.target(chatId), t, source),
         // Telegram editMessageText is flood-limited tighter than Discord → poll
@@ -1354,9 +1365,9 @@ export async function start(args: string[] = []) {
         const chatId = latestChatFor(inboxDb, sk);
         if (!chatId) return;
         if (text === null) {
-          // Clears run regardless of the flag — a mid-burst settings flip must
-          // not strand a posted indicator.
-          void feedClear(chatId, owner).catch(() => {});
+          if (owner !== "working" || !automaticProgress.endWorking(chatId)) {
+            void feedClear(progressRouting.target(chatId), owner).catch(() => {});
+          }
           return;
         }
         const src = latestChatSource(inboxDb, sk, chatId);
@@ -1370,8 +1381,12 @@ export async function start(args: string[] = []) {
         if (!enabled) return;
         // A live activity feed (streamChannels) already shows richer status —
         // don't fight it for the same chat's feed message slot.
-        if (streamWatchers.has(chatId)) return;
-        void feedStatus(chatId, text, src, owner);
+        if (automaticProgress.has(chatId) || streamWatchers.has(chatId)) return;
+        if (wt === "discord" && owner === "working" && streamKeyFor(chatId)) {
+          automaticProgress.arm(sk, chatId, "working");
+          return;
+        }
+        void feedStatus(progressRouting.target(chatId), text, src, owner);
       },
       // Prompt egress: post a structured selector as Discord buttons so the user
       // can click to answer instead of typing. #72: Telegram lanes (no buttons
@@ -1622,6 +1637,12 @@ export async function start(args: string[] = []) {
         // message at the bottom instead of editing one far up-thread (#34).
         const source = latestChatSource(inboxDb, sessionKey, chatId);
         const inTarget = egressTarget(source);
+        if (inTarget === "discord" && automaticProgress.retainInbound(
+          sessionKey, chatId, streamKeyFor(chatId), () => progressRouting.resetTarget(chatId),
+        )) {
+          startTyping(chatId, source, sessionKey);
+          return;
+        }
         if (inTarget === "telegram") {
           clearTelegramStatus(chatId);
         } else if (inTarget === "mattermost") {
@@ -2038,6 +2059,7 @@ export async function start(args: string[] = []) {
       for (const w of workflowWatchers.values()) w.stop();
       workflowWatchers.clear();
       // Stop every live activity-feed watcher (opt-in streamChannels).
+      automaticProgress.stop();
       for (const w of streamWatchers.values()) w.stop();
       streamWatchers.clear();
       setBrokerProgressRedirect(null);

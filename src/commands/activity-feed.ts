@@ -3,9 +3,10 @@ import { paneUpstreamBlock, parsePaneStatus, truncateSurrogateSafe } from "../br
 
 export function activityFeedText(pane: string, waitingForUser = false): string {
   if (waitingForUser) return "等緊你回應 / Waiting for you";
-  const native = parsePaneStatus(pane);
+  const displayPane = pane.replaceAll("／", "/");
+  const native = parsePaneStatus(displayPane);
   if (native) return /[A-Za-z0-9_-]{24,}/.test(native) ? "處理中 / Working" : native;
-  const captions = [...pane.matchAll(/^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z\u{4e00}-\u{9fff}][a-zA-Z0-9\u{4e00}-\u{9fff} #_/-]{0,79})(?:…|\.\.\.)\s*\(deep in thought with (?:low|medium|high|xhigh|max) effort\)/gmu)];
+  const captions = [...displayPane.matchAll(/^\s*[✶✻✳✽✢·∗*+✦]\s*([A-Z\u{4e00}-\u{9fff}][a-zA-Z0-9\u{4e00}-\u{9fff} #_/-]{0,79})(?:…|\.\.\.)\s*\((?:deep in thought|still thinking) with (?:low|medium|high|xhigh|max) effort\)/gmu)];
   const caption = captions.at(-1)?.[1];
   if (caption) return /[A-Za-z0-9_-]{24,}/.test(caption) ? "處理中 / Working" : `處理中 / Working: ${caption}`;
   const block = paneUpstreamBlock(pane);
@@ -29,7 +30,7 @@ export interface ActivityFeedTransport {
   del(chatId: string, messageId: string): Promise<unknown>;
 }
 
-type FeedOwner = "native" | "working" | "pending" | "progress";
+type FeedOwner = "native" | "working" | "pending" | "progress" | "automatic";
 type FeedContent = {
   source: MessageSource;
   progress?: string;
@@ -50,17 +51,17 @@ export function createActivityFeed(forSource: (source: MessageSource) => Activit
   const inFlight = new Set<string>();
   const generations = new Map<string, number>();
 
-  async function flush(chatId: string): Promise<void> {
-    if (inFlight.has(chatId)) return;
+  async function flush(chatId: string): Promise<boolean> {
+    if (inFlight.has(chatId)) return false;
     inFlight.add(chatId);
     try {
       while (true) {
         const content = contents.get(chatId);
-        if (!content) return;
+        if (!content) return false;
         const text = render(content);
         const source = content.source;
         const entry = messages.get(chatId);
-        if (entry?.text === text) return;
+        if (entry?.text === text) return true;
         const generation = generations.get(chatId) ?? 0;
         const transport = forSource(source);
         try {
@@ -79,7 +80,7 @@ export function createActivityFeed(forSource: (source: MessageSource) => Activit
           }
         } catch {
           if ((generations.get(chatId) ?? 0) === generation) messages.delete(chatId);
-          return;
+          return false;
         }
       }
     } finally {
@@ -87,13 +88,13 @@ export function createActivityFeed(forSource: (source: MessageSource) => Activit
     }
   }
 
-  async function status(chatId: string, text: string, source: MessageSource, owner: FeedOwner = "native"): Promise<void> {
+  async function status(chatId: string, text: string, source: MessageSource, owner: FeedOwner = "native"): Promise<boolean> {
     const content = contents.get(chatId) ?? { source };
     content.source = source;
     if (owner === "progress") content.progress = text;
     else content.activity = { text, owner };
     contents.set(chatId, content);
-    await flush(chatId);
+    return flush(chatId);
   }
 
   async function clear(chatId: string, owner?: FeedOwner): Promise<void> {
@@ -178,5 +179,12 @@ export function createProgressRouting(
     await feed.clearAll();
   }
 
-  return { progress, redirect, clear, target, stop };
+  function resetTarget(chatId: string): Promise<void> {
+    const previous = target(chatId);
+    generations.set(chatId, (generations.get(chatId) ?? 0) + 1);
+    targets.delete(chatId);
+    return feed.move(previous, chatId);
+  }
+
+  return { progress, redirect, clear, target, stop, resetTarget };
 }
