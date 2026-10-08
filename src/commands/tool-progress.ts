@@ -140,9 +140,9 @@ export function createToolProgressReader(
 export function formatToolProgress(event: ToolProgress): string {
   const time = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(event.at);
   const phase = {
-    started: "已開始 / started", returned: "已返回 / returned", error: "工具報錯 / tool error",
-    background: "已轉背景執行 / running in background", notification: "收到通知，結果未核實 / notification received; result unverified",
-    "item-completed": "清單項目標記完成，未代表驗收 / item marked completed; not verified",
+    started: "已開始", returned: "已返回", error: "工具報錯",
+    background: "背景執行", notification: "收到通知，結果未核實",
+    "item-completed": "清單項目標記完成，未代表驗收",
   }[event.phase];
-  return `最近工具回報 ${time} HKT / Last tool event: ${LABELS[event.tool]} — ${phase}`;
+  return `${event.tool} · ${phase} (${time} HKT)`;
 }

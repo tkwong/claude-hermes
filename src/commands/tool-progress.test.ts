@@ -65,6 +65,20 @@ function fixture(initial = "") {
   };
 }
 
+test("tool phases use compact names without claiming verified completion", () => {
+  const at = Date.parse("2026-10-07T11:00:00Z");
+  for (const [phase, text] of [
+    ["started", "Read · 已開始 (19:00:00 HKT)"],
+    ["returned", "Read · 已返回 (19:00:00 HKT)"],
+    ["error", "Read · 工具報錯 (19:00:00 HKT)"],
+    ["background", "Read · 背景執行 (19:00:00 HKT)"],
+    ["notification", "Read · 收到通知，結果未核實 (19:00:00 HKT)"],
+    ["item-completed", "Read · 清單項目標記完成，未代表驗收 (19:00:00 HKT)"],
+  ] as const) {
+    expect(formatToolProgress({ tool: "Read", phase, at })).toBe(text);
+  }
+});
+
 test("only newly observed tool metadata is exposed, never arguments or results", () => {
   const f = fixture();
   f.tool("r", "Read");

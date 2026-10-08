@@ -105,9 +105,7 @@ test("native spinner keeps its verb, elapsed time and tokens alongside tool prog
   try {
     f.tool("r", "Read");
     await f.tick();
-    expect(f.visible.at(-1)).toContain("**【Claude Code】** ✽ Whirlpooling… (1m 1s · ↓ 174 tokens)");
-    expect(f.visible.at(-1)).toContain("\n**【工具 / Tool】**");
-    expect(f.visible.at(-1)).toContain("Read");
+    expect(f.visible.at(-1)).toBe("✽ Whirlpooling… (1m 1s · ↓ 174 tokens)\n  ⎿ Read · 已開始 (19:00:00 HKT)");
     f.pane("✻ Whirlpooling… (1m 2s · ↓ 200 tokens)");
     await f.tick();
     expect(f.visible.at(-1)).toContain("Whirlpooling… (1m 2s · ↓ 200 tokens)");
@@ -132,8 +130,7 @@ test("native display never forwards custom titles, subagent descriptions or arbi
     await f.tick();
     expect(f.visible.at(-1)).not.toContain("CustomerSecret");
     expect(f.visible.at(-1)).toContain("1m 2s");
-    expect(f.visible.at(-1)).toContain("**【系統 / System】**");
-    expect(f.visible.at(-1)).not.toContain("**【Claude Code】**");
+    expect(f.visible.at(-1)).toBe("· Working… (1m 2s · ↓ 180 tokens)");
   } finally {
     f.automatic.stop();
   }
@@ -145,7 +142,7 @@ test("an unrecognized pane says progress is unavailable, not that the agent is w
   f.automatic.arm(f.entry.sessionKey, "chat");
   try {
     await f.tick();
-    expect(f.visible.at(-1)).toContain("**【系統 / System】** 暫未讀到進度");
+    expect(f.visible.at(-1)).toBe("· 暫未讀到進度 / Progress not observed");
     expect(f.visible.at(-1)).not.toContain("Awaiting next update");
     f.entry.relayPending = { since: 1, promptTail: "PRIVATE_PROMPT" };
     await f.tick();
@@ -249,7 +246,7 @@ test("a failed follow-up card migration retries unchanged automatic content", as
     expect(visible.size).toBe(0);
     fail = false;
     await f.tick();
-    expect([...visible.values()]).toEqual([{ chat: "parent", text: "**【Claude Code】** ✶ Working… (1s)" }]);
+    expect([...visible.values()]).toEqual([{ chat: "parent", text: "✶ Working… (1s)" }]);
   } finally {
     automatic.stop();
   }
@@ -289,10 +286,10 @@ test("ending automatic post-final activity preserves manual and pending gated pr
   const pending = routing.progress(f.entry.sessionKey, "chat", "較新人工進度");
   expect(automatic.endWorking("chat")).toBe(true);
   await f.tick();
-  expect([...visible.values()]).toEqual(["**【進度 / Progress】** 人工進度"]);
+  expect([...visible.values()]).toEqual(["⏺ 人工進度"]);
   release();
   await pending;
-  expect([...visible.values()]).toEqual(["**【進度 / Progress】** 較新人工進度"]);
+  expect([...visible.values()]).toEqual(["⏺ 較新人工進度"]);
 });
 
 test("follow-up arm preserves in-flight correlation and the same observer", async () => {
