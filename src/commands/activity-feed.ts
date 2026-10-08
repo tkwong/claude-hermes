@@ -39,9 +39,9 @@ type FeedContent = {
 
 function render(content: FeedContent): string {
   if (!content.progress) return truncateSurrogateSafe(content.activity?.text ?? "", 1900);
-  const progress = `**【進度 / Progress】** ${truncateSurrogateSafe(content.progress, 1250)}`;
+  const progress = `⏺ ${truncateSurrogateSafe(content.progress, 1250)}`;
   return content.activity
-    ? `${progress}\n\n${truncateSurrogateSafe(content.activity.text, 600)}`
+    ? `${progress}\n${truncateSurrogateSafe(content.activity.text, 600)}`
     : progress;
 }
 

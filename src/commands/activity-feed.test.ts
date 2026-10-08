@@ -113,7 +113,7 @@ test("redirect migrates the existing progress without needing another agent upda
   if (!routing) return;
   await routing.progress("lane", "parent", "核對設定");
   await routing.redirect("parent", "thread");
-  expect([...visible.values()]).toEqual([{ chat: "thread", text: "**【進度 / Progress】** 核對設定" }]);
+  expect([...visible.values()]).toEqual([{ chat: "thread", text: "⏺ 核對設定" }]);
   expect(routing.target("parent")).toBe("thread");
 });
 
@@ -152,7 +152,7 @@ test("follow-up returns progress routing to the parent and invalidates an older 
   release();
   await old;
   expect(routing.target("parent")).toBe("parent");
-  expect([...visible.values()]).toEqual([{ chat: "parent", text: "**【進度 / Progress】** 核對設定" }]);
+  expect([...visible.values()]).toEqual([{ chat: "parent", text: "⏺ 核對設定" }]);
 });
 
 test("final teardown during redirect DELETE cannot resurrect progress in the thread", async () => {
@@ -227,12 +227,12 @@ test("delivery status reports failure and only acknowledges successful delivery 
   expect(f.calls).toEqual(["post:1"]);
 });
 
-test("manual progress has a short source prefix even without automatic activity", async () => {
+test("manual and native progress share a compact card with one line per update", async () => {
   const f = fixture();
   await f.feed.status("chat", "核對最新配額", "discord", "progress");
-  expect(f.visible.get("1")).toBe("**【進度 / Progress】** 核對最新配額");
-  await f.feed.status("chat", "**【Claude Code】** ✽ Whirlpooling… (1s)", "discord", "automatic");
-  expect(f.visible.get("1")).toContain("核對最新配額\n\n**【Claude Code】**");
+  expect(f.visible.get("1")).toBe("⏺ 核對最新配額");
+  await f.feed.status("chat", "✽ Whirlpooling… (1s)", "discord", "automatic");
+  expect(f.visible.get("1")).toBe("⏺ 核對最新配額\n✽ Whirlpooling… (1s)");
   expect(f.calls.filter((call) => call.startsWith("post:"))).toHaveLength(1);
 });
 

@@ -62,10 +62,9 @@ export function createAutomaticProgress(opts: {
           : activityFeedText(pane, Boolean(opts.supervisor.get(sessionKey)?.relayPending));
         const safeStatus = nativeStatus(status, pane ?? "");
         const verb = /^✶ (.+?)… \(/.exec(status)?.[1];
-        const source = verb && (verb === "Compacting conversation" || SPINNER_VERBS.has(verb))
-          ? "**【Claude Code】**" : "**【系統 / System】**";
-        const statusLine = `${source} ${safeStatus}`;
-        const text = event ? `${statusLine}\n**【工具 / Tool】** ${formatToolProgress(event)}` : statusLine;
+        const statusLine = verb && (verb === "Compacting conversation" || SPINNER_VERBS.has(verb))
+          ? safeStatus : `· ${safeStatus.replace(/^[✶✻✳✽✢·∗*+✦]\s*/, "")}`;
+        const text = event ? `${statusLine}\n  ⎿ ${formatToolProgress(event)}` : statusLine;
         await opts.post(chatId, text);
       } catch { /* 讀取或delivery失敗，下一個poll再試，唔更新活性。 */ }
       if (!stopped) schedule();
