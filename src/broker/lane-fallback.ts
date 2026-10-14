@@ -58,10 +58,12 @@ const NATIVE_ALIASES = new Set(["default", "opus", "sonnet", "haiku"]);
 
 export type ModelMapping = Readonly<Record<string, string>>;
 
-// 1M 係 CC lane budget；唔用 proxy registry metadata 當 backend 容量硬上限。
+// CC 嘅 compact 門檻，唔係 backend 容量。2026/10/14 Kevin VM 實測：gpt-6.1-sol 收過
+// 928,669 input，下一個 request 就 "exceeds the context window"，而 1M 門檻下條 lane
+// 由頭到尾冇 compact 過 ⇒ 留 20% 位畀 tokenizer 差異同一次過嘅大 tool result。
 const BACKEND_COMPACT_WINDOWS = new Map([
-  ["gpt-6.1-sol", 1000000],
-  ["gpt-6-astra", 1000000],
+  ["gpt-6.1-sol", 800000],
+  ["gpt-6-astra", 800000],
 ]);
 
 function bareModelId(model: string): string {

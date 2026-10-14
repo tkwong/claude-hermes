@@ -121,7 +121,7 @@ describe("metered model mapping", () => {
           model: "claude-sonnet-4-6[1m]",
           settings: {
             modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" },
-            autoCompactWindow: 1000000,
+            autoCompactWindow: 800000,
           },
         });
         const log = await readLog(`mapped-${streaming}`);
@@ -152,7 +152,7 @@ describe("metered model mapping", () => {
         model: "claude-sonnet-4-6[1m]",
         settings: {
           modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" },
-          autoCompactWindow: 1000000,
+          autoCompactWindow: 800000,
         },
       });
     });

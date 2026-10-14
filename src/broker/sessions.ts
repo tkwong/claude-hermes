@@ -3277,6 +3277,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       return undefined;
     }
     if (rung.step === "held" || rung.inFlight === true) return undefined;
+    // A host without laneApi still gets rung 1 — a fresh session needs no probe —
+    // but has no canary to tell "this row" from "upstream", so it stops here.
+    if (!canaryProbe) {
+      ladderGiveUp(entry, owedAt, owedS, "a fresh session did not help either, and no canary is wired (laneApi unset)");
+      return undefined;
+    }
     // "reset" (the fresh session did not help either) or "canary" (a probe that
     // was abandoned mid-flight) → probe now. inFlight is set synchronously so the
     // next 30s sweep holds instead of starting a second probe.
@@ -4039,7 +4045,6 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 if (nudgeHolds) {
                   // handled above — no recycle this sweep
                 } else if (
-                  canaryProbe !== undefined &&
                   slaMaxRecycles >= 1 &&
                   entry.ladder?.owedAt === owedAt &&
                   (entry.ladder.inFlight === true || entry.ladder.step === "held")
@@ -4060,7 +4065,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   entry.slaOwedAt = owedAt;
                   entry.slaRecycles = 1;
                 }
-                if (canaryProbe !== undefined && slaMaxRecycles >= 1 && entry.slaRecycles > 1) {
+                if (slaMaxRecycles >= 1 && entry.slaRecycles > 1) {
                   // Unknown-error recovery ladder (2026-09-28): the first breach got
                   // the plain recycle below and it did not help. Everything that
                   // names its error (usage policy, cooldown, auth, rate limit) was
@@ -4068,6 +4073,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                   // of recycling the same way N more times, climb: a fresh session →
                   // a benign canary that tells the row apart from upstream → a
                   // verdict. Bounded: every rung acts once per owed row.
+                  // Not gated on canaryProbe (2026-10-14): Kevin's VM has no laneApi,
+                  // so an overfull context got 5 `--resume` recycles of the same
+                  // transcript and a give-up, when rung 1 alone would have cleared it.
                   const step = climbRecoveryLadder(entry, owedAt, owedS, hopChain, wireOf);
                   if (step) pending.push(step.catch(() => undefined));
                 } else if (entry.slaRecycles > slaMaxRecycles) {
