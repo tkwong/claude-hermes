@@ -255,7 +255,8 @@ Values below are this machine's; the shape is what matters.
 
 Top-level blocks that affect lanes: `laneApi` (`baseUrl` + `keychainService`;
 the token is read from the macOS keychain at spawn and never stored in
-settings), `fallback.chain` (real model ids tried in order, translated at spawn
+settings; it also wires the reply-SLA recovery-ladder canary — without it the
+ladder still gives a stuck row one fresh session, then holds), `fallback.chain` (real model ids tried in order, translated at spawn
 into `fallbackModel` / `modelOverrides`), and `contextRelief`. Per-lane model /
 effort overrides live in `.claude/hermes/lane-overrides.json`, not here.
 

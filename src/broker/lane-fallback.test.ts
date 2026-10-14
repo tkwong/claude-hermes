@@ -94,7 +94,7 @@ describe("primary model mapping", () => {
       primaryModel: "claude-sonnet-4-6[1m]",
       fallbackModel: undefined,
       modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" },
-      autoCompactWindow: 1000000,
+      autoCompactWindow: 800000,
       skipped: [],
     });
   });
@@ -108,7 +108,7 @@ describe("primary model mapping", () => {
     );
     expect(plan.primaryModel).toBe("claude-haiku-4-5-20251001[1m]");
     expect(plan.fallbackModel).toEqual(["claude-opus-4-6[1m]", "claude-sonnet-4-6"]);
-    expect(plan.autoCompactWindow).toBe(1000000);
+    expect(plan.autoCompactWindow).toBe(800000);
     expect(plan.modelOverrides).toEqual({
       "claude-haiku-4-5-20251001": "gpt-6.1-sol",
       "claude-opus-4-6": "gpt-6-astra",
@@ -134,7 +134,7 @@ describe("primary model mapping", () => {
       "--model",
       "claude-sonnet-4-6[1m]",
       "--settings",
-      JSON.stringify({ modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, autoCompactWindow: 1000000 }),
+      JSON.stringify({ modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, autoCompactWindow: 800000 }),
     ]);
   });
 });
@@ -145,12 +145,12 @@ describe("backend context budget", () => {
       const plan = planLaneFallback(undefined, backend);
       expect(plan.primaryModel).toBe("claude-sonnet-4-6[1m]");
       expect(plan.modelOverrides).toEqual({ "claude-sonnet-4-6": backend });
-      expect(plan).toHaveProperty("autoCompactWindow", 1000000);
+      expect(plan).toHaveProperty("autoCompactWindow", 800000);
       const args = modelSpawnArgs(backend);
       expect(args[1]).toBe("claude-sonnet-4-6[1m]");
       expect(JSON.parse(args[3]!)).toEqual({
         modelOverrides: { "claude-sonnet-4-6": backend },
-        autoCompactWindow: 1000000,
+        autoCompactWindow: 800000,
       });
     });
   }
@@ -161,7 +161,7 @@ describe("backend context budget", () => {
     });
     expect(plan.primaryModel).toBe("claude-sonnet-4-6[1m]");
     expect(plan.fallbackModel).toEqual(["claude-sonnet-5-5"]);
-    expect(plan.autoCompactWindow).toBe(1000000);
+    expect(plan.autoCompactWindow).toBe(800000);
   });
 
   test("an unknown foreign fallback caps a wide primary at the old 200K budget", () => {
@@ -175,7 +175,7 @@ describe("backend context budget", () => {
     const plan = planLaneFallback(["gpt-6.1-sol"], "claude-sonnet-4-6[1m]");
     expect(plan.modelOverrides?.["claude-sonnet-4-6"]).toBeUndefined();
     expect(plan.modelOverrides).toEqual({ "claude-haiku-4-5-20251001": "gpt-6.1-sol" });
-    expect(plan).toHaveProperty("autoCompactWindow", 1000000);
+    expect(plan).toHaveProperty("autoCompactWindow", 800000);
   });
 
   test("unknown and native models do not inherit a wider window", () => {

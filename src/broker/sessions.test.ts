@@ -469,7 +469,7 @@ describe("session supervisor (stubbed spawn)", () => {
     const argv = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
     const settings = JSON.parse(readFileSync(join(dir, "lane-settings.json"), "utf8"));
     expect(argv).toContain("--model 'claude-sonnet-4-6[1m]'");
-    expect(settings.autoCompactWindow).toBe(1000000);
+    expect(settings.autoCompactWindow).toBe(800000);
     expect(argv).not.toContain("--model claude-opus-5-5");
     expect(settings.fallbackModel).toEqual(["claude-haiku-4-5-20251001[1m]"]);
     expect(settings.modelOverrides).toEqual({
@@ -501,7 +501,7 @@ describe("session supervisor (stubbed spawn)", () => {
       expect(backend("workspace:old")).toBe("gpt-6.1-sol");
       const original = latestSettings();
       expect(original.settings.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-6.1-sol" });
-      expect(original.settings.autoCompactWindow).toBe(1000000);
+      expect(original.settings.autoCompactWindow).toBe(800000);
       mapping = { opus: "gpt-6-astra" };
       expect(backend("workspace:old")).toBe("gpt-6.1-sol");
       await sup.ensureSession("workspace:new", "/tmp/new");
@@ -522,7 +522,7 @@ describe("session supervisor (stubbed spawn)", () => {
       expect(backend("workspace:old")).toBe("opus");
       expect(latestSettings().settings.modelOverrides).toBeUndefined();
       expect(latestSettings().settings.autoCompactWindow).toBeUndefined();
-      expect(JSON.parse(readFileSync(original.path, "utf8")).autoCompactWindow).toBe(1000000);
+      expect(JSON.parse(readFileSync(original.path, "utf8")).autoCompactWindow).toBe(800000);
     } finally {
       await sup.shutdown();
     }
@@ -2124,7 +2124,10 @@ describe("session supervisor (stubbed spawn)", () => {
       sup.markPong("workspace:stuck");
     }
     const slaKills = calls.filter((c) => c.args[0] === "kill-session").length - killsBefore;
-    expect(slaKills).toBe(3); // capped at slaMaxRecycles — NOT 8 (unbounded)
+    // One plain recycle + one fresh session (recovery ladder rung 1, which since
+    // 2026-10-14 needs no canary), then held — NOT 8 (unbounded).
+    expect(slaKills).toBe(2);
+    expect(alerts.filter((a) => a.sk === "workspace:stuck")).toHaveLength(1);
     expect(alerts.some((a) => a.sk === "workspace:stuck" && /gave up|stuck|SLA/i.test(a.msg))).toBe(true);
     await sup.shutdown();
   });
@@ -3921,18 +3924,36 @@ describe("session supervisor (stubbed spawn)", () => {
     await h.sup.shutdown();
   });
 
-  test("recovery ladder: unwired (no canaryProbe) → the plain N-cap exactly as before, no fresh session", async () => {
+  test("recovery ladder: unwired (no canaryProbe) → a plain recycle, then a fresh session, then one give-up — never a `--resume` loop", async () => {
+    // 2026-10-14 Kevin VM (no laneApi): an overfull context got 5 `--resume`
+    // recycles of the same transcript and a give-up; rung 1 alone clears it.
     const h = makeLadderSup({ probe: false });
     await h.start();
     const k0 = h.kills();
-    for (let i = 0; i < 5; i++) await h.breach();
-    expect(h.kills() - k0).toBe(3);
-    expect(h.withPrefix(h.statuses, "🔄")).toHaveLength(3);
-    expect(h.withPrefix(h.statuses, "🔁")).toHaveLength(0);
-    expect(h.sup.get(LADDER_KEY)?.freshSessionId).toBeUndefined();
-    expect(h.sup.get(LADDER_KEY)?.ladder).toBeUndefined();
+
+    await h.breach(); // the ordinary recycle, same conversation
+    expect(h.kills() - k0).toBe(1);
+    expect(h.spawns()[1]).toContain(`--resume ${sessionUuidFor(LADDER_KEY)}`);
+
+    await h.breach(); // rung 1: a fresh session, no probe needed
+    expect(h.kills() - k0).toBe(2);
+    const fresh = h.sup.get(LADDER_KEY)?.freshSessionId;
+    expect(fresh).toBeDefined();
+    expect(h.spawns()[2]).toContain(`--session-id ${fresh}`);
+    expect(h.spawns()[2]).not.toContain("--resume");
+    expect(h.withPrefix(h.statuses, "🔁")).toHaveLength(1);
+    expect(h.alerts).toEqual([]);
+
+    for (let i = 0; i < 4; i++) await h.breach(); // still stuck: no canary → hold, once
+    expect(h.kills() - k0).toBe(2);
+    expect(h.probed).toEqual([]);
+    expect(h.quarantined).toEqual([]);
+    expect(h.sup.get(LADDER_KEY)?.ladder).toEqual({ owedAt: 1, step: "held" });
     expect(h.alerts).toHaveLength(1);
-    expect(h.alerts[0]).toStartWith("reply-SLA gave up after 3 recycles");
+    expect(h.alerts[0]).toStartWith(
+      "reply-SLA recovery ladder gave up — a fresh session did not help either, and no canary is wired (laneApi unset)"
+    );
+    expect(h.sup.get(LADDER_KEY)?.slaRecycles).toBe(3); // a held rung does not burn the counter
     await h.sup.shutdown();
   });
 
