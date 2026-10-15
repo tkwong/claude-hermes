@@ -512,6 +512,31 @@ test("paneUpstreamBlock: auth_unavailable in ordinary prose is not a block", () 
   ).toBeNull();
 });
 
+// ── OpenAI stream drop (2026-10-15) ───────────────────────────────────────────
+// The GPT backend behind cliproxy closed the SSE stream mid-answer. Read as
+// "unknown" until now, so every OpenAI hiccup posted "⚠️ 唔認得嘅 error".
+
+test("paneUpstreamBlock: OpenAI stream drop (live wrapped render) is stream-drop", () => {
+  const hit = paneUpstreamBlock(
+    "  ⏺ API Error: stream error: stream disconnected before completion: stream\n    closed before response.completed\n❯ "
+  );
+  expect(hit?.kind).toBe("stream-drop");
+  expect(hit?.line).toBe("⏺ API Error: stream error: stream disconnected before completion: stream");
+});
+
+test("paneUpstreamBlock: OpenAI stream drop rendered on one line is stream-drop", () => {
+  const hit = paneUpstreamBlock(
+    "  ⎿  API Error: stream error: stream closed before response.completed\n❯ "
+  );
+  expect(hit?.kind).toBe("stream-drop");
+});
+
+test("paneUpstreamBlock: a stream drop in ordinary prose is not a block", () => {
+  expect(
+    paneUpstreamBlock("  earlier the stream disconnected before completion, then recovered\n❯ ")
+  ).toBeNull();
+});
+
 test("paneUpstreamBlock: other kinds never carry noAuthProviders", () => {
   expect(paneUpstreamBlock("  ⎿  Error: authentication_error\n❯ ")?.noAuthProviders).toBeUndefined();
   expect(

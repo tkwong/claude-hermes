@@ -2558,6 +2558,72 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("reply-SLA stream-drop hold: an OpenAI stream drop is retried at once and quietly, and only speaks if the retry fails too (2026-10-15)", async () => {
+    // Benjamin, 2026/10/15: 「點解仲係有呢個stream error? 係唔係setting 問題？」.
+    // The GPT backend behind cliproxy cut the SSE stream mid-answer; the line
+    // matched no rule, so the lane got the "⚠️ 唔認得嘅 error" notice plus an
+    // operator DM for what one retry fixes. Now: no notice, no DM, the first poke
+    // lands on the FIRST held sweep (not one retry interval later), and the 🚦
+    // status only appears once that first retry has failed as well.
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const alerts: string[] = [];
+    const statuses: string[] = [];
+    const sent: string[] = [];
+    const { sup, calls } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      stableResetMs: 10_000,
+      breakerThreshold: 5,
+      slaMaxRecycles: 3,
+      upstreamHoldRetryMs: 180_000,
+      upstreamHoldRetryMaxMs: 180_000, // flat cadence — keeps the arithmetic readable
+      unknownHoldMaxPokes: 1, // a named kind must not be bounded by the unknown cap
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      onAlert: (_sk, msg) => alerts.push(msg),
+      onStatus: (_sk: string, text: string) => statuses.push(text),
+      // The live mini render (2026/10/15), wrapped at the pane width.
+      capturePaneText: () =>
+        "⏺ API Error: stream error: stream disconnected before completion: stream\n  closed before response.completed\n❯ ",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    await sup.ensureSession("workspace:sdrop", "/tmp/p");
+    sup.markPong("workspace:sdrop");
+    await sup.sweep(); // baseline: transcript is fresh, so the SLA does not trip
+    const killsBefore = calls.filter((c) => c.args[0] === "kill-session").length;
+    const pokes = () => sent.filter((k) => k.includes("OpenAI 斷線")).length;
+    const holdStatuses = () => statuses.filter((t) => t.includes("🚦"));
+
+    clock += 80_000; // first SLA breach
+    await sup.sweep();
+    sup.markPong("workspace:sdrop");
+    expect(pokes()).toBe(1); // retried on the first held sweep
+    expect(holdStatuses()).toHaveLength(0); // …and quietly
+    expect(statuses.filter((t) => t.includes("唔認得嘅 error"))).toHaveLength(0);
+    expect(alerts).toHaveLength(0);
+
+    // The retry failed: the pane still renders the drop.
+    for (let i = 0; i < 6; i++) {
+      clock += 80_000;
+      await sup.sweep();
+      sup.markPong("workspace:sdrop");
+    }
+    expect(pokes()).toBeGreaterThanOrEqual(2);
+    expect(pokes()).toBeLessThan(7); // on the retry interval, not once per sweep
+    expect(holdStatuses().length).toBe(pokes() - 1); // every retry but the first speaks
+    for (const t of holdStatuses()) expect(t).toMatch(/stream-drop.*retry #\d+, next in \d+m/);
+    expect(statuses.filter((t) => t.includes("唔認得嘅 error"))).toHaveLength(0);
+    expect(alerts).toHaveLength(0);
+    // Never recycled — a respawn cannot fix someone else's stream.
+    expect(calls.filter((c) => c.args[0] === "kill-session").length - killsBefore).toBe(0);
+    await sup.shutdown();
+  });
+
   test("reply-SLA protocol hold: a lane MUTED by a schema rejection is held, never poked, never recycled (2026-09-06)", async () => {
     // The other block kinds are upstream weather: they clear on their own, so a
     // poke is how the lane gets back to work. A schema mismatch is not weather.

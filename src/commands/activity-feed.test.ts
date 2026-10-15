@@ -53,6 +53,12 @@ test("display exposes a blocker category but not its credential-bearing error li
   expect(activityFeed.activityFeedText?.(pane)).not.toContain("private-value");
 });
 
+test("an OpenAI stream drop shows as a retrying blocker, not a generic error", () => {
+  const pane = "⏺ API Error: stream error: stream disconnected before completion: stream\n  closed before response.completed\n❯ ";
+  expect(activityFeed.activityFeedText?.(pane)).toContain("connection dropped, retrying");
+  expect(activityFeed.activityFeedText?.(pane)).not.toContain("service or tool error");
+});
+
 test("an idle pane is awaiting an update, never declared complete or working", () => {
   expect(activityFeed.activityFeedText?.("Last result\n❯ ")).toContain("Progress not observed");
   expect(
