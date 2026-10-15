@@ -140,6 +140,19 @@ export type UpstreamBlockKind =
    * host fixes it, and it read as "unknown" until now (mini, 2026/09/26).
    */
   | "no-auth"
+  /**
+   * The OpenAI side of cliproxy closed the SSE stream mid-answer (2026-10-15):
+   * Claude Code renders "API Error: stream error: stream disconnected before
+   * completion: stream closed before response.completed" — `response.completed`
+   * is the Responses-API event, so only a lane on a GPT backend sees it. cliproxy
+   * logs those requests as 200 after 1–3 min with no upstream error line, while
+   * the same minutes carry OpenAI `server_is_overloaded` 502s: weather, not a
+   * wedge. It read as "unknown" until now (mini nextads, 2026/10/14–15), which
+   * posted a "⚠️ 唔認得嘅 error" notice for what one retry fixes. Held like every
+   * named kind, but retried at once and quietly — see the hold branch in
+   * sessions.ts.
+   */
+  | "stream-drop"
   | "unknown";
 export interface UpstreamBlock {
   kind: UpstreamBlockKind;
@@ -198,6 +211,12 @@ const BLOCK_FRAGMENTS: Array<[RegExp, UpstreamBlockKind]> = [
   // Live render (mini, 2026/09/26): "⏺ API Error: 503 auth_unavailable: no auth
   // available (providers=claude," with " model=claude-opus-5-5)" wrapped below.
   [/auth_unavailable|no auth available/i, "no-auth"],
+  // Live render (mini, 2026/10/15): "⏺ API Error: stream error: stream
+  // disconnected before completion: stream" with "closed before
+  // response.completed" wrapped onto the next (not error-shaped) line — the first
+  // fragment is the one that fires; the second covers an unwrapped render.
+  [/stream disconnected before completion/i, "stream-drop"],
+  [/stream closed before response\.completed/i, "stream-drop"],
 ];
 
 /** A rendered error line, e.g. "API Error: Request rejected (429) …" or

@@ -3879,7 +3879,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // self-clearing: once the block stops rendering this branch is no
                 // longer taken and the normal path answers the same owed row.
                 log(`sweep: lane ${entry.sessionKey} SLA breach but upstream is blocked (${upstreamBlock.kind}: ${upstreamBlock.line}); holding — a recycle cannot fix this`);
-                if (entry.blockNotedOwedAt !== owedAt) {
+                // A stream drop (2026-10-15) says nothing up front: one retry
+                // usually fixes it, and a "⚠️ 唔認得嘅 error" notice plus an operator
+                // DM for every OpenAI hiccup was the noise this kind exists to stop.
+                // If the first retry fails too, the per-poke 🚦 status below speaks.
+                // With pokes disabled nothing would ever speak, so it notices as usual.
+                if (entry.blockNotedOwedAt !== owedAt && upstreamBlock.kind === "stream-drop" && upstreamHoldRetryMs > 0) {
+                  entry.blockNotedOwedAt = owedAt;
+                } else if (entry.blockNotedOwedAt !== owedAt) {
                   entry.blockNotedOwedAt = owedAt;
                   const human =
                     upstreamBlock.kind === "protocol"
@@ -3891,6 +3898,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                       ? "🔑 部機要 /login（lane 上游登入過期），我重啟都冇用 / host needs /login"
                       : upstreamBlock.kind === "no-auth"
                       ? `🪪 上游 cliproxy 冇 credential 用得（503 auth_unavailable, providers=${upstreamBlock.noAuthProviders?.join(",") ?? "?"}）— 重啟冇用，要人手喺 cliproxy 救返 / 加 account / cliproxy has no usable credential — holding`
+                      : upstreamBlock.kind === "stream-drop"
+                      ? "🚦 上游 stream 中途斷咗（OpenAI 斷線）— 唔係部機死咗，hold 住 / upstream stream dropped — holding"
                       : upstreamBlock.kind === "overload"
                         ? "🚦 上游 API 過載（529 at capacity）— 唔係部機死咗，重啟都冇用，等佢回氣會自動接返 / upstream overloaded (529) — holding, resumes by itself"
                         : "🚦 撞正上游 limit / 429，唔重啟住，等佢回氣 / upstream rate-limited — holding";
@@ -3918,19 +3927,27 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 // recycle: if upstream is still down the poke just re-renders the
                 // same error and we hold again.
                 if (upstreamHoldRetryMs > 0 && upstreamBlock.kind !== "protocol") {
-                  if (entry.upstreamHold?.owedAt !== owedAt) {
-                    entry.upstreamHold = { owedAt, lastRetryAt: now(), count: 0 };
-                  } else if (
-                    now() - entry.upstreamHold.lastRetryAt >=
-                    Math.min(
-                      upstreamHoldRetryMs * 2 ** entry.upstreamHold.count,
-                      Math.max(upstreamHoldRetryMs, upstreamHoldRetryMaxMs),
-                    )
+                  // A stream drop is retried on the FIRST held sweep: it is a single
+                  // cut stream, not a capacity wall that needs time to recover, and
+                  // the SLA has already waited replySlaMs to get here.
+                  const firstHold = entry.upstreamHold?.owedAt !== owedAt;
+                  if (firstHold) entry.upstreamHold = { owedAt, lastRetryAt: now(), count: 0 };
+                  const hold = entry.upstreamHold!;
+                  if (
+                    firstHold
+                      ? upstreamBlock.kind === "stream-drop"
+                      : now() - hold.lastRetryAt >=
+                        Math.min(
+                          upstreamHoldRetryMs * 2 ** hold.count,
+                          Math.max(upstreamHoldRetryMs, upstreamHoldRetryMaxMs),
+                        )
                   ) {
                     const heldChat = owedChatId?.(entry.sessionKey) ?? null;
                     const blockWhat =
                       upstreamBlock.kind === "unknown"
                         ? "一個 error"
+                        : upstreamBlock.kind === "stream-drop"
+                        ? "上游 stream 中途斷咗（OpenAI 斷線）"
                         : upstreamBlock.kind === "no-auth"
                         ? "上游冇 credential 用得（503 auth_unavailable）"
                         : "上游封鎖（529 / rate limit）";
@@ -3939,29 +3956,33 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                       `如果而家通返,請重新答返用戶最後嗰條 message${heldChat ? `（chat_id=${heldChat}）` : ""},記住用 reply tool 出。` +
                       "如果仲係 error,唔使理,我過陣再試。";
                     const submit = typeSubmitVerified(entry.tmuxName, retryText);
-                    entry.upstreamHold.lastRetryAt = now();
-                    entry.upstreamHold.count += 1;
+                    hold.lastRetryAt = now();
+                    hold.count += 1;
                     const nextInMs = Math.min(
-                      upstreamHoldRetryMs * 2 ** entry.upstreamHold.count,
+                      upstreamHoldRetryMs * 2 ** hold.count,
                       Math.max(upstreamHoldRetryMs, upstreamHoldRetryMaxMs),
                     );
                     log(
-                      `sweep: lane ${entry.sessionKey} upstream-hold retry #${entry.upstreamHold.count} (${upstreamBlock.kind}, owed ${owedS}s, next in ${Math.round(nextInMs / 60_000)}m)${submit !== "sent" ? ` [submit ${submit}]` : ""}`,
+                      `sweep: lane ${entry.sessionKey} upstream-hold retry #${hold.count} (${upstreamBlock.kind}, owed ${owedS}s, next in ${Math.round(nextInMs / 60_000)}m)${submit !== "sent" ? ` [submit ${submit}]` : ""}`,
                     );
                     // Tell the CHANNEL, not just the log. The poke is silent by
                     // design and the 🚦 notice above fires ONCE per owed row, so
                     // through a long outage the user saw nothing at all and could
                     // not tell "still retrying" from "the lane is dead" — from a
                     // phone those are the same thing. Cadence is the poke cadence,
-                    // so the retry cap doubles as the spam cap.
+                    // so the retry cap doubles as the spam cap. A stream drop's
+                    // first retry is the quiet one-shot fix, so it only speaks
+                    // once that retry has failed too.
                     const nextInMin = Math.round(nextInMs / 60_000);
-                    try {
-                      onStatus?.(
-                        entry.sessionKey,
-                        `🚦 仲係卡住（${upstreamBlock.kind}）,啱啱再試咗第 ${entry.upstreamHold.count} 次,下次 ~${nextInMin} 分鐘後 / still blocked — retry #${entry.upstreamHold.count}, next in ${nextInMin}m`,
-                      );
-                    } catch {
-                      /* never crash the sweep */
+                    if (!(upstreamBlock.kind === "stream-drop" && hold.count === 1)) {
+                      try {
+                        onStatus?.(
+                          entry.sessionKey,
+                          `🚦 仲係卡住（${upstreamBlock.kind}）,啱啱再試咗第 ${hold.count} 次,下次 ~${nextInMin} 分鐘後 / still blocked — retry #${hold.count}, next in ${nextInMin}m`,
+                        );
+                      } catch {
+                        /* never crash the sweep */
+                      }
                     }
                   }
                 }
