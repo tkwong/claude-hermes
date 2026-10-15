@@ -525,9 +525,7 @@ test("paneUpstreamBlock: OpenAI stream drop (live wrapped render) is stream-drop
 });
 
 test("paneUpstreamBlock: OpenAI stream drop rendered on one line is stream-drop", () => {
-  const hit = paneUpstreamBlock(
-    "  ⎿  API Error: stream error: stream closed before response.completed\n❯ "
-  );
+  const hit = paneUpstreamBlock("  ⎿  API Error: stream error: stream closed before response.completed\n❯ ");
   expect(hit?.kind).toBe("stream-drop");
 });
 
