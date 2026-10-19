@@ -208,6 +208,19 @@ describe("loadSettings / reloadSettings", () => {
     expect(defaults.discord.streamChannels).toEqual([]);
   });
 
+  test("streamOptOut parses for discord and telegram, defaults to [], and keeps unquoted 64-bit ids exact", async () => {
+    await writeSettings(
+      `{ "discord": { "token": "", "streamOptOut": [9876543210987654321, "111"] }, "telegram": { "streamOptOut": [-1001234567890] } }`
+    );
+    const s = await config.reloadSettings();
+    expect(s.discord.streamOptOut).toEqual(["9876543210987654321", "111"]);
+    expect(s.telegram.streamOptOut).toEqual(["-1001234567890"]);
+    await writeSettings(`{ "discord": { "token": "" } }`);
+    const d = await config.reloadSettings();
+    expect(d.discord.streamOptOut).toEqual([]);
+    expect(d.telegram.streamOptOut).toEqual([]);
+  });
+
   test("preserves discord/telegram streamChannels + listenChannels snowflake precision for unquoted 19-digit ids (#81)", async () => {
     // 19-digit channel ids exceed Number.MAX_SAFE_INTEGER (2^53 ≈ 9.0e15).
     // Unquoted in settings.json, JSON.parse float-mangles them; a plain

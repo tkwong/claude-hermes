@@ -58,8 +58,8 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToTelegram: false,
     forwardToDiscord: false,
   },
-  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, groupRespondToAll: {}, streamChannels: [], workingIndicator: true },
-  discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
+  telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, groupRespondToAll: {}, streamChannels: [], streamOptOut: [], workingIndicator: true },
+  discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], streamOptOut: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
   mattermost: { baseUrl: "", token: "", allowedUserIds: [], channelDirectories: {}, teamDirectories: {}, laneTeamIds: [], respondToAllChannelMessages: false, channelRespondToAll: {}, workingIndicator: true },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "", language: "", prompt: "" },
@@ -127,8 +127,10 @@ export interface TelegramConfig {
    * back to the global flag. Default {}.
    */
   groupRespondToAll?: Record<string, boolean>;
-  /** Chat IDs (as strings) that get the opt-in live activity feed (native status line + subagent tree). */
+  /** Legacy opt-in list — ignored since the live activity card became default-on; see streamOptOut. */
   streamChannels?: string[];
+  /** Chat IDs (as strings) that do NOT get the live activity card (native status line + subagent tree). */
+  streamOptOut?: string[];
   /**
    * Post-final ⏳ working indicator (spec 2026-07-19): when a broker lane replies
    * final and keeps working autonomously, post ONE edit-in-place ⏳ status to the
@@ -171,7 +173,8 @@ export interface DiscordConfig {
    */
   userLanes?: Record<string, string[]>;
   listenChannels: string[]; // Channel IDs where bot responds to all messages (no mention needed)
-  streamChannels?: string[]; // Channel IDs that get the opt-in live activity feed (⏳ <tool>)
+  streamChannels?: string[]; // Legacy opt-in list — ignored since the card became default-on; see streamOptOut
+  streamOptOut?: string[]; // Channel IDs (a thread follows its parent) that do NOT get the live activity card
   statusChannelId?: string; // Channel ID where live job/heartbeat status messages are posted
   channelDirectories?: Record<string, string>; // Channel ID → project working directory (cwd) for that channel's Claude runs
   /**
@@ -792,6 +795,11 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
         : Array.isArray(raw.telegram?.streamChannels)
           ? raw.telegram.streamChannels.map(String)
           : [],
+      streamOptOut: (rawIds?.telegramStreamOptOut.length ?? 0) > 0
+        ? rawIds!.telegramStreamOptOut
+        : Array.isArray(raw.telegram?.streamOptOut)
+          ? raw.telegram.streamOptOut.map(String)
+          : [],
       // Default-on (only an explicit false opts out): the post-final ⏳ must work
       // with zero config — the complaint case IS the unconfigured default.
       workingIndicator: raw.telegram?.workingIndicator !== false,
@@ -854,6 +862,11 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
         ? rawIds!.discordStreamChannels
         : Array.isArray(raw.discord?.streamChannels)
           ? raw.discord.streamChannels.map(String)
+          : [],
+      streamOptOut: (rawIds?.discordStreamOptOut.length ?? 0) > 0
+        ? rawIds!.discordStreamOptOut
+        : Array.isArray(raw.discord?.streamOptOut)
+          ? raw.discord.streamOptOut.map(String)
           : [],
       statusChannelId: typeof raw.discord?.statusChannelId === "string"
         ? raw.discord.statusChannelId.trim()
@@ -1040,6 +1053,8 @@ export interface RawIdLists {
   discordListenChannels: string[];
   discordStreamChannels: string[];
   telegramStreamChannels: string[];
+  discordStreamOptOut: string[];
+  telegramStreamOptOut: string[];
 }
 
 /**
@@ -1101,6 +1116,8 @@ function extractRawIdLists(rawText: string): RawIdLists {
     discordListenChannels: discordBlock ? extractIdArrayFromBlock(discordBlock, "listenChannels") : [],
     discordStreamChannels: discordBlock ? extractIdArrayFromBlock(discordBlock, "streamChannels") : [],
     telegramStreamChannels: telegramBlock ? extractIdArrayFromBlock(telegramBlock, "streamChannels") : [],
+    discordStreamOptOut: discordBlock ? extractIdArrayFromBlock(discordBlock, "streamOptOut") : [],
+    telegramStreamOptOut: telegramBlock ? extractIdArrayFromBlock(telegramBlock, "streamOptOut") : [],
   };
 }
 

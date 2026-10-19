@@ -42,6 +42,7 @@ import { QUARANTINED_TEXT, WORKFLOW_COMPLETE_MSG_PREFIX, readMessageLog, latestC
 import { droppedFrames, reconcileObserved } from "../broker/delivery-observed";
 import { getKnownThreadInfo } from "./discord";
 import { NUDGE_ATTRIBUTION_MS, duplicateOutbound, egressTarget, replyEgressPlan } from "./start-egress";
+import { streamEnabledFor } from "./stream-gate";
 import { type StateData, writeState } from "../statusline";
 import { createJobStatusSink } from "../status/job-sink";
 import { maybeRunDream } from "../memory/dream-scheduler";
@@ -1116,21 +1117,17 @@ export async function start(args: string[] = []) {
       clear: (chatId) => feedClear(progressRouting.target(chatId), "automatic"),
     });
     const streamWatchers = new Map<string, ActivityWatcher>();
-    // #81: read streamChannels LIVE from currentSettings (which reloadSettings
+    // #81: read the stream settings LIVE from currentSettings (which reloadSettings
     // keeps updated) so a settings change hot-reloads without a daemon restart —
     // the old `new Set([...])` was snapshotted once at bring-up and went stale.
+    // On by default; <platform>.streamOptOut switches a chat off.
     // A THREAD's chatId is the thread id, which can never be pre-listed in
     // settings because it does not exist until the thread is created. Without a
     // parent fallback the feed is armed for top-level channels ONLY, so every
     // thread went dark for its whole turn — including the "Compacting
     // conversation…" status parsePaneStatus already knows how to read.
-    const streamKeyFor = (chatId: string): boolean => {
-      const parentId = getKnownThreadInfo(chatId)?.parentId;
-      const ids = parentId ? [chatId, parentId] : [chatId];
-      const discordOn = currentSettings.discord.streamChannels ?? [];
-      const telegramOn = currentSettings.telegram.streamChannels ?? [];
-      return ids.some((id) => discordOn.includes(id) || telegramOn.includes(id));
-    };
+    const streamKeyFor = (chatId: string, target: "discord" | "telegram" | "mattermost"): boolean =>
+      streamEnabledFor(currentSettings, chatId, getKnownThreadInfo(chatId)?.parentId, target);
     function disarmFeed(chatId: string): void {
       automaticProgress.disarm(chatId);
       streamWatchers.get(chatId)?.stop();
@@ -1138,9 +1135,9 @@ export async function start(args: string[] = []) {
       void progressRouting.clear(chatId).catch(() => {});
     }
     function armFeed(sessionKey: string, chatId: string): void {
-      if (!streamKeyFor(chatId)) return;
-      if (!supervisor.get(sessionKey)) return;
       const source = latestChatSource(inboxDb, sessionKey, chatId);
+      if (!streamKeyFor(chatId, egressTarget(source))) return;
+      if (!supervisor.get(sessionKey)) return;
       if (egressTarget(source) === "discord") {
         automaticProgress.arm(sessionKey, chatId);
         return;
@@ -1382,7 +1379,7 @@ export async function start(args: string[] = []) {
         // A live activity feed (streamChannels) already shows richer status —
         // don't fight it for the same chat's feed message slot.
         if (automaticProgress.has(chatId) || streamWatchers.has(chatId)) return;
-        if (wt === "discord" && owner === "working" && streamKeyFor(chatId)) {
+        if (wt === "discord" && owner === "working" && streamKeyFor(chatId, wt)) {
           automaticProgress.arm(sk, chatId, "working");
           return;
         }
@@ -1638,7 +1635,7 @@ export async function start(args: string[] = []) {
         const source = latestChatSource(inboxDb, sessionKey, chatId);
         const inTarget = egressTarget(source);
         if (inTarget === "discord" && automaticProgress.retainInbound(
-          sessionKey, chatId, streamKeyFor(chatId), () => progressRouting.resetTarget(chatId),
+          sessionKey, chatId, streamKeyFor(chatId, inTarget), () => progressRouting.resetTarget(chatId),
         )) {
           startTyping(chatId, source, sessionKey);
           return;
@@ -2058,7 +2055,7 @@ export async function start(args: string[] = []) {
       // background journal-tail running against a killed lane.
       for (const w of workflowWatchers.values()) w.stop();
       workflowWatchers.clear();
-      // Stop every live activity-feed watcher (opt-in streamChannels).
+      // Stop every live activity-feed watcher.
       automaticProgress.stop();
       for (const w of streamWatchers.values()) w.stop();
       streamWatchers.clear();
