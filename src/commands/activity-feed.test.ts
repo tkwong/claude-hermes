@@ -451,3 +451,69 @@ test("overlapping attempts do not create duplicate posts and may retry afterward
   await f.feed.status("chat", "newer", "discord", "pending");
   expect([...f.visible.values()]).toEqual(["newer"]);
 });
+
+test("bump reposts a buried card at the bottom: new one first, then the old one is deleted", async () => {
+  const f = fixture();
+  await f.feed.status("chat", "✶ Working… (5s)", "discord");
+  expect(f.calls).toEqual(["post:1"]);
+  expect(await f.feed.bump("chat")).toBe(true);
+  expect(f.calls).toEqual(["post:1", "post:2", "delete:1"]);
+  expect([...f.visible.entries()]).toEqual([["2", "✶ Working… (5s)"]]);
+  // Later updates edit the reposted card, not the deleted one.
+  await f.feed.status("chat", "✶ Working… (9s)", "discord");
+  expect(f.calls.at(-1)).toBe("edit:2");
+});
+
+test("bump with no live card is a no-op", async () => {
+  const f = fixture();
+  expect(await f.feed.bump("chat")).toBe(false);
+  expect(f.calls).toEqual([]);
+});
+
+test("a failed repost keeps the old card and retries on the next update", async () => {
+  const f = fixture();
+  await f.feed.status("chat", "a", "discord");
+  const post = f.transport.post;
+  f.transport.post = async () => {
+    throw new Error("rate limited");
+  };
+  expect(await f.feed.bump("chat")).toBe(false);
+  expect([...f.visible.keys()]).toEqual(["1"]);
+  f.transport.post = post;
+  await f.feed.status("chat", "b", "discord");
+  expect([...f.visible.entries()]).toEqual([["2", "b"]]);
+  expect(f.calls.slice(-2)).toEqual(["post:2", "delete:1"]);
+});
+
+test("a bump that lands during an in-flight edit still reposts once the edit returns", async () => {
+  const f = fixture();
+  await f.feed.status("chat", "a", "discord");
+  let release!: () => void;
+  const edit = f.transport.edit;
+  f.transport.edit = async (chat, id, text) => {
+    await new Promise<void>((done) => {
+      release = done;
+    });
+    return edit(chat, id, text);
+  };
+  const pending = f.feed.status("chat", "b", "discord");
+  await Promise.resolve();
+  const bumped = f.feed.bump("chat"); // in flight → returns false, flag stays set
+  release();
+  await pending;
+  await bumped;
+  expect([...f.visible.entries()]).toEqual([["2", "b"]]);
+});
+
+test("resetTarget on the same chat (new inbound mid-turn) reposts the card at the bottom", async () => {
+  const f = fixture();
+  const routing = activityFeed.createProgressRouting(f.feed, async (_sk, chat, text, publish) =>
+    publish(chat, text)
+  );
+  await routing.progress("lane", "chat", "核對設定");
+  await routing.resetTarget("chat");
+  expect(f.calls).toEqual(["post:1", "post:2", "delete:1"]);
+  await routing.bump("chat");
+  expect(f.calls.slice(-2)).toEqual(["post:3", "delete:2"]);
+  expect([...f.visible.values()]).toEqual(["⏺ 核對設定"]);
+});
