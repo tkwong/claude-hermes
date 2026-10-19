@@ -1,16 +1,17 @@
 type StreamSettings = {
-  discord: { streamChannels?: string[]; streamByDefault?: boolean };
-  telegram: { streamChannels?: string[] };
+  discord: { streamOptOut?: string[] };
+  telegram: { streamOptOut?: string[] };
 };
 
 /**
  * Whether a chat gets the live activity card while its lane works.
  *
- * Discord is on by default: every Discord chat a lane answers is already gated
- * by listenChannels / channelDirectories, and a turn with no card shows only
- * the generic "still active" notice. Telegram stays opt-in — its groups carry
- * third parties and editMessageText is flood-limited. A thread inherits its
- * parent's opt-in, because its id cannot be pre-listed in settings.
+ * On by default for Discord and Telegram: a chat already reached a lane through
+ * its platform's gate, and a turn with no card shows only the generic "still
+ * active" notice. `<platform>.streamOptOut` switches it off for chats whose
+ * members should not see the lane's working text (task names, subagent
+ * descriptions). A thread follows its parent, because its id cannot be
+ * pre-listed in settings. Mattermost has no card.
  */
 export function streamEnabledFor(
   settings: StreamSettings,
@@ -19,8 +20,7 @@ export function streamEnabledFor(
   target: "discord" | "telegram" | "mattermost",
 ): boolean {
   if (target === "mattermost") return false;
-  if (target === "discord" && settings.discord.streamByDefault !== false) return true;
-  const listed = target === "discord" ? settings.discord.streamChannels : settings.telegram.streamChannels;
+  const optOut = (target === "discord" ? settings.discord.streamOptOut : settings.telegram.streamOptOut) ?? [];
   const ids = parentId ? [chatId, parentId] : [chatId];
-  return ids.some((id) => (listed ?? []).includes(id));
+  return !ids.some((id) => optOut.includes(id));
 }

@@ -1120,7 +1120,7 @@ export async function start(args: string[] = []) {
     // #81: read the stream settings LIVE from currentSettings (which reloadSettings
     // keeps updated) so a settings change hot-reloads without a daemon restart —
     // the old `new Set([...])` was snapshotted once at bring-up and went stale.
-    // Discord streams by default (discord.streamByDefault); Telegram is opt-in.
+    // On by default; <platform>.streamOptOut switches a chat off.
     // A THREAD's chatId is the thread id, which can never be pre-listed in
     // settings because it does not exist until the thread is created. Without a
     // parent fallback the feed is armed for top-level channels ONLY, so every
