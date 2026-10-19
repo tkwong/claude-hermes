@@ -208,6 +208,15 @@ describe("loadSettings / reloadSettings", () => {
     expect(defaults.discord.streamChannels).toEqual([]);
   });
 
+  test("discord.streamByDefault defaults to true and only an explicit false turns it off", async () => {
+    await writeSettings(`{ "discord": { "token": "" } }`);
+    expect((await config.reloadSettings()).discord.streamByDefault).toBe(true);
+    await writeSettings(`{ "discord": { "token": "", "streamByDefault": false } }`);
+    expect((await config.reloadSettings()).discord.streamByDefault).toBe(false);
+    await writeSettings(`{ "discord": { "token": "", "streamByDefault": "no" } }`);
+    expect((await config.reloadSettings()).discord.streamByDefault).toBe(true);
+  });
+
   test("preserves discord/telegram streamChannels + listenChannels snowflake precision for unquoted 19-digit ids (#81)", async () => {
     // 19-digit channel ids exceed Number.MAX_SAFE_INTEGER (2^53 ≈ 9.0e15).
     // Unquoted in settings.json, JSON.parse float-mangles them; a plain

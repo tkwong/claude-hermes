@@ -59,7 +59,7 @@ const DEFAULT_SETTINGS: Settings = {
     forwardToDiscord: false,
   },
   telegram: { token: "", allowedUserIds: [], groupDirectories: {}, useBrokerSessions: false, respondToAllGroupMessages: false, groupRespondToAll: {}, streamChannels: [], workingIndicator: true },
-  discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
+  discord: { token: "", allowedUserIds: [], listenChannels: [], streamChannels: [], streamByDefault: true, statusChannelId: "", channelDirectories: {}, useBrokerSessions: false, workingIndicator: true },
   mattermost: { baseUrl: "", token: "", allowedUserIds: [], channelDirectories: {}, teamDirectories: {}, laneTeamIds: [], respondToAllChannelMessages: false, channelRespondToAll: {}, workingIndicator: true },
   security: { level: "moderate", allowedTools: [], disallowedTools: [], bypassPermissions: false },
   stt: { baseUrl: "", model: "", language: "", prompt: "" },
@@ -171,7 +171,8 @@ export interface DiscordConfig {
    */
   userLanes?: Record<string, string[]>;
   listenChannels: string[]; // Channel IDs where bot responds to all messages (no mention needed)
-  streamChannels?: string[]; // Channel IDs that get the opt-in live activity feed (⏳ <tool>)
+  streamChannels?: string[]; // Channel IDs that get the live activity feed when streamByDefault is false
+  streamByDefault?: boolean; // Live activity card on every Discord chat (default true); false = streamChannels only
   statusChannelId?: string; // Channel ID where live job/heartbeat status messages are posted
   channelDirectories?: Record<string, string>; // Channel ID → project working directory (cwd) for that channel's Claude runs
   /**
@@ -855,6 +856,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
         : Array.isArray(raw.discord?.streamChannels)
           ? raw.discord.streamChannels.map(String)
           : [],
+      streamByDefault: raw.discord?.streamByDefault !== false,
       statusChannelId: typeof raw.discord?.statusChannelId === "string"
         ? raw.discord.statusChannelId.trim()
         : "",
