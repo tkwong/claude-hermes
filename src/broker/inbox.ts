@@ -203,6 +203,8 @@ export function openInbox(path?: string): Database {
   // SCHEMA is CREATE TABLE IF NOT EXISTS, so it is a no-op against a DB that
   // already has the table — a column added later never lands without this.
   addColumnIfMissing(db, "inbox", "observed_at", "INTEGER");
+  // Standing watches (2026/10/19): fire on every match, never expire.
+  addColumnIfMissing(db, "subscriptions", "standing", "INTEGER NOT NULL DEFAULT 0");
   return db;
 }
 

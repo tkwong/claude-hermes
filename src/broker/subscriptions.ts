@@ -14,19 +14,24 @@
  *
  * Two properties carry the whole design:
  *
- *   1. ONE-SHOT. A subscription is "wake me when X arrives", not a standing
- *      filter. It fires exactly once and is gone. Recurring duties already have
- *      a mechanism (`schedules`); giving this one two modes buys nothing and
- *      doubles the states a lane can be in.
+ *   1. ONE-SHOT by default. A subscription is "wake me when X arrives": it
+ *      fires exactly once and is gone. The exception is a STANDING watch
+ *      (2026/10/19): a counterparty filter registered once per sender / domain /
+ *      regex that fires on every matching arrival and never expires. It exists
+ *      because a one-shot watch is only registered when a lane EXPECTS a reply,
+ *      so unprompted mail with a deadline (accounts from the accountant) woke
+ *      nobody.
  *
- *   2. EVERY subscription carries a DEADLINE, and it is mandatory. Push
+ *   2. EVERY one-shot subscription carries a DEADLINE, and it is mandatory. Push
  *      delivery can silently fail — watcher down, connection dropped, filter
  *      too narrow, mail from an address nobody predicted. Without a deadline a
  *      lane that cancelled its daily check in favour of a watch would simply go
  *      quiet forever, which is strictly worse than the polling it replaced. On
  *      the deadline the row fires anyway, with a frame that says the watch
  *      expired unseen and to go look manually. Worst case the lane is back to a
- *      single scheduled check; it can never be back to silence.
+ *      single scheduled check; it can never be back to silence. A standing
+ *      watch has no deadline (it is a filter, not a wait): its row stores
+ *      STANDING_DEADLINE_AT and the deadline sweep skips it.
  *
  * Double-fire safety mirrors schedules: the fired message_id is DETERMINISTIC —
  * `watch:<id>:<hitKey>` for a match (hitKey = the source's own event id) and
@@ -40,6 +45,11 @@
 
 import type { Database } from "bun:sqlite";
 import type { InboxMeta, MessageSource } from "./inbox";
+
+/** deadline_at stored on a standing watch — the column is NOT NULL, and the
+ *  sweep excludes standing rows anyway. 9999-12-31, so renderers still get a
+ *  valid date. */
+export const STANDING_DEADLINE_AT = 253_402_300_799_000;
 
 /** discord_msg_id prefix for subscription-fired synthetic inbounds. */
 export const WATCH_MSG_PREFIX = "watch:";
@@ -88,6 +98,9 @@ export interface EmailMatch {
   from?: string;
   subject?: string;
   threadId?: string;
+  /** Case-insensitive regex tested against the raw From / Subject header. */
+  fromRegex?: string;
+  subjectRegex?: string;
 }
 
 export interface SubscriptionRow {
@@ -103,6 +116,7 @@ export interface SubscriptionRow {
   createdAt: number;
   deadlineAt: number;
   firedAt: number | null;
+  standing: boolean;
 }
 
 interface RawSubscriptionRow {
@@ -118,6 +132,7 @@ interface RawSubscriptionRow {
   created_at: number;
   deadline_at: number;
   fired_at: number | null;
+  standing?: number | null;
 }
 
 function toRow(r: RawSubscriptionRow): SubscriptionRow {
@@ -141,6 +156,7 @@ function toRow(r: RawSubscriptionRow): SubscriptionRow {
     createdAt: r.created_at,
     deadlineAt: r.deadline_at,
     firedAt: r.fired_at,
+    standing: r.standing === 1,
   };
 }
 
@@ -160,11 +176,13 @@ export function normaliseEmailMatch(raw: unknown): { match: EmailMatch } | { err
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return { error: "match must be an object" };
   }
-  const known = new Set(["account", "from", "subject", "thread_id", "threadId"]);
+  const known = new Set(["account", "from", "subject", "thread_id", "threadId", "from_regex", "subject_regex"]);
   const out: EmailMatch = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (!known.has(k)) {
-      return { error: `unknown match field "${k}" (expected: account, from, subject, thread_id)` };
+      return {
+        error: `unknown match field "${k}" (expected: account, from, subject, thread_id, from_regex, subject_regex)`,
+      };
     }
     if (v === undefined || v === null) continue;
     if (typeof v !== "string" || !v.trim()) {
@@ -172,15 +190,37 @@ export function normaliseEmailMatch(raw: unknown): { match: EmailMatch } | { err
     }
     if (v.length > 512) return { error: `match field "${k}" is too long (max 512 characters)` };
     const val = v.trim();
-    if (k === "account") out.account = val.toLowerCase();
+    if (k === "from_regex" || k === "subject_regex") {
+      try {
+        new RegExp(val, "i");
+      } catch (e) {
+        return { error: `match field "${k}" is not a valid regex: ${e instanceof Error ? e.message : String(e)}` };
+      }
+      if (k === "from_regex") out.fromRegex = val;
+      else out.subjectRegex = val;
+    } else if (k === "account") out.account = val.toLowerCase();
     else if (k === "from") out.from = val.toLowerCase();
     else if (k === "subject") out.subject = val.toLowerCase();
     else out.threadId = val;
   }
-  if (out.from === undefined && out.subject === undefined && out.threadId === undefined) {
-    return { error: "match needs at least one of: from, subject, thread_id (account alone matches every message)" };
+  if (!hasPredicate(out)) {
+    return {
+      error:
+        "match needs at least one of: from, subject, thread_id, from_regex, subject_regex (account alone matches every message)",
+    };
   }
   return { match: out };
+}
+
+/** At least one field that narrows the match — account alone is a firehose. */
+export function hasPredicate(m: EmailMatch): boolean {
+  return (
+    m.from !== undefined ||
+    m.subject !== undefined ||
+    m.threadId !== undefined ||
+    m.fromRegex !== undefined ||
+    m.subjectRegex !== undefined
+  );
 }
 
 /**
@@ -213,6 +253,8 @@ export interface NewSubscription {
   deadlineAt: number;
   /** Optional idempotency key — see createSubscription. */
   creationKey?: string;
+  /** Fire on every match, never expire (deadlineAt is ignored). */
+  standing?: boolean;
 }
 
 /**
@@ -227,7 +269,17 @@ export function createSubscription(db: Database, s: NewSubscription, now = Date.
     if (typeof key !== "string" || !key.trim() || key.length > 256) {
       throw new Error("creation key must be a nonblank string of at most 256 characters");
     }
-    const payload = JSON.stringify([s.chatId, s.source, s.cwd, s.kind, s.match, s.prompt, s.note ?? null, s.deadlineAt]);
+    const payload = JSON.stringify([
+      s.chatId,
+      s.source,
+      s.cwd,
+      s.kind,
+      s.match,
+      s.prompt,
+      s.note ?? null,
+      s.standing ? STANDING_DEADLINE_AT : s.deadlineAt,
+      ...(s.standing ? ["standing"] : []),
+    ]);
     return db
       .transaction(() => {
         const receipt = db
@@ -257,8 +309,8 @@ export function createSubscription(db: Database, s: NewSubscription, now = Date.
 
   const r = db
     .query(
-      `INSERT INTO subscriptions (session_key, chat_id, source, cwd, kind, match_json, prompt, note, created_at, deadline_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      `INSERT INTO subscriptions (session_key, chat_id, source, cwd, kind, match_json, prompt, note, created_at, deadline_at, standing)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
     )
     .get(
       s.sessionKey,
@@ -270,7 +322,8 @@ export function createSubscription(db: Database, s: NewSubscription, now = Date.
       s.prompt,
       s.note ?? null,
       now,
-      s.deadlineAt,
+      s.standing ? STANDING_DEADLINE_AT : s.deadlineAt,
+      s.standing ? 1 : 0,
     ) as RawSubscriptionRow;
   return toRow(r);
 }
@@ -315,7 +368,7 @@ export function openSubscriptions(db: Database, kind: SubscriptionKind): Subscri
 /** Open watches whose deadline has passed — the fallback sweep's input. */
 export function dueDeadlines(db: Database, now: number): SubscriptionRow[] {
   const rows = db
-    .query(`SELECT * FROM subscriptions WHERE fired_at IS NULL AND deadline_at <= ? ORDER BY id ASC`)
+    .query(`SELECT * FROM subscriptions WHERE fired_at IS NULL AND standing = 0 AND deadline_at <= ? ORDER BY id ASC`)
     .all(now) as RawSubscriptionRow[];
   return rows.map(toRow);
 }
@@ -337,6 +390,8 @@ export function describeMatch(m: EmailMatch): string {
   if (m.from) parts.push(`from~${m.from}`);
   if (m.subject) parts.push(`subject~${m.subject}`);
   if (m.threadId) parts.push(`thread=${m.threadId}`);
+  if (m.fromRegex) parts.push(`from=/${m.fromRegex}/i`);
+  if (m.subjectRegex) parts.push(`subject=/${m.subjectRegex}/i`);
   return parts.join(" ");
 }
 
@@ -352,7 +407,9 @@ export function hitFrame(s: SubscriptionRow, summary: string): string {
     "",
     s.prompt,
     "",
-    "[Event-triggered wake — the thing this lane was waiting for has ARRIVED. Do the work now, then ALWAYS close with exactly ONE final reply via the reply tool; a turn with no reply is never marked answered. This watch is now spent: if you need to keep waiting, register a new one.]",
+    s.standing
+      ? "[Standing-watch wake — new mail from a counterparty this lane watches has ARRIVED. Read it, act on anything it asks (deadlines especially), then ALWAYS close with exactly ONE final reply via the reply tool; a turn with no reply is never marked answered. This watch is still armed and will fire again on the next match.]"
+      : "[Event-triggered wake — the thing this lane was waiting for has ARRIVED. Do the work now, then ALWAYS close with exactly ONE final reply via the reply tool; a turn with no reply is never marked answered. This watch is now spent: if you need to keep waiting, register a new one.]",
   ].join("\n");
 }
 
@@ -414,6 +471,14 @@ export async function fireSubscriptionHit(
   if (!raw) return false;
   const s = toRow(raw);
   if (s.firedAt !== null) return false;
+  if (s.standing) {
+    // Never marked fired: the row stays open for the next match. The
+    // deterministic message_id is the whole de-dup — a re-delivered arrival
+    // lands on the existing inbox row and wakes nobody.
+    const r = await sendInbound(s.sessionKey, hitFrame(s, summary), metaFor(s, `${WATCH_MSG_PREFIX}${id}:${hitKey}`, now));
+    if (r.inserted) log(`[broker] standing watch #${id} fired on ${s.kind} hit for ${s.sessionKey}`);
+    return r.inserted;
+  }
   if (!markFired(db, id, now)) return false;
   try {
     await sendInbound(s.sessionKey, hitFrame(s, summary), metaFor(s, `${WATCH_MSG_PREFIX}${id}:${hitKey}`, now));

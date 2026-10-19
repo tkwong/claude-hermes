@@ -37,7 +37,7 @@ import { createSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import type { InboxMeta } from "./inbox";
-import { type EmailMatch, type SubscriptionRow, fireSubscriptionHit, openSubscriptions } from "./subscriptions";
+import { type EmailMatch, type SubscriptionRow, fireSubscriptionHit, hasPredicate, openSubscriptions } from "./subscriptions";
 
 /** Re-read window behind the watermark — covers clock skew and Gmail's own
  *  indexing lag between receipt and searchability. */
@@ -102,12 +102,24 @@ export function emailMatches(s: SubscriptionRow, e: ArrivedEmail): boolean {
   if (m.from !== undefined && !e.from.toLowerCase().includes(m.from)) return false;
   if (m.subject !== undefined && !e.subject.toLowerCase().includes(m.subject)) return false;
   if (m.threadId !== undefined && e.threadId !== m.threadId) return false;
+  if (m.fromRegex !== undefined && !regexTest(m.fromRegex, e.from)) return false;
+  if (m.subjectRegex !== undefined && !regexTest(m.subjectRegex, e.subject)) return false;
   // Property 3: mail that was already there when the watch was registered is
   // what the lane was looking at, not what it is waiting for.
   if (e.receivedAt < s.createdAt - OVERLAP_MS) return false;
   // At least one real predicate — normaliseEmailMatch already guarantees this,
   // but a hand-edited / unparseable row ({}) must never match every message.
-  return m.from !== undefined || m.subject !== undefined || m.threadId !== undefined;
+  return hasPredicate(m);
+}
+
+/** Case-insensitive regex test. A pattern that no longer compiles (hand-edited
+ *  row) matches nothing — the same rule as an unparseable match. */
+function regexTest(pattern: string, text: string): boolean {
+  try {
+    return new RegExp(pattern, "i").test(text);
+  } catch {
+    return false;
+  }
 }
 
 /** One line for the hit frame: who, what, where. */
@@ -367,7 +379,7 @@ export function createEmailWatcher(
             for (const s of watches) {
               if (s.firedAt !== null || !emailMatches(s, e)) continue;
               const fired = await fireSubscriptionHit(db, sendInbound, s.id, e.id, arrivalSummary(e), now(), log);
-              if (fired) s.firedAt = now();
+              if (fired && !s.standing) s.firedAt = now();
             }
             seenIds.add(e.id);
           }

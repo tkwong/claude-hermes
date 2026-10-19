@@ -378,3 +378,52 @@ test("a disconnect fails the pending watch and clears the capability until the n
     await f.close();
   }
 }, 10000);
+
+// Standing watches (2026/10/19): an older broker would accept the frame, ignore
+// `standing`, and arm a 72h one-shot — so the shim refuses unless the broker
+// advertised the feature.
+test("a standing watch is refused locally when the broker did not advertise it", async () => {
+  const f = await fixture();
+  try {
+    const socket = f.sockets[0];
+    socket.write(frame({ type: "hello_ack", watchVersion: 1 }));
+    await f.barrier(socket);
+    const result = await f.call({ standing: true });
+    expect(result.result.isError).toBe(true);
+    expect(f.text(result)).toContain("standing");
+    await f.barrier(socket);
+    expect(f.watchFrames()).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a standing watch reaches the broker and reports as never-expiring", async () => {
+  const f = await fixture();
+  try {
+    const socket = f.sockets[0];
+    socket.write(frame({ type: "hello_ack", watchVersion: 1, watchFeatures: ["standing", "regex"] }));
+    await f.barrier(socket);
+    const pending = f.call({ standing: true, match: { from_regex: "@vodich\\.com\\.sg" } });
+    const sent = await f.until(() => f.watchFrames()[0]);
+    expect(sent.message.standing).toBe(true);
+    expect(sent.message.match).toEqual({ from_regex: "@vodich\\.com\\.sg" });
+    socket.write(
+      frame({
+        type: "watch_task_ack",
+        rpcId: sent.message.rpcId,
+        ok: true,
+        id: 7,
+        deadlineAt: 253_402_300_799_000,
+        match: "from=/@vodich\\.com\\.sg/i",
+        standing: true,
+      })
+    );
+    const result = await pending;
+    expect(result.result.isError).not.toBe(true);
+    expect(f.text(result)).toContain("standing watch #7");
+    expect(f.text(result)).toContain("never expires");
+  } finally {
+    await f.close();
+  }
+});
