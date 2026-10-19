@@ -47,6 +47,7 @@ function row(over: Partial<SubscriptionRow> = {}): SubscriptionRow {
     createdAt: NOW - 60 * MIN,
     deadlineAt: NOW + 72 * 60 * MIN,
     firedAt: null,
+    standing: false,
     ...over,
   };
 }
@@ -254,6 +255,48 @@ describe("createEmailWatcher", () => {
     expect(sent).toHaveLength(1);
   });
 
+  test("a standing watch wakes the lane on every new matching mail and stays armed", async () => {
+    const w = createSubscription(
+      db,
+      {
+        sessionKey: "lane-A",
+        chatId: "chat-1",
+        source: "discord",
+        cwd: "/tmp/sg",
+        kind: "email",
+        match: { from: "vodich.com.sg" },
+        prompt: "Vodich wrote — act on it",
+        deadlineAt: NOW + 72 * 60 * MIN,
+        standing: true,
+      },
+      NOW - 30 * MIN
+    );
+    const mailbox: FakeMsg[] = [
+      {
+        id: "v1",
+        threadId: "t",
+        from: "jeanne_tan@vodich.com.sg",
+        subject: "Accounts",
+        receivedAt: NOW - 2 * MIN,
+      },
+    ];
+    const g = fakeGmail(mailbox);
+    const tick = watcher(g.fetchFn);
+    await tick();
+    clock = NOW + 10 * MIN;
+    mailbox.push({
+      id: "v2",
+      threadId: "t",
+      from: "vida@vodich.com.sg",
+      subject: "Tax",
+      receivedAt: NOW + 5 * MIN,
+    });
+    await tick();
+    expect(sent.map((x) => x.meta.message_id)).toEqual([`watch:${w.id}:v1`, `watch:${w.id}:v2`]);
+    expect(sent[1].content).toContain("still armed");
+    expect(openSubscriptions(db, "email").map((s) => s.id)).toEqual([w.id]);
+  });
+
   test("the list query asks Gmail for mail after the watch, excluding own sent mail and drafts", async () => {
     watch({ from: "vodich.sg" }, NOW - 30 * MIN);
     const g = fakeGmail([]);
@@ -419,5 +462,29 @@ describe("parseEmailWatcher", () => {
     expect(parseEmailWatcher({ accounts: acc })?.intervalMs).toBe(45_000);
     expect(parseEmailWatcher({ accounts: acc, intervalMs: 45 })?.intervalMs).toBe(45_000);
     expect(parseEmailWatcher({ accounts: acc, intervalMs: 60_000 })?.intervalMs).toBe(60_000);
+  });
+});
+
+describe("emailMatches — regex fields", () => {
+  test("from_regex is a case-insensitive test against the raw From header", () => {
+    expect(
+      emailMatches(
+        row({ match: { fromRegex: "@vodich\\.com\\.sg" } }),
+        mail({ from: "Jeanne <JEANNE_TAN@VODICH.COM.SG>" })
+      )
+    ).toBe(true);
+    expect(
+      emailMatches(row({ match: { fromRegex: "@vodich\\.com\\.sg" } }), mail({ from: "x@vodich.sg" }))
+    ).toBe(false);
+  });
+
+  test("subject_regex combines with the other fields (all must match)", () => {
+    const m = { from: "vodich", subjectRegex: "tax|accounts" };
+    expect(emailMatches(row({ match: m }), mail({ from: "a@vodich.sg", subject: "Tax YA2027" }))).toBe(true);
+    expect(emailMatches(row({ match: m }), mail({ from: "a@vodich.sg", subject: "AGM papers" }))).toBe(false);
+  });
+
+  test("a corrupt stored regex matches nothing rather than throwing", () => {
+    expect(emailMatches(row({ match: { fromRegex: "(" } }), mail())).toBe(false);
   });
 });

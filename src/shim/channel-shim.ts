@@ -362,10 +362,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         "agent/accountant/supplier, a document someone owes you — register the wait HERE rather " +
         "than registering a daily schedule_task to go and re-check. The broker wakes you within " +
         "seconds of the item landing, by injecting `prompt` into this chat as a new message. " +
-        "ONE-SHOT: it fires once and is then spent; if you still need to wait afterwards, " +
-        "register a new one. A `deadline` is ALWAYS set (default 72h, max 90 days) and fires the " +
+        "ONE-SHOT by default: it fires once and is then spent; if you still need to wait afterwards, " +
+        "register a new one. A one-shot `deadline` is ALWAYS set (default 72h, max 90 days) and fires the " +
         "same prompt with an explicit 'nothing arrived' marker — so the worst case is a single " +
-        "late check, never silence. Use schedule_task instead for genuinely recurring duties " +
+        "late check, never silence. STANDING (standing:true): for a counterparty this lane owns " +
+        "(an accountant, a supplier, a client domain), register ONE standing watch per sender / " +
+        "domain / regex — it fires on EVERY matching mail, never expires, and takes no deadline, so " +
+        "unprompted mail (a document with a deadline you did not ask for) still reaches you. " +
+        "Use schedule_task instead for genuinely recurring duties " +
         "(digests, sweeps, 'every hour check X'). Check list_watches first to avoid duplicates; " +
         "cancel with cancel_watch. ALWAYS pass creation_key — a stable descriptive key, reused " +
         "unchanged after a timeout or retry, so the same wait is never registered twice.",
@@ -381,9 +385,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           match: {
             type: "object",
             description:
-              "Which arrivals count. At least one of from / subject / thread_id is required " +
-              "(account alone would match every message). from and subject are " +
-              "case-insensitive substring matches; thread_id is exact.",
+              "Which arrivals count. At least one of from / subject / thread_id / from_regex / " +
+              "subject_regex is required (account alone would match every message). from and " +
+              "subject are case-insensitive substring matches (an address or a domain both work); " +
+              "the *_regex fields are case-insensitive regexes on the raw header; thread_id is exact.",
             properties: {
               account: {
                 type: "string",
@@ -392,6 +397,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
               from: { type: "string", description: "Sender substring, e.g. vodich.com" },
               subject: { type: "string", description: "Subject substring, e.g. AGM" },
               thread_id: { type: "string", description: "Exact provider thread id — the tightest match" },
+              from_regex: { type: "string", description: "Regex on the From header, e.g. @(vodich\\.com\\.sg|vodich\\.sg)" },
+              subject_regex: { type: "string", description: "Regex on the Subject header" },
             },
           },
           prompt: {
@@ -399,7 +406,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description:
               "The task text injected into this chat when it fires — write it as an instruction " +
               "to your future self (it arrives with no other context), and make it correct for " +
-              "BOTH outcomes: the item arrived, or the deadline passed with nothing.",
+              "BOTH outcomes: the item arrived, or the deadline passed with nothing. For a standing " +
+              "watch, write it for ANY mail from that counterparty.",
+          },
+          standing: {
+            type: "boolean",
+            description:
+              "true = fire on every matching mail and never expire (no deadline). Default false (one-shot).",
           },
           deadline: {
             type: "string",
@@ -536,9 +549,23 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       deadline?: string | number;
       note?: string;
       creation_key?: string;
+      standing?: boolean;
     };
     if (!BROKER_MODE) {
       return { isError: true, content: [{ type: "text", text: "watch_task requires broker mode" }] };
+    }
+    const needs: string[] = [];
+    if (a.standing === true) needs.push("standing");
+    if (a.match && typeof a.match === "object" && ("from_regex" in a.match || "subject_regex" in a.match)) {
+      needs.push("regex");
+    }
+    const missing = needs.filter((f) => !watchFeatures.includes(f));
+    if (missing.length > 0) {
+      // An older broker would silently take a standing watch as a 72h one-shot.
+      return {
+        isError: true,
+        content: [{ type: "text", text: `this broker does not support ${missing.join(" / ")} watches yet` }],
+      };
     }
     const prompt = (a.prompt ?? "").trim();
     if (!a.kind || !prompt) {
@@ -563,6 +590,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       deadline: a.deadline,
       note: a.note,
       creation_key: a.creation_key,
+      standing: a.standing === true ? true : undefined,
     });
     if (!ack.ok || ack.id === undefined) {
       return { isError: true, content: [{ type: "text", text: ack.error ?? "watch_task failed" }] };
@@ -571,10 +599,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       content: [
         {
           type: "text",
-          text:
-            `watch #${ack.id} armed (${a.kind}: ${ack.match ?? "?"}) — fires as soon as it arrives, ` +
-            `or at the deadline ${ack.deadlineAt !== undefined ? new Date(ack.deadlineAt).toISOString() : "unknown"} if nothing does. ` +
-            "One-shot: it is spent once it fires. Cancel with cancel_watch.",
+          text: ack.standing
+            ? `standing watch #${ack.id} armed (${a.kind}: ${ack.match ?? "?"}) — fires on every matching ` +
+              "arrival and never expires. Cancel with cancel_watch."
+            : `watch #${ack.id} armed (${a.kind}: ${ack.match ?? "?"}) — fires as soon as it arrives, ` +
+              `or at the deadline ${ack.deadlineAt !== undefined ? new Date(ack.deadlineAt).toISOString() : "unknown"} if nothing does. ` +
+              "One-shot: it is spent once it fires. Cancel with cancel_watch.",
         },
       ],
     };
@@ -1033,6 +1063,7 @@ interface WatchTaskAck {
   id?: number;
   deadlineAt?: number;
   match?: string;
+  standing?: boolean;
   error?: string;
 }
 const pendingWatchTask = new Map<string, (ack: WatchTaskAck) => void>();
@@ -1045,6 +1076,7 @@ interface WatchInfo {
   note: string | null;
   createdAt: number;
   deadlineAt: number;
+  standing?: boolean;
 }
 interface ListWatchesAck {
   ok: boolean;
@@ -1127,7 +1159,8 @@ function renderWatches(watches: WatchInfo[]): string {
     .map((w) => {
       const head = w.prompt.length > 80 ? `${w.prompt.slice(0, 77)}...` : w.prompt;
       const note = w.note ? ` · ${w.note}` : "";
-      return `- #${w.id} ${w.kind} ${w.match} · deadline ${new Date(w.deadlineAt).toISOString()}${note} · "${head}"`;
+      const when = w.standing ? "standing" : `deadline ${new Date(w.deadlineAt).toISOString()}`;
+      return `- #${w.id} ${w.kind} ${w.match} · ${when}${note} · "${head}"`;
     })
     .join("\n");
 }
@@ -1455,6 +1488,8 @@ function rpcCancelSchedule(args: { id: number }): Promise<CancelScheduleAck> {
 }
 
 let watchVersion: unknown;
+/** Optional watch capabilities the broker advertised in hello_ack. */
+let watchFeatures: string[] = [];
 
 function rpcWatchTask(args: {
   kind: string;
@@ -1463,6 +1498,7 @@ function rpcWatchTask(args: {
   deadline?: string | number;
   note?: string;
   creation_key?: string;
+  standing?: boolean;
 }): Promise<WatchTaskAck> {
   // Unlike schedule_task, refuse outright on version skew: an older broker logs
   // watch_task as an unknown frame and never acks, so proceeding would hang the
@@ -1494,6 +1530,7 @@ function rpcWatchTask(args: {
       deadline: args.deadline,
       note: args.note,
       creation_key: args.creation_key,
+      standing: args.standing,
     });
   });
 }
@@ -1544,6 +1581,9 @@ function handleFrame(msg: Record<string, unknown>): void {
       exactCompletionSupported = msg.completionScope === "exact-v1";
       scheduleCreationVersion = msg.scheduleCreationVersion;
       watchVersion = msg.watchVersion;
+      watchFeatures = Array.isArray(msg.watchFeatures)
+        ? msg.watchFeatures.filter((f): f is string => typeof f === "string")
+        : [];
       // Reset backoff ONLY after the broker has VERIFIED our token (hello_ack),
       // not on bare TCP connect. A shim holding a rotated/stale token connects
       // fine but is rejected at hello (socket destroyed); resetting on connect
@@ -1771,6 +1811,7 @@ function handleFrame(msg: Record<string, unknown>): void {
           id: typeof msg.id === "number" ? msg.id : undefined,
           deadlineAt: typeof msg.deadlineAt === "number" ? msg.deadlineAt : undefined,
           match: typeof msg.match === "string" ? msg.match : undefined,
+          standing: msg.standing === true,
           error: typeof msg.error === "string" ? msg.error : undefined,
         });
       }
@@ -1792,6 +1833,7 @@ function handleFrame(msg: Record<string, unknown>): void {
                 note: typeof w.note === "string" ? w.note : null,
                 createdAt: typeof w.createdAt === "number" ? w.createdAt : 0,
                 deadlineAt: typeof w.deadlineAt === "number" ? w.deadlineAt : 0,
+                standing: w.standing === true,
               }))
           : undefined;
         resolve({
@@ -1929,6 +1971,7 @@ function connectBroker(): void {
     exactCompletionSupported = false;
     scheduleCreationVersion = undefined;
     watchVersion = undefined;
+    watchFeatures = [];
     failAllPending("broker socket closed");
     scheduleReconnect();
   });

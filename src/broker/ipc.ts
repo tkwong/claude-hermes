@@ -741,8 +741,11 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       scheduleCreationVersion: 1,
       // Watch support (event subscriptions). Absent on an older broker, which
       // lets the shim fail a watch_task fast instead of hanging on an ack that
-      // is never coming.
+      // is never coming. Stays 1: a shim from before standing watches checks
+      // `watchVersion !== 1`, so bumping it would cut every not-yet-respawned
+      // lane off from watches. New capabilities are advertised beside it.
       watchVersion: 1,
+      watchFeatures: ["standing", "regex"],
     });
     for (const row of rows) {
       deliverRow(conn, sessionKey, row, { replayed: true });
@@ -1486,6 +1489,15 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       fail(matched.error);
       return;
     }
+    if (msg.standing !== undefined && typeof msg.standing !== "boolean") {
+      fail("standing must be true or false");
+      return;
+    }
+    const standing = msg.standing === true;
+    if (standing && msg.deadline !== undefined && msg.deadline !== null) {
+      fail("a standing watch never expires — drop the deadline, or make it one-shot");
+      return;
+    }
     const requested = parseExpiresAt(msg.deadline);
     if (requested === undefined) {
       fail("deadline must be epoch milliseconds or an ISO date string");
@@ -1515,6 +1527,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           note: asString(msg.note),
           deadlineAt: deadline.at,
           creationKey: msg.creation_key as string | undefined,
+          standing,
         },
         now(),
       );
@@ -1526,6 +1539,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         id: row.id,
         deadlineAt: row.deadlineAt,
         match: describeMatch(row.match),
+        standing: row.standing,
       });
     } catch (e) {
       const error = e instanceof Error ? e.message : `watch_task failed: ${String(e)}`;
@@ -1554,6 +1568,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         note: s.note,
         createdAt: s.createdAt,
         deadlineAt: s.deadlineAt,
+        standing: s.standing,
       }));
       safeWrite(c, { type: "list_watches_ack", sessionKey, rpcId, ok: true, watches });
     } catch (e) {
