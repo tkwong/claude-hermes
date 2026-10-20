@@ -67,6 +67,11 @@ test("an idle pane is awaiting an update, never declared complete or working", (
   ).toContain("Idle, reply pending");
 });
 
+test("after the final reply an idle pane is plain idle, with no reply owed", () => {
+  expect(activityFeed.activityFeedText("Last result\n❯ ", false, true)).toBe("閒置 / Idle");
+  expect(activityFeed.activityFeedText("Last result\n❯ ", false, true)).not.toContain("reply pending");
+});
+
 test("automatic captions do not broadcast token-shaped strings", () => {
   const pane = `* Checking ${"A1".repeat(20)}… (deep in thought with high effort)\n❯ `;
   expect(activityFeed.activityFeedText?.(pane)).not.toContain("A1".repeat(20));
@@ -450,9 +455,4 @@ test("overlapping attempts do not create duplicate posts and may retry afterward
   f.transport.post = post;
   await f.feed.status("chat", "newer", "discord", "pending");
   expect([...f.visible.values()]).toEqual(["newer"]);
-});
-
-test("after the final reply an idle pane is plain idle, with no reply owed", () => {
-  expect(activityFeed.activityFeedText("Last result\n❯ ", false, true)).toBe("閒置 / Idle");
-  expect(activityFeed.activityFeedText("Last result\n❯ ", false, true)).not.toContain("reply pending");
 });
