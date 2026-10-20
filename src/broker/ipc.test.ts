@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openInbox, getRowByMsgId, markAnsweredThrough, type InboxMeta } from "./inbox";
 import { createSchedule, listSchedules } from "./schedules";
-import { startBrokerIpc, frame, createFrameDecoder, type BrokerIpc } from "./ipc";
+import { startBrokerIpc, NOT_ALLOWLISTED_ACK, frame, createFrameDecoder, type BrokerIpc } from "./ipc";
 import type { Database } from "bun:sqlite";
 
 interface Recorded {
@@ -900,6 +900,38 @@ describe("broker ipc (fake shim)", () => {
     shim.send({ type: "reply", sessionKey: "hung", rpcId: "h2", chat_id: "chan-A", text: "next" });
     const ack2 = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "h2", 2000);
     expect(ack2.ok).toBe(true);
+
+    shim.close();
+    await ipc2.close().catch(() => {});
+    rmSync(dir2, { recursive: true, force: true });
+  });
+
+  // A cross-chat reply is refused by design; the ack must tell the lane how to
+  // hand the post to the owner lane instead of reading as a dead end.
+  test("an allowlist refusal acks with the hand-off hint", async () => {
+    const dir2 = mkdtempSync(join(tmpdir(), "hermes-ipc-allowlist-"));
+    const sock2 = join(dir2, "broker.sock");
+    const ipc2 = await startBrokerIpc({
+      sockPath: sock2,
+      inboxDb: db,
+      onReply: async () => {
+        throw new Error("brokerReply: chat_id chan-B not allowlisted for session lane (owners workspace:x)");
+      },
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (_sk, t) => t === token,
+    });
+    const shim = new FakeShim(sock2);
+    await shim.hello("lane", token, 1);
+    await shim.waitFor((m) => m.type === "hello_ack");
+
+    shim.send({ type: "reply", sessionKey: "lane", rpcId: "x1", chat_id: "chan-B", text: "hi" });
+    const ack = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "x1", 2000);
+    expect(ack.ok).toBe(false);
+    expect(ack.error).toBe(NOT_ALLOWLISTED_ACK);
+    expect(String(ack.error)).toMatch(/^chat_id not allowlisted/);
+    expect(String(ack.error)).toContain("SendMessage");
+    expect(String(ack.error)).toContain("lane-inject");
 
     shim.close();
     await ipc2.close().catch(() => {});

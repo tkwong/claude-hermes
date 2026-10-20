@@ -490,6 +490,15 @@ function asNumber(v: unknown): number | null {
 // startBrokerIpc — the server.
 // ---------------------------------------------------------------------------
 
+// The lane only ever sees this string, so it has to say the way round. A bare
+// "not allowlisted" reads as "you are cut off" and the lane turns Benjamin into
+// the router (2026/10/20, SG VM horace-admissions). Keep the prefix: egress
+// callers and the shim regex-match /allowlist/i.
+export const NOT_ALLOWLISTED_ACK =
+  "chat_id not allowlisted: this lane may only post to its own chat. To get something posted elsewhere, " +
+  "hand it to the lane that owns that chat and let it post: same machine -> ListAgents + SendMessage; " +
+  'another machine -> `~/.claude/bin/lane-inject <host> <lane> "..."` (see the ask-another-lane skill).';
+
 export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc> {
   const sockPath = opts.sockPath ?? brokerSockPath();
   const pingIntervalMs = opts.pingIntervalMs ?? PING_INTERVAL_MS;
@@ -861,9 +870,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         safeWrite(c, { type: "reply_ack", sessionKey, rpcId, ok: true, id: "sent" });
       } catch (e) {
         const error =
-          e instanceof Error && /allowlist/i.test(e.message)
-            ? "chat_id not allowlisted"
-            : `reply failed: ${String(e)}`;
+          e instanceof Error && /allowlist/i.test(e.message) ? NOT_ALLOWLISTED_ACK : `reply failed: ${String(e)}`;
         logErr(`onReply for ${sessionKey} failed: ${String(e)}`);
         safeWrite(c, { type: "reply_ack", sessionKey, rpcId, ok: false, id: "", error });
       }
