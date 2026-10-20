@@ -47,7 +47,10 @@ function render(content: FeedContent): string {
 }
 
 export function createActivityFeed(forSource: (source: MessageSource) => ActivityFeedTransport) {
-  const messages = new Map<string, { id: string; source: MessageSource; text: string }>();
+  // `buried`: newer messages have landed below the card since it was posted, so an
+  // in-place edit would update a message the user has scrolled past. The next flush
+  // reposts it at the bottom (post the new one first, then delete the old one).
+  const messages = new Map<string, { id: string; source: MessageSource; text: string; buried?: boolean }>();
   const contents = new Map<string, FeedContent>();
   const inFlight = new Set<string>();
   const generations = new Map<string, number>();
@@ -62,14 +65,33 @@ export function createActivityFeed(forSource: (source: MessageSource) => Activit
         const text = render(content);
         const source = content.source;
         const entry = messages.get(chatId);
-        if (entry?.text === text) return true;
+        if (entry?.text === text && !entry.buried) return true;
         const generation = generations.get(chatId) ?? 0;
         const transport = forSource(source);
+        if (entry?.buried) {
+          let id: string;
+          try {
+            id = await transport.post(chatId, text);
+          } catch {
+            return false; // keep the old card (still buried) — the next flush retries
+          }
+          if ((generations.get(chatId) ?? 0) !== generation) {
+            await transport.del(chatId, id).catch(() => {});
+          } else {
+            messages.set(chatId, { id, source, text });
+          }
+          await forSource(entry.source).del(chatId, entry.id).catch(() => {});
+          continue;
+        }
         try {
           if (entry) {
             await transport.edit(chatId, entry.id, text);
             if ((generations.get(chatId) ?? 0) === generation) {
-              messages.set(chatId, { id: entry.id, source, text });
+              // Mutate rather than replace: a bump() that landed during the edit
+              // set `buried` on this same object and must survive it.
+              const current = messages.get(chatId);
+              if (current === entry) entry.text = text;
+              else messages.set(chatId, { id: entry.id, source, text });
             }
           } else {
             const id = await transport.post(chatId, text);
@@ -122,6 +144,14 @@ export function createActivityFeed(forSource: (source: MessageSource) => Activit
     await Promise.all([...chats].map((chatId) => clear(chatId)));
   }
 
+  /** A newer message landed in this chat: move a live card back to the bottom. */
+  async function bump(chatId: string): Promise<boolean> {
+    const entry = messages.get(chatId);
+    if (!entry) return false;
+    entry.buried = true;
+    return flush(chatId);
+  }
+
   async function move(from: string, to: string): Promise<void> {
     if (from === to) return;
     const content = contents.get(from);
@@ -133,7 +163,7 @@ export function createActivityFeed(forSource: (source: MessageSource) => Activit
     await clearing;
   }
 
-  return { status, clear, clearAll, move };
+  return { status, clear, clearAll, move, bump };
 }
 
 export function createProgressRouting(
@@ -184,8 +214,16 @@ export function createProgressRouting(
     const previous = target(chatId);
     generations.set(chatId, (generations.get(chatId) ?? 0) + 1);
     targets.delete(chatId);
+    // Same chat: a new message just landed under the card — repost it at the
+    // bottom instead of editing it in place far up the channel.
+    if (previous === chatId) return feed.bump(chatId).then(() => {});
     return feed.move(previous, chatId);
   }
 
-  return { progress, redirect, clear, target, stop, resetTarget };
+  /** The lane posted a non-final message below the card: keep the card at the bottom. */
+  function bump(chatId: string): Promise<void> {
+    return feed.bump(target(chatId)).then(() => {});
+  }
+
+  return { progress, redirect, clear, target, stop, resetTarget, bump };
 }

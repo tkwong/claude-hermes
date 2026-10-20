@@ -1571,6 +1571,9 @@ export async function start(args: string[] = []) {
             }
           }
         }
+        // A non-final reply just landed BELOW the live activity card; without a
+        // bump the card keeps editing in place up-channel where nobody sees it.
+        if (send && !plan.teardown) void progressRouting.bump(chatId).catch(() => {});
         if (dup !== null) {
           // Same contract as the silent ack: nothing was posted, so nothing goes
           // in the message log or the recall mirror. Leaving the anchor on the
