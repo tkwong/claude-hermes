@@ -177,6 +177,19 @@ describe("channel-shim reply frame (real shim child + real broker)", () => {
     expect(replies).toHaveLength(0);
   });
 
+  test("a reply with no text (e.g. `message` instead of `text`) errors and posts nothing", async () => {
+    const before = replies.length;
+    const res = await request(90, "tools/call", {
+      name: "reply",
+      arguments: { chat_id: "chan-A", message: "the real answer" },
+    });
+    const result = res.result as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("`text`");
+    expect(result.content[0].text).toContain("message");
+    expect(replies).toHaveLength(before);
+  });
+
   test("silent tool result says nothing was posted, so the lane never claims it replied", async () => {
     await ipc.sendInbound(SESSION_KEY, "scheduled check", {
       chat_id: "chan-A",
