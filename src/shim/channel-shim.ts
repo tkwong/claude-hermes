@@ -129,8 +129,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         "Open a NEW Discord thread under the current channel and get its id back. Use this " +
         "to spin up a separate session for a sub-task: the new thread becomes its own " +
         "Claude session (threads => session), so the user can continue that sub-task there " +
-        "in isolation. Pass the parent channel's chat_id from the <channel> frame (must be a " +
-        "top-level channel — Discord has no threads-in-threads). Give the thread a NAME that " +
+        "in isolation. Pass the chat_id from the <channel> frame; if that is itself a thread, " +
+        "the new thread opens as a SIBLING under the same parent channel (Discord has no " +
+        "threads-in-threads). Give the thread a NAME that " +
         "states the sub-task's GOAL — that name is shown to the thread's session as its task. " +
         "To DELEGATE the work, also pass `task` (the full task text): the thread's own " +
         "session then spawns and starts working on it immediately — do NOT post the task " +
@@ -143,7 +144,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           chat_id: {
             type: "string",
-            description: "Parent channel id from meta.chat_id (a channel, not a thread)",
+            description: "chat_id from meta.chat_id (a channel, or a thread ⇒ sibling thread under its parent)",
           },
           name: { type: "string", description: "Thread name (<= 100 chars)" },
           seed_text: {

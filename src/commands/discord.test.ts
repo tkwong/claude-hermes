@@ -575,6 +575,68 @@ describe("brokerCreateThread — #40 triggeredChannels allowlist", () => {
   test("unmapped channel that was never triggered is still rejected", async () => {
     await expect(brokerCreateThread(sessionKey, "99999", "bad-thread")).rejects.toThrow(/not allowlisted/);
   });
+
+  // Sibling threads: a thread lane passing its own chat_id opens the new thread
+  // under the same parent channel instead of hitting Discord's no-nesting rule.
+  function stubThreadApi(posts: string[], getChannel?: Record<string, unknown>) {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.includes("/threads") && method === "POST") {
+        posts.push(url);
+        return new Response(JSON.stringify({ id: "t-sib", name: "sibling" }), { status: 200 });
+      }
+      if (url.includes("/thread-members/@me")) return new Response(null, { status: 204 });
+      if (method === "GET" && getChannel) return new Response(JSON.stringify(getChannel), { status: 200 });
+      if (method === "GET") return new Response("{}", { status: 404 });
+      return new Response(JSON.stringify({ id: "m1" }), { status: 200 });
+    }) as unknown as typeof globalThis.fetch;
+  }
+
+  test("thread lane passing its own thread id gets a sibling under the parent", async () => {
+    registerTriggeredChannel("88800");
+    trackKnownThread("88801", "88800", "first task");
+    const posts: string[] = [];
+    stubThreadApi(posts);
+    const result = await brokerCreateThread(threadKey("discord", "88801"), "88801", "sibling");
+    expect(result.parentId).toBe("88800");
+    expect(posts).toEqual([expect.stringContaining("/channels/88800/threads")]);
+    expect(discord.getKnownThreadInfo("t-sib")?.parentId).toBe("88800");
+  });
+
+  test("thread lane may also pass the parent channel id directly", async () => {
+    registerTriggeredChannel("88800");
+    trackKnownThread("88801", "88800", "first task");
+    const posts: string[] = [];
+    stubThreadApi(posts);
+    const result = await brokerCreateThread(threadKey("discord", "88801"), "88800", "sibling");
+    expect(result.parentId).toBe("88800");
+  });
+
+  test("a thread lane cannot open threads under a different parent", async () => {
+    registerTriggeredChannel("88800");
+    registerTriggeredChannel("99900");
+    trackKnownThread("88801", "88800", "first task");
+    trackKnownThread("99901", "99900", "other task");
+    stubThreadApi([]);
+    await expect(brokerCreateThread(threadKey("discord", "88801"), "99901", "x")).rejects.toThrow(
+      /not owned/
+    );
+  });
+
+  test("unknown thread id is resolved through the API before the allowlist check", async () => {
+    registerTriggeredChannel("77800");
+    const posts: string[] = [];
+    stubThreadApi(posts, { id: "77801", type: 11, parent_id: "77800", name: "fresh" });
+    const result = await brokerCreateThread(threadKey("discord", "77801"), "77801", "sibling");
+    expect(result.parentId).toBe("77800");
+    expect(posts).toEqual([expect.stringContaining("/channels/77800/threads")]);
+  });
+
+  test("a non-thread unmapped channel still fails closed", async () => {
+    stubThreadApi([], { id: "66600", type: 0, parent_id: "cat-1" });
+    await expect(brokerCreateThread(sessionKey, "66600", "x")).rejects.toThrow(/not allowlisted/);
+  });
 });
 
 // #29: brokerReply with files + long caption — overflow text sent as follow-up.
