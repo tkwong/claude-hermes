@@ -738,6 +738,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     // final — it never rides an intermediate frame.
     const silent = a.silent === true;
     const isFinal = silent || a.final !== false;
+    // A reply with no text and no files posts an empty message, yet the broker acks
+    // it "sent" and closes the row — the user hears nothing and nobody notices
+    // (2026/10/20 #infra: the lane passed `message` instead of `text`). Refuse it
+    // here so the lane sees the mistake and resends.
+    if (!silent && !(typeof a.text === "string" && a.text.trim()) && !a.files?.length) {
+      const keys = Object.keys(a ?? {}).join(", ");
+      return { isError: true, content: [{ type: "text", text: `reply needs a non-empty \`text\` (got: ${keys}). Nothing was posted; resend with text.` }] };
+    }
     // The inbound seq this reply answers. Only a FINAL reply carries the seq +
     // `final` flag so the broker marks the row answered exactly once; an
     // intermediate reply carries no seq + final:false so the row stays open and
