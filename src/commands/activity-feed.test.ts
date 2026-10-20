@@ -19,18 +19,16 @@ for (const pane of [
     expect(parsePaneStatus(pane)).toBeNull();
     const displayed = activityFeed.activityFeedText(pane);
     expect(displayed).toContain("令現存 mini/iMac lanes 載入新 MCP");
-    expect(displayed).not.toContain("Progress not observed");
+    expect(displayed).not.toContain("Between steps");
     expect(parsePaneStatus(pane)).toBeNull();
   });
 }
 
 test("still-thinking display keeps anchor, privacy and explicit-wait guards", () => {
   expect(activityFeed.activityFeedText("Output says Working… (still thinking with high effort)")).toContain(
-    "Progress not observed"
+    "Between steps"
   );
-  expect(activityFeed.activityFeedText("· Working… (some arbitrary description)")).toContain(
-    "Progress not observed"
-  );
+  expect(activityFeed.activityFeedText("· Working… (some arbitrary description)")).toContain("Between steps");
   const pane = `· Checking ${"A1".repeat(20)}… (still thinking with high effort)`;
   expect(activityFeed.activityFeedText(pane)).not.toContain("A1".repeat(20));
   expect(activityFeed.activityFeedText(pane)).toContain("Working");
@@ -61,10 +59,10 @@ test("an OpenAI stream drop shows as a retrying blocker, not a generic error", (
 });
 
 test("an idle pane is awaiting an update, never declared complete or working", () => {
-  expect(activityFeed.activityFeedText?.("Last result\n❯ ")).toContain("Progress not observed");
+  expect(activityFeed.activityFeedText?.("Last result\n❯ ")).toContain("Between steps");
   expect(
     activityFeed.activityFeedText?.("Output says Working… (deep in thought with high effort)\n❯ ")
-  ).toContain("Progress not observed");
+  ).toContain("Between steps");
 });
 
 test("automatic captions do not broadcast token-shaped strings", () => {

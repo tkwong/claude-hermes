@@ -22,7 +22,11 @@ export function activityFeedText(pane: string, waitingForUser = false): string {
     }[block.kind];
     return `遇到阻礙 / Blocked: ${reason}`;
   }
-  return "暫未讀到進度 / Progress not observed";
+  // No spinner on screen: the lane sits between two steps (a tool returned, the
+  // next model call has not rendered yet) or has just finished. Say that plainly —
+  // "progress not observed" read as an error (Benjamin 2026/10/20) — without
+  // claiming work or a wait for the user.
+  return "準備緊下一步 / Between steps";
 }
 
 export interface ActivityFeedTransport {

@@ -136,13 +136,13 @@ test("native display never forwards custom titles, subagent descriptions or arbi
   }
 });
 
-test("an unrecognized pane says progress is unavailable, not that the agent is waiting", async () => {
+test("an unrecognized pane says the lane is between steps, not that it errored or waits for you", async () => {
   const f = fixture();
   f.pane("unrecognized render\n❯ ");
   f.automatic.arm(f.entry.sessionKey, "chat");
   try {
     await f.tick();
-    expect(f.visible.at(-1)).toBe("· 暫未讀到進度 / Progress not observed");
+    expect(f.visible.at(-1)).toBe("· 準備緊下一步 / Between steps");
     expect(f.visible.at(-1)).not.toContain("Awaiting next update");
     f.entry.relayPending = { since: 1, promptTail: "PRIVATE_PROMPT" };
     await f.tick();
