@@ -1678,26 +1678,35 @@ export async function brokerCreateThread(
   // split (#40). Only an allowlisted inbound populates triggeredChannels, so
   // this does not widen the attack surface.
   for (const ch of triggeredChannels) mapped.add(ch);
-  if (!mapped.has(parentChatId)) {
+  // Sibling threads: Discord forbids threads-in-threads, so a thread lane that
+  // passes its own chat_id gets a new thread under the SAME parent channel
+  // instead of an error (the lane would otherwise have to ask the user to go
+  // back to the main channel).
+  let parentId = parentChatId;
+  if (!mapped.has(parentId)) {
+    const asThread = knownThreads.get(parentId) ?? (await fetchThreadParent(config.token, parentId));
+    if (asThread) parentId = asThread.parentId;
+  }
+  if (!mapped.has(parentId)) {
     throw new Error(`brokerCreateThread: parent ${parentChatId} not allowlisted (no channelDirectories/listenChannels/triggeredChannels match)`);
   }
-  // A thread is a child of a CHANNEL lane (Discord forbids threads-in-threads),
-  // so the creating session must own the parent channel's workspace lane.
-  const ownerKey = workspaceKey(resolveChannelCwd(parentChatId));
-  if (ownerKey !== sessionKey) {
+  // The creating session must own the parent channel's workspace lane, or be
+  // the lane of a thread that already lives under that parent.
+  const ownerKey = workspaceKey(resolveChannelCwd(parentId));
+  if (ownerKey !== sessionKey && !ownsThreadUnder(sessionKey, parentId)) {
     throw new Error(
-      `brokerCreateThread: parent ${parentChatId} not owned by session ${sessionKey} (owner ${ownerKey})`,
+      `brokerCreateThread: parent ${parentId} not owned by session ${sessionKey} (owner ${ownerKey})`,
     );
   }
   const cleanName = name.replace(/\s+/g, " ").trim().slice(0, 100) || "thread";
   const thread = await discordApi<{ id: string; name: string }>(
     config.token,
     "POST",
-    `/channels/${parentChatId}/threads`,
+    `/channels/${parentId}/threads`,
     { name: cleanName, type: 11 /* PUBLIC_THREAD */, auto_archive_duration: 4320 },
   );
   // Registered WITH its name: the name is the thread lane's task goal (B).
-  trackKnownThread(thread.id, parentChatId, thread.name ?? cleanName);
+  trackKnownThread(thread.id, parentId, thread.name ?? cleanName);
   // Self-created threads get no THREAD_CREATE echo, so the live gateway connection
   // is never subscribed to this thread's MESSAGE_CREATE — explicitly join now, or
   // the user's replies into it would be silently dropped (the "no response in a
@@ -1707,11 +1716,11 @@ export async function brokerCreateThread(
     await sendMessage(config.token, thread.id, seedText);
   }
   console.log(
-    `[Discord] broker thread created: ${thread.id} name="${cleanName}" parent=${parentChatId} (session ${sessionKey})`,
+    `[Discord] broker thread created: ${thread.id} name="${cleanName}" parent=${parentId} (session ${sessionKey})`,
   );
   return {
     threadId: thread.id,
-    parentId: parentChatId,
+    parentId,
     // Delegate-to-thread (threads-as-tasks A): the NEW thread lane's identity,
     // so the broker can inject a `task` as its first inbound through the normal
     // sendInbound path. Derivations match the live inbound path exactly —
@@ -1722,6 +1731,35 @@ export async function brokerCreateThread(
     threadCwd: resolveChannelCwd(thread.id),
     threadName: thread.name ?? cleanName,
   };
+}
+
+/** True when `sessionKey` is the lane of a known thread whose parent is `parentId`. */
+function ownsThreadUnder(sessionKey: string, parentId: string): boolean {
+  for (const [threadId, info] of knownThreads) {
+    if (info.parentId === parentId && threadKey("discord", threadId) === sessionKey) return true;
+  }
+  return false;
+}
+
+/**
+ * Parent channel of a thread this daemon has not seen yet (e.g. right after a
+ * restart, before the reconcile sweep). Returns null for a non-thread or on any
+ * API error, so the caller's allowlist check fails closed.
+ */
+async function fetchThreadParent(token: string, channelId: string): Promise<{ parentId: string } | null> {
+  try {
+    const ch = await discordApi<{ type?: number; parent_id?: string | null; name?: string }>(
+      token,
+      "GET",
+      `/channels/${channelId}`,
+    );
+    // 10/11/12 = announcement / public / private thread.
+    if (!ch.parent_id || ![10, 11, 12].includes(ch.type ?? -1)) return null;
+    trackKnownThread(channelId, ch.parent_id, ch.name);
+    return { parentId: ch.parent_id };
+  } catch {
+    return null;
+  }
 }
 
 // --- Reaction directive extraction (same as telegram.ts) ---
