@@ -59,7 +59,11 @@ export function createAutomaticProgress(opts: {
         const event = tools.read();
         const pane = opts.supervisor.capturePane(sessionKey);
         const status = pane === null ? "暫時未能讀取進度 / Progress unavailable"
-          : activityFeedText(pane, Boolean(opts.supervisor.get(sessionKey)?.relayPending));
+          : activityFeedText(
+            pane,
+            Boolean(opts.supervisor.get(sessionKey)?.relayPending),
+            watchers.get(chatId)?.mode === "working",
+          );
         const safeStatus = nativeStatus(status, pane ?? "");
         const verb = /^✶ (.+?)… \(/.exec(status)?.[1];
         const statusLine = verb && (verb === "Compacting conversation" || SPINNER_VERBS.has(verb))
