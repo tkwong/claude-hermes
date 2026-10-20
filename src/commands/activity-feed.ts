@@ -1,7 +1,7 @@
 import type { MessageSource } from "../broker/inbox";
 import { paneUpstreamBlock, parsePaneStatus, truncateSurrogateSafe } from "../broker/transcript-activity";
 
-export function activityFeedText(pane: string, waitingForUser = false): string {
+export function activityFeedText(pane: string, waitingForUser = false, afterReply = false): string {
   if (waitingForUser) return "等緊你回應 / Waiting for you";
   const displayPane = pane.replaceAll("／", "/");
   const native = parsePaneStatus(displayPane);
@@ -22,11 +22,11 @@ export function activityFeedText(pane: string, waitingForUser = false): string {
     }[block.kind];
     return `遇到阻礙 / Blocked: ${reason}`;
   }
-  // No spinner on screen: the lane sits between two steps (a tool returned, the
-  // next model call has not rendered yet) or has just finished. Say that plainly —
-  // "progress not observed" read as an error (Benjamin 2026/10/20) — without
-  // claiming work or a wait for the user.
-  return "準備緊下一步 / Between steps";
+  // No spinner on screen = Claude Code is idle at its prompt: no model call and no
+  // foreground tool. Mid-turn that usually means a background task (Bash, Monitor,
+  // subagent) has not reported back yet; after the final reply it means done.
+  // "Progress not observed" read as an error (Benjamin 2026/10/20), so name the state.
+  return afterReply ? "閒置 / Idle" : "閒置，未覆 / Idle, reply pending";
 }
 
 export interface ActivityFeedTransport {
