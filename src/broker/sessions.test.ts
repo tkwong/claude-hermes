@@ -8,8 +8,20 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import {
   argv0Summary,
@@ -586,20 +598,19 @@ describe("session supervisor (stubbed spawn)", () => {
     // #60: lanes must never auto-update at spawn (the 2026-07-03 boot stall) —
     // the pane env gets DISABLE_AUTOUPDATER via tmux -e.
     expect(args).toContain("DISABLE_AUTOUPDATER=1");
-    // HERMES_* MUST be injected via tmux `-e` so the pane (not just the tmux
-    // client) inherits them — otherwise the shim falls back to POC mode.
+    // Routing metadata stays on the session; secrets use the private handoff.
     expect(args).toContain("-e");
     expect(args.some((a) => a.startsWith("HERMES_BROKER_SOCK=") && a.includes("broker.sock"))).toBe(true);
     expect(args).toContain("HERMES_SESSION_KEY=workspace:abc123");
-    expect(args.some((a) => a.startsWith("HERMES_TOKEN="))).toBe(true);
+    expect(args.some((a) => a.startsWith("HERMES_TOKEN="))).toBe(false);
     // First spawn (no transcript on disk for /tmp/projA) → --session-id with the
     // lane's deterministic uuid, so a later respawn can --resume it.
     expect(joined).toContain("--session-id");
     expect(joined).toContain(sessionUuidFor("workspace:abc123"));
-    // The spawn env still carries them too (belt-and-suspenders for a cold server).
+    // A newly created tmux server must not retain a lane's secret environment.
     expect(newSession?.env?.HERMES_SESSION_KEY).toBe("workspace:abc123");
     expect(newSession?.env?.HERMES_BROKER_SOCK).toContain("broker.sock");
-    expect(typeof newSession?.env?.HERMES_TOKEN).toBe("string");
+    expect(Object.hasOwn(newSession?.env ?? {}, "HERMES_TOKEN")).toBe(false);
     await sup.shutdown();
   });
 
@@ -5234,21 +5245,258 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
-  test("laneApi: spawn injects the cliproxy env via tmux -e AND the spawn env", async () => {
-    // 2026-07-20 cliproxy flip: lanes route through an Anthropic-compatible
-    // proxy via env injected at spawn; the token is keychain-read, never argv/file.
+  test("laneApi: secrets never enter tmux argv or the shared server's inherited environment", async () => {
     const { sup, calls } = makeSup({
       laneApi: { baseUrl: "https://cp.test", keychainService: "svc-x" },
-      readKeychainSecret: (svc) => (svc === "svc-x" ? "tok-abc" : null),
+      readKeychainSecret: (svc) => (svc === "svc-x" ? "fake-api-token" : null),
     });
     await sup.ensureSession("workspace:la", "/tmp/p");
     const ns = calls.find((c) => c.args[0] === "new-session");
-    expect(ns?.args).toContain("ANTHROPIC_BASE_URL=https://cp.test");
-    expect(ns?.args).toContain("ANTHROPIC_AUTH_TOKEN=tok-abc");
-    expect(ns?.args).toContain("ANTHROPIC_API_KEY=tok-abc");
-    expect(ns?.env?.ANTHROPIC_BASE_URL).toBe("https://cp.test");
-    expect(ns?.env?.ANTHROPIC_AUTH_TOKEN).toBe("tok-abc");
+    expect(ns).toBeDefined();
+    const joined = (ns?.args ?? []).join(" ");
+    expect(joined.includes("fake-api-token")).toBe(false);
+    expect(joined.includes(sup.get("workspace:la")!.token)).toBe(false);
+    for (const name of ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "HERMES_TOKEN"]) {
+      expect(Object.hasOwn(ns?.env ?? {}, name)).toBe(false);
+    }
+    expect(joined).toContain("lane-env.sh");
     await sup.shutdown();
+  });
+
+  test("laneApi: handoff files are private and removed after a successful hello", async () => {
+    const { sup } = makeSup({
+      laneApi: { baseUrl: "https://cp.test", keychainService: "fake" },
+      readKeychainSecret: () => "fake-api-token",
+    });
+    await sup.ensureSession("workspace:private-env", "/tmp/p");
+    const root = join(dir, "lane-env");
+    expect(existsSync(root)).toBe(true);
+    const folders = readdirSync(root);
+    expect(folders).toHaveLength(1);
+    const folder = join(root, folders[0]);
+    expect(statSync(root).mode & 0o777).toBe(0o700);
+    expect(statSync(folder).mode & 0o777).toBe(0o700);
+    expect(statSync(join(folder, "env")).mode & 0o777).toBe(0o600);
+    sup.markPong("workspace:private-env");
+    expect(readdirSync(root)).toHaveLength(0);
+    await sup.shutdown();
+  });
+
+  test("laneApi: the real launcher preserves literal secrets and unlinks before exec", async () => {
+    const root = join(dir, "lane-env");
+    const marker = join(dir, "must-not-exist");
+    const token = `fake'\n$(touch ${marker}); \"quoted\"`;
+    const cli = join(dir, "fake cli");
+    writeFileSync(
+      cli,
+      `#!/usr/bin/env bun\nimport {createHash} from 'node:crypto';\nimport {readdirSync} from 'node:fs';\nconst names=['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','HERMES_TOKEN'];\nconst hashes=Object.fromEntries(names.map(n=>[n,createHash('sha256').update(process.env[n]??'').digest('hex')]));\nconsole.log(JSON.stringify({hashes,leftovers:readdirSync(${JSON.stringify(root)}).length}));\n`,
+      { mode: 0o755 }
+    );
+    const { sup, calls } = makeSup({
+      claudeBin: cli,
+      laneApi: { baseUrl: "https://cp.test", keychainService: "fake" },
+      readKeychainSecret: () => token,
+    });
+    await sup.ensureSession("workspace:literal-env", dir);
+    expect(existsSync(root)).toBe(true);
+    const ns = calls.find((call) => call.args[0] === "new-session")!;
+    const result = Bun.spawnSync(["/bin/sh", "-c", ns.args.at(-1)!], { cwd: dir, env: ns.env });
+    expect(result.exitCode).toBe(0);
+    const output = JSON.parse(result.stdout.toString());
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+    expect(output.hashes.ANTHROPIC_API_KEY).toBe(hash(token));
+    expect(output.hashes.ANTHROPIC_AUTH_TOKEN).toBe(hash(token));
+    expect(output.hashes.HERMES_TOKEN).toBe(hash(sup.get("workspace:literal-env")!.token));
+    expect(output.leftovers).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    expect(ns.args.join(" ").includes(token)).toBe(false);
+    await sup.shutdown();
+  });
+
+  test("laneApi: an insecure handoff directory refuses spawn instead of using inline secrets", async () => {
+    const root = join(dir, "lane-env");
+    mkdirSync(root);
+    chmodSync(root, 0o755);
+    const { sup, calls } = makeSup({
+      laneApi: { baseUrl: "https://cp.test", keychainService: "fake" },
+      readKeychainSecret: () => "fake-api-token",
+    });
+    await sup.ensureSession("workspace:bad-mode", "/tmp/p");
+    expect(calls.filter((call) => call.args[0] === "new-session")).toHaveLength(0);
+    expect(sup.get("workspace:bad-mode")?.state).toBe("backoff");
+    expect(readdirSync(root)).toHaveLength(0);
+    await sup.shutdown();
+  });
+
+  test("laneApi: an occupied handoff path is neither overwritten nor bypassed", async () => {
+    const root = join(dir, "lane-env");
+    writeFileSync(root, "occupied");
+    const { sup, calls } = makeSup({
+      laneApi: { baseUrl: "https://cp.test", keychainService: "fake" },
+      readKeychainSecret: () => "fake-api-token",
+    });
+    await sup.ensureSession("workspace:blocked-env", "/tmp/p");
+    expect(calls.filter((call) => call.args[0] === "new-session")).toHaveLength(0);
+    expect(readFileSync(root, "utf8")).toBe("occupied");
+    await sup.shutdown();
+  });
+
+  test("laneApi: tmux failure cleans its handoff before entering backoff", async () => {
+    const { sup, calls } = makeSup({ failNewSession: () => true });
+    await sup.ensureSession("workspace:launch-failed", "/tmp/p");
+    expect(sup.get("workspace:launch-failed")?.state).toBe("backoff");
+    expect(readdirSync(join(dir, "lane-env"))).toHaveLength(0);
+    expect(calls.filter((call) => call.args[0] === "new-session")).toHaveLength(1);
+    await sup.shutdown();
+  });
+
+  test("laneApi: a thrown tmux failure also cleans its handoff", async () => {
+    const { sup } = makeSup({
+      spawn: (_bin, args) => {
+        if (args[0] === "new-session") throw new Error("fake spawn failure");
+        return { status: 1, stdout: "", stderr: "no session" };
+      },
+    });
+    await sup.ensureSession("workspace:launch-threw", "/tmp/p");
+    expect(sup.get("workspace:launch-threw")?.state).toBe("backoff");
+    expect(readdirSync(join(dir, "lane-env"))).toHaveLength(0);
+    await sup.shutdown();
+  });
+
+  test.skipIf(process.getuid?.() === 0)(
+    "laneApi: a recoverable cleanup failure remains retryable at shutdown",
+    async () => {
+      const root = join(dir, "lane-env");
+      let folder = "";
+      const { sup } = makeSup({
+        spawn: (_bin, args) => {
+          if (args[0] === "new-session") {
+            folder = join(root, readdirSync(root)[0]);
+            chmodSync(folder, 0o500);
+          }
+          return { status: 1, stdout: "", stderr: "fixture refused" };
+        },
+      });
+      try {
+        await sup.ensureSession("workspace:cleanup-retry", "/tmp/p");
+        expect(existsSync(join(folder, "env"))).toBe(true);
+        chmodSync(folder, 0o700);
+        await sup.shutdown();
+        expect(existsSync(join(folder, "env"))).toBe(false);
+      } finally {
+        if (folder && existsSync(folder)) chmodSync(folder, 0o700);
+        await sup.shutdown();
+      }
+    }
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    "laneApi: failed cleanup blocks replacement rather than losing its old record",
+    async () => {
+      let clock = 9_000_000;
+      let attempts = 0;
+      let folder = "";
+      const root = join(dir, "lane-env");
+      const { sup } = makeSup({
+        now: () => clock,
+        spawn: (_bin, args) => {
+          if (args[0] === "new-session") {
+            attempts++;
+            if (attempts === 1) {
+              folder = join(root, readdirSync(root)[0]);
+              chmodSync(folder, 0o500);
+              return { status: 1, stdout: "", stderr: "fixture refused" };
+            }
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return { status: 1, stdout: "", stderr: "no session" };
+        },
+      });
+      try {
+        await sup.ensureSession("workspace:cleanup-blocked", "/tmp/p");
+        clock += 1000;
+        await sup.ensureSession("workspace:cleanup-blocked", "/tmp/p");
+        expect(attempts).toBe(1);
+        expect(readdirSync(root)).toHaveLength(1);
+        chmodSync(folder, 0o700);
+        clock += 1000;
+        await sup.ensureSession("workspace:cleanup-blocked", "/tmp/p");
+        expect(attempts).toBe(2);
+        expect(existsSync(folder)).toBe(false);
+      } finally {
+        if (folder && existsSync(folder)) chmodSync(folder, 0o700);
+        await sup.shutdown();
+      }
+    }
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    "laneApi: shutdown drains failed handoffs even after their registry entry was reaped",
+    async () => {
+      let clock = 9_000_000;
+      let folder = "";
+      const root = join(dir, "lane-env");
+      const { spawn } = makeSpawn();
+      const { sup } = makeSup({
+        now: () => clock,
+        idleReapMs: 1000,
+        transcriptMtimeMs: () => null,
+        spawn: (bin, args, opts) => {
+          const result = spawn(bin, args, opts);
+          if (args[0] === "new-session") {
+            folder = join(root, readdirSync(root)[0]);
+            chmodSync(folder, 0o500);
+          }
+          return result;
+        },
+      });
+      try {
+        await sup.ensureSession("workspace:cleanup-reaped", "/tmp/p");
+        sup.markPong("workspace:cleanup-reaped");
+        clock += 2000;
+        await sup.sweep();
+        expect(sup.get("workspace:cleanup-reaped")).toBeUndefined();
+        chmodSync(folder, 0o700);
+        await sup.shutdown();
+        expect(existsSync(join(folder, "env"))).toBe(false);
+      } finally {
+        if (folder && existsSync(folder)) chmodSync(folder, 0o700);
+        await sup.shutdown();
+      }
+    }
+  );
+
+  test("laneApi: shutdown removes every unconsumed handoff owned by this supervisor", async () => {
+    const { sup } = makeSup();
+    await sup.ensureSession("workspace:pending-one", "/tmp/p1");
+    await sup.ensureSession("workspace:pending-two", "/tmp/p2");
+    const root = join(dir, "lane-env");
+    expect(readdirSync(root)).toHaveLength(2);
+    await sup.shutdown();
+    expect(readdirSync(root)).toHaveLength(0);
+  });
+
+  test("laneApi: stale cleanup removes only private handoffs whose owner is dead", async () => {
+    const child = Bun.spawn(["/bin/sh", "-c", "exit 0"], { stdout: "ignore", stderr: "ignore" });
+    await child.exited;
+    const root = join(dir, "lane-env");
+    mkdirSync(root, { mode: 0o700 });
+    const stale = join(root, `handoff-${child.pid}-stale1`);
+    const live = join(root, `handoff-${process.pid}-alive1`);
+    const unknown = join(root, `handoff-${child.pid}-extra1`);
+    for (const folder of [stale, live, unknown]) {
+      mkdirSync(folder, { mode: 0o700 });
+      writeFileSync(join(folder, "env"), "export HERMES_TOKEN='fake-leftover'\n", { mode: 0o600 });
+    }
+    writeFileSync(join(unknown, "keep.txt"), "not our file");
+    const { sup } = makeSup();
+    await sup.ensureSession("workspace:stale-env", "/tmp/p");
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(join(live, "env"))).toBe(true);
+    expect(existsSync(join(unknown, "env"))).toBe(true);
+    expect(readFileSync(join(unknown, "keep.txt"), "utf8")).toBe("not our file");
+    await sup.shutdown();
+    expect(existsSync(join(live, "env"))).toBe(true);
   });
 
   test("laneApi absent → no ANTHROPIC vars in the tmux -e args", async () => {
@@ -5257,6 +5505,31 @@ describe("session supervisor (stubbed spawn)", () => {
     const ns = calls.find((c) => c.args[0] === "new-session");
     expect((ns?.args ?? []).join(" ")).not.toContain("ANTHROPIC");
     await sup.shutdown();
+  });
+
+  test("laneApi absent preserves deliberately inherited credentials only inside the pane", async () => {
+    const names = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"];
+    for (const name of names) expect(Object.hasOwn(process.env, name)).toBe(false);
+    const cli = join(dir, "fake inherited cli");
+    writeFileSync(
+      cli,
+      `#!/usr/bin/env bun\nconsole.log(JSON.stringify(['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL'].map(name=>process.env[name]==='fake-parent-value')));\n`,
+      { mode: 0o755 }
+    );
+    const { sup, calls } = makeSup({ claudeBin: cli });
+    try {
+      for (const name of names) process.env[name] = "fake-parent-value";
+      await sup.ensureSession("workspace:parent-env", dir);
+      const call = calls.find((entry) => entry.args[0] === "new-session")!;
+      const child = Bun.spawnSync(["/bin/sh", "-c", call.args.at(-1)!], { cwd: dir, env: call.env });
+      expect(child.exitCode).toBe(0);
+      expect(JSON.parse(child.stdout.toString())).toEqual([true, true, true]);
+      for (const name of names) expect(Object.hasOwn(call.env ?? {}, name)).toBe(false);
+      expect(call.args.join(" ").includes("fake-parent-value")).toBe(false);
+    } finally {
+      for (const name of names) delete process.env[name];
+      await sup.shutdown();
+    }
   });
 
   test("laneApi: keychain read failure → OAuth fallback spawn + ONE alert total", async () => {
