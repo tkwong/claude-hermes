@@ -255,6 +255,47 @@ describe("tier commands — /model and /effort", () => {
     expect(isModelChoice(CLEAR_VALUE)).toBe(false); // handled by the sentinel path, not as a model
   });
 
+  test("dynamic provider choices reach /model without changing /effort or the shared defaults", () => {
+    const providerChoices = [
+      ...MODEL_CHOICES.map((choice) => ({ name: choice.name, value: choice.value })),
+      { name: "Claude direct: Opus", value: "claude:opus" },
+      { name: "kimi: k3.1-pro → kimi-k3.1-pro", value: "kimi:k3.1-pro" },
+    ];
+    const dynamic = buildSlashCommandList([], providerChoices);
+    const modelValues = dynamic
+      .find((cmd) => cmd.name === "model")!
+      .options![0]!.choices!.map((choice) => choice.value);
+    expect(modelValues).toEqual([
+      ...MODEL_CHOICES.map((choice) => choice.value),
+      "claude:opus",
+      "kimi:k3.1-pro",
+      CLEAR_VALUE,
+    ]);
+    expect(modelValues.length).toBeLessThanOrEqual(DISCORD_CHOICE_LIMIT);
+    const effortValues = dynamic
+      .find((cmd) => cmd.name === "effort")!
+      .options![0]!.choices!.map((choice) => choice.value);
+    expect(effortValues).toEqual([...EFFORT_LEVELS, CLEAR_VALUE]);
+
+    const defaults = buildSlashCommandList([])
+      .find((cmd) => cmd.name === "model")!
+      .options![0]!.choices!.map((choice) => choice.value);
+    expect(defaults).toEqual([...MODEL_CHOICES.map((choice) => choice.value), CLEAR_VALUE]);
+  });
+
+  test("24 settable provider routes plus default fit Discord's choice limit", () => {
+    const choices = Array.from({ length: 24 }, (_, index) => ({
+      name: `route ${index}`,
+      value: `provider:model-${index}`,
+    }));
+    const model = buildSlashCommandList([], choices).find((cmd) => cmd.name === "model")!;
+    expect(model.options![0]!.choices!).toHaveLength(25);
+    expect(model.options![0]!.choices![24]).toEqual({
+      name: "Default — clear the override (use the daemon setting)",
+      value: CLEAR_VALUE,
+    });
+  });
+
   test("the other hardcoded commands stay option-free", () => {
     for (const cmd of buildSlashCommandList([])) {
       if (cmd.name === "model" || cmd.name === "effort") continue;

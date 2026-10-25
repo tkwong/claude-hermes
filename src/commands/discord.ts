@@ -1,5 +1,5 @@
 import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession, type DiscordRunContext } from "../runner";
-import { getSettings, loadSettings } from "../config";
+import { getSettings, loadSettings, type Settings } from "../config";
 import { resetSession, peekSession } from "../sessions";
 import { listThreadSessions, removeThreadSession, peekThreadSession } from "../sessionManager";
 import { readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -26,7 +26,6 @@ import {
 import {
   CLEAR_VALUE,
   isEffortLevel,
-  isModelChoice,
   type LaneEffort,
   readLaneOverride,
   setLaneOverride,
@@ -34,6 +33,7 @@ import {
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
 import { resolveMappedModel, resolvePlanModel } from "../broker/lane-fallback";
+import { isLaneModelChoice, laneModelChoices, resolveLaneRoute } from "../broker/lane-providers";
 import type { SessionEntry, SessionSupervisor } from "../broker/sessions";
 
 // --- Discord API constants ---
@@ -2079,7 +2079,7 @@ async function registerSlashCommands(token: string): Promise<void> {
   // Discovery failures must never block boot — fall back to the hardcoded
   // baseline by passing an empty skill list.
   const skills = await discoverSkills().catch(() => [] as never[]);
-  const commands = buildSlashCommandList(skills);
+  const commands = buildSlashCommandList(skills, laneModelChoices(getSettings().laneProviders));
 
   await discordApi(
     token,
@@ -2756,15 +2756,21 @@ export const COMMAND_NOTICES = {
     model: string,
     effort: string,
     backend?: string,
-    lane?: Pick<SessionEntry, "state" | "launchModel" | "fallbackPlan"> | null,
+    lane?: Pick<SessionEntry, "state" | "launchModel" | "launchProvider" | "fallbackPlan"> | null,
+    configuredProvider?: string,
   ) => {
     const active = lane?.state === "live" && lane.launchModel
       ? resolvePlanModel(lane.launchModel, lane.fallbackPlan)
       : undefined;
+    const activeProvider = lane?.state === "live" && lane.launchProvider
+      ? `${lane.launchProvider} (last spawn)`
+      : `unavailable${lane ? ` (${lane.state})` : " (no active lane)"}`;
     return [
       `🎛️ 呢個 channel 條 lane \`${cwd}\` / this channel's lane`,
       `• model: ${model}`,
+      ...(configuredProvider ? [`• configured provider: ${configuredProvider} (next lane spawn)`] : []),
       ...(backend ? [`• configured backend: ${backend} (next lane spawn)`] : []),
+      ...(lane !== undefined && (configuredProvider || lane?.launchProvider) ? [`• active provider: ${activeProvider}`] : []),
       ...(lane !== undefined ? [
         `• active backend: ${active ? `${active} (last spawn)` : `unavailable${lane ? ` (${lane.state})` : " (no active lane)"}`}`,
       ] : []),
@@ -2794,6 +2800,30 @@ function describeLaneTier(override: string | undefined, global: string | undefin
   if (override) return `\`${override}\` (channel override)`;
   if (global) return `\`${global}\` (daemon default)`;
   return "_claude default_";
+}
+
+export function describeLaneModelRoute(
+  value: string,
+  settings: Pick<Settings, "laneApi" | "laneProviders" | "modelMapping">,
+): { provider?: string; backend: string } {
+  try {
+    const route = resolveLaneRoute(value, settings);
+    return { provider: route.provider, backend: route.wireModel || "default" };
+  } catch {
+    return { backend: "unavailable (invalid route)" };
+  }
+}
+
+export function formatBrokerLaneStatus(
+  lane: Pick<SessionEntry, "sessionKey" | "state" | "lastPongAt" | "failures" | "requestedModel" | "launchModel" | "requestedProvider" | "launchProvider" | "fallbackPlan">,
+  now = Date.now(),
+): string {
+  const age = Math.round((now - lane.lastPongAt) / 1000);
+  const backend = lane.launchModel ? resolvePlanModel(lane.launchModel, lane.fallbackPlan) : undefined;
+  const model = backend ? `; model: ${lane.requestedModel || "default"} → ${backend}` : "";
+  const configuredProvider = lane.requestedProvider ? `; configured provider: ${lane.requestedProvider}` : "";
+  const activeProvider = lane.launchProvider ? `; active provider: ${lane.launchProvider}` : "";
+  return `  \`${lane.sessionKey.slice(0, 20)}\` → **${lane.state}** (pong ${age}s ago, failures: ${lane.failures}${configuredProvider}${activeProvider}${model})`;
 }
 
 async function handleInteractionCreate(token: string, interaction: DiscordInteraction): Promise<void> {
@@ -2920,13 +2950,15 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         const lane = brokerSupervisor && config.useBrokerSessions
           ? brokerSupervisor.get(sessionKey) ?? null
           : undefined;
+        const configuredRoute = describeLaneModelRoute(current?.model ?? globalSettings.model, globalSettings);
         await respondToInteraction(interaction, {
           content: COMMAND_NOTICES.laneTierReport(
             tierCwd,
             describeLaneTier(current?.model, globalSettings.model),
             describeLaneTier(current?.effort, globalSettings.effort),
-            resolveMappedModel(current?.model ?? globalSettings.model, globalSettings.modelMapping) || "default",
+            configuredRoute.backend,
             lane,
+            configuredRoute.provider,
           ),
         });
         return;
@@ -2936,7 +2968,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
       // enforces choices client-side, but an interaction can be forged/replayed,
       // and a junk value here would spawn a lane `claude` rejects outright.
       const clearing = value === CLEAR_VALUE;
-      const valid = field === "model" ? isModelChoice(value) : isEffortLevel(value);
+      const valid = field === "model" ? isLaneModelChoice(value, globalSettings.laneProviders) : isEffortLevel(value);
       if (!clearing && !valid) {
         await respondToInteraction(interaction, {
           content: COMMAND_NOTICES.laneTierBadValue(field, value),
@@ -2983,7 +3015,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
               recycled,
             )
           : COMMAND_NOTICES.laneTierSet(field, value, recycled,
-              field === "model" ? resolveMappedModel(value, globalSettings.modelMapping) : undefined),
+              field === "model" ? resolveLaneRoute(value, globalSettings).wireModel : undefined),
       });
       return;
     }
@@ -3054,10 +3086,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         if (lanes.length > 0) {
           lines.push("", `**Broker Lanes:** ${lanes.length}`);
           for (const lane of lanes.slice(0, 8)) {
-            const age = Math.round((Date.now() - lane.lastPongAt) / 1000);
-            const backend = lane.launchModel ? resolvePlanModel(lane.launchModel, lane.fallbackPlan) : undefined;
-            const model = backend ? `; model: ${lane.requestedModel || "default"} → ${backend}` : "";
-            lines.push(`  \`${lane.sessionKey.slice(0, 20)}\` → **${lane.state}** (pong ${age}s ago, failures: ${lane.failures}${model})`);
+            lines.push(formatBrokerLaneStatus(lane));
           }
           if (lanes.length > 8) {
             lines.push(`  ... and ${lanes.length - 8} more`);
