@@ -67,6 +67,7 @@ import { cleanupStaleLaneEnvs, createLaneEnvHandoff, LANE_ENV_NAMES, type LaneEn
  */
 const PROTOCOL_LOOKBACK_MS = 60_000;
 import { isNativeModelId, type LaneFallbackPlan, planLaneFallback, resolveMappedModel, resolvePlanModel } from "./lane-fallback";
+import { resolveLaneRoute, type LaneProviderMap, type LaneRoute } from "./lane-providers";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -164,6 +165,8 @@ export interface SessionEntry {
   fallbackPlan?: LaneFallbackPlan;
   launchModel?: string;
   requestedModel?: string;
+  requestedProvider?: string;
+  launchProvider?: string;
   /**
    * model_cooldown hop (2026-09-23), and the auth_unavailable hop off Claude
    * (2026-09-26). Keyed by the owed row, like `upstreamHold`.
@@ -486,6 +489,7 @@ export interface SessionSupervisorOptions {
   workingMinGapMs?: number;
   /** 每次 spawn 讀 keychain，經短命 private handoff 交畀 pane；讀唔到仍沿用 OAuth fallback。 */
   laneApi?: { baseUrl: string; keychainService: string };
+  laneProviders?: LaneProviderMap | (() => LaneProviderMap | undefined);
   /** Injectable keychain reader (tests). Default shells out to
    *  `security find-generic-password -w`. Null/empty = read failed. */
   readKeychainSecret?: (service: string) => string | null;
@@ -1674,10 +1678,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   let prevPongExpected = 0;
   let firstPongGraceUntil = 0;
   let firstPongGraceArmed = true;
-  // One-shot flag: the laneApi keychain-read-failure alert fires once per daemon
-  // lifetime, not once per spawn (a broken keychain would otherwise spam every
-  // respawn while lanes run happily on the OAuth fallback).
-  let laneApiAlerted = false;
+  // Keychain failures alert once per provider; named providers must never
+  // silently fall back to a different endpoint or OAuth.
+  const providerAlerts = new Set<string>();
   // Deadline of the post-wake reconnect window opened by the last suspend gap. While
   // now() < suspendGraceUntil the sweep skips the wedge recycle (lanes are mid-reconnect),
   // but the real lastPongAt is left UNTOUCHED so a genuinely dead lane is still caught the
@@ -2043,28 +2046,55 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    * success (best-effort), or undefined.
    */
   function tmuxSpawnLane(entry: SessionEntry): { ok: boolean; pid?: number; stderr: string } {
-    // cliproxy routing (2026-07-20): resolve the proxy token at spawn time so a
-    // rotated keychain value is picked up on the next natural respawn. Both
-    // AUTH_TOKEN and API_KEY are set to the same value (mirrors the known-good
-    // zshrc/mini-fleet shape — cliproxy accepts either header).
+    const override = laneOverrideFor(entry.cwd);
+    const spawnModel = override?.model ? normalizeModel(override.model) : laneModel;
+    const spawnEffort = override?.effort?.trim() || laneEffort;
+    const modelMapping = currentModelMapping();
+    let route: LaneRoute;
+    try {
+      route = resolveLaneRoute(spawnModel, {
+        laneApi,
+        laneProviders: currentLaneProviders(),
+        modelMapping,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        stderr: `lane provider route rejected: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
     let apiEnv: Record<string, string> | null = null;
-    if (laneApi) {
-      const apiTok = readKeychainSecret(laneApi.keychainService);
+    if (route.api) {
+      const apiTok = readKeychainSecret(route.api.keychainService);
       if (apiTok) {
         apiEnv = {
-          ANTHROPIC_BASE_URL: laneApi.baseUrl,
+          ANTHROPIC_BASE_URL: route.api.baseUrl,
           ANTHROPIC_AUTH_TOKEN: apiTok,
           ANTHROPIC_API_KEY: apiTok,
         };
-      } else if (!laneApiAlerted) {
-        laneApiAlerted = true;
+      } else if (route.explicit) {
+        if (!providerAlerts.has(route.provider)) {
+          providerAlerts.add(route.provider);
+          log(`lane provider ${route.provider}: keychain credential unavailable; refusing OAuth fallback`);
+          try {
+            onAlert?.(
+              entry.sessionKey,
+              `lane provider ${route.provider} credential unavailable — refusing to fall back to another provider`,
+            );
+          } catch {
+            /* an alert callback must never block a spawn */
+          }
+        }
+        return { ok: false, stderr: `lane provider ${route.provider} credential unavailable` };
+      } else if (!providerAlerts.has(route.provider)) {
+        providerAlerts.add(route.provider);
         log(
-          `laneApi: keychain service "${laneApi.keychainService}" unreadable — lanes falling back to direct OAuth`,
+          `laneApi: keychain service "${route.api.keychainService}" unreadable — lanes falling back to direct OAuth`,
         );
         try {
           onAlert?.(
             entry.sessionKey,
-            `laneApi keychain read failed (${laneApi.keychainService}) — lanes running on direct-OAuth fallback`,
+            `laneApi keychain read failed (${route.api.keychainService}) — lanes running on direct-OAuth fallback`,
           );
         } catch {
           /* an alert callback must never block a spawn */
@@ -2112,21 +2142,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // rendered as plain text, after which the model imitates it and stops actually
     // calling reply/progress). "default" also keeps capture-pane scrape-safe (no
     // alternate-screen buffer). 2026-06-24 wedge fix.
-    // Per-cwd /model + /effort override, read fresh on every spawn so a recycle
-    // is enough to apply it (no daemon restart). Field-by-field: overriding the
-    // model must not silently drop the configured effort. A throwing/absent
-    // resolver falls back to the global values — never block a spawn on it.
-    const override = laneOverrideFor(entry.cwd);
-    const spawnModel = override?.model ? normalizeModel(override.model) : laneModel;
-    const spawnEffort = override?.effort?.trim() || laneEffort;
+    // Per-cwd route and effort were resolved before credential lookup so an
+    // invalid explicit provider can never fall through to the default endpoint.
     // Lane-level model fallback. Claude Code's own `fallbackModel` chain fires on
     // an overloaded/unavailable primary, which is the ONE recovery path that keeps
     // working when Anthropic is down org-wide — hermes's upstream-block handling
     // can only hold the lane. It has to be resolved here, after spawnModel, because
     // reaching a non-Anthropic model needs a decoy id that must not collide with
     // what this lane actually runs on. See src/broker/lane-fallback.ts.
-    const modelMapping = currentModelMapping();
-    const fallbackPlan = planLaneFallback(laneFallbackChain, spawnModel, undefined, modelMapping);
+    const fallbackPlan = route.explicit
+      ? planLaneFallback(undefined, route.wireModel)
+      : planLaneFallback(laneFallbackChain, spawnModel, undefined, modelMapping);
     if (fallbackPlan.skipped.length > 0) {
       log(
         `lane fallback: no decoy left for ${fallbackPlan.skipped.join(", ")} in ${entry.cwd} — ` +
@@ -2145,12 +2171,15 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     ) {
       entry.modelHop = undefined;
     }
-    const launchModel = entry.modelHop?.model ?? fallbackPlan.primaryModel ?? resolveMappedModel(spawnModel, modelMapping);
+    const launchModel = entry.modelHop?.model ?? fallbackPlan.primaryModel ??
+      (route.explicit ? route.wireModel : resolveMappedModel(spawnModel, modelMapping));
     entry.fallbackPlan = fallbackPlan;
     entry.launchModel = launchModel;
-    entry.requestedModel = spawnModel;
-    if (modelMapping || fallbackPlan.primaryModel) {
-      log(`lane ${entry.sessionKey} model: ${spawnModel || "default"} → ${resolvePlanModel(launchModel, fallbackPlan)}`);
+    entry.requestedModel = route.model;
+    entry.requestedProvider = route.provider;
+    entry.launchProvider = route.provider;
+    if (route.explicit || modelMapping || fallbackPlan.primaryModel) {
+      log(`lane ${entry.sessionKey} provider ${route.provider} model: ${route.model || "default"} → ${resolvePlanModel(launchModel, fallbackPlan)}`);
     }
     if (entry.modelHop) {
       log(
@@ -2258,9 +2287,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
     // 新 tmux server 會保存 client env；secret 只交畀 pane。
     const privateEnv: Record<string, string> = {};
-    const oauthFallback = !!laneApi && apiEnv === null;
+    const stripAmbientProviderEnv =
+      (route.explicit && route.provider === "claude") ||
+      (!route.explicit && route.api !== undefined && apiEnv === null);
     for (const name of LANE_ENV_NAMES) {
-      if (typeof childEnv[name] === "string" && (name === "HERMES_TOKEN" || !oauthFallback)) privateEnv[name] = childEnv[name];
+      if (typeof childEnv[name] === "string" && (name === "HERMES_TOKEN" || !stripAmbientProviderEnv)) privateEnv[name] = childEnv[name];
       delete childEnv[name];
     }
     if (!releaseLaneEnv(entry.tmuxName)) {
@@ -2994,6 +3025,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return typeof opts.modelMapping === "function" ? opts.modelMapping() : opts.modelMapping;
   }
 
+  function currentLaneProviders(): LaneProviderMap | undefined {
+    return typeof opts.laneProviders === "function" ? opts.laneProviders() : opts.laneProviders;
+  }
+
   function laneOverrideFor(cwd: string): { model?: string; effort?: string } | undefined {
     try {
       return laneOverridesFor?.(cwd);
@@ -3015,7 +3050,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    */
   function sweepHopReturn(entry: SessionEntry, pending: Promise<void>[]): void {
     const hop = entry.modelHop;
-    if (!hop || entry.state !== "live" || !canaryProbe || hopReturnProbeMs <= 0 || shuttingDown) return;
+    if (!hop || entry.state !== "live" || entry.launchProvider !== "laneApi" || !canaryProbe || hopReturnProbeMs <= 0 || shuttingDown) return;
     if (entry.hopReturn?.inFlight) return;
     if (oldestUnansweredAt?.(entry.sessionKey) != null) return;
     const quietSince = Math.max(entry.lastActivityAt, laneTranscriptMtime(entry) ?? 0);
@@ -3023,7 +3058,18 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (entry.hopReturn && now() - entry.hopReturn.lastAt < hopReturnProbeMs) return;
     const override = laneOverrideFor(entry.cwd);
     const requested = override?.model ? normalizeModel(override.model) : laneModel;
-    const own = resolveMappedModel(requested, currentModelMapping());
+    let requestedRoute: LaneRoute;
+    try {
+      requestedRoute = resolveLaneRoute(requested, {
+        laneApi,
+        laneProviders: currentLaneProviders(),
+        modelMapping: currentModelMapping(),
+      });
+    } catch {
+      return;
+    }
+    if (requestedRoute.provider !== "laneApi" || requestedRoute.explicit) return;
+    const own = requestedRoute.wireModel;
     const current = resolvePlanModel(hop.model, entry.fallbackPlan);
     if (!own || own.toLowerCase() === current.toLowerCase()) return;
     const sk = entry.sessionKey;
@@ -3306,8 +3352,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (rung.step === "held" || rung.inFlight === true) return undefined;
     // A host without laneApi still gets rung 1 — a fresh session needs no probe —
     // but has no canary to tell "this row" from "upstream", so it stops here.
-    if (!canaryProbe) {
-      ladderGiveUp(entry, owedAt, owedS, "a fresh session did not help either, and no canary is wired (laneApi unset)");
+    if (!canaryProbe || entry.launchProvider !== "laneApi") {
+      const reason = !canaryProbe
+        ? "a fresh session did not help either, and no canary is wired (laneApi unset)"
+        : "a fresh session did not help either, and no laneApi canary is allowed for an explicit provider route";
+      ladderGiveUp(entry, owedAt, owedS, reason);
       return undefined;
     }
     // "reset" (the fresh session did not help either) or "canary" (a probe that
@@ -3351,9 +3400,15 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         return "unavailable";
       }
     };
+    const providerAtStart = entry.launchProvider;
     // The probes take seconds; by the time one returns the lane may be gone, the
     // broker stopping, or the row answered — act on none of those.
     const gone = (): boolean => {
+      if (entry.launchProvider !== providerAtStart) {
+        entry.ladder = undefined;
+        log(`sweep: lane ${sk} recovery ladder: provider changed while the canary ran; discarding stale verdict`);
+        return true;
+      }
       if (registry.get(sk) !== entry || shuttingDown || entry.ladder?.owedAt !== owedAt) return true;
       if (oldestUnansweredAt?.(sk) === owedAt) return false;
       entry.ladder = undefined;

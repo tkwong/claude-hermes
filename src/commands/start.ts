@@ -1198,6 +1198,7 @@ export async function start(args: string[] = []) {
       // proxy when settings.laneApi is present (token keychain-read at spawn).
       // Spawn-time config — flipping needs a daemon restart, like model/effort.
       laneApi: currentSettings.laneApi,
+      laneProviders: () => getSettings().laneProviders,
       // Context-floor item 1: cwd -> "spawn this lane with --strict-mcp-config".
       // Opt-in one cwd at a time; default {} leaves every lane exactly as it is.
       strictMcpConfig: currentSettings.strictMcpConfig,

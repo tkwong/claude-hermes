@@ -148,7 +148,14 @@ describe("resolveLaneRoute", () => {
 
   test("unknown and malformed explicit routes throw", () => {
     const laneProviders = parseLaneProviders({ kimi: kimiProfile() });
-    for (const value of ["openai:gpt", "kimi:missing", ":opus", "kimi:", "kimi:k3.1-pro:extra", "claude:gpt-6.1-sol"]) {
+    for (const value of [
+      "openai:gpt",
+      "kimi:missing",
+      ":opus",
+      "kimi:",
+      "kimi:k3.1-pro:extra",
+      "claude:gpt-6.1-sol",
+    ]) {
       expect(() => resolveLaneRoute(value, { laneProviders })).toThrow();
     }
   });
