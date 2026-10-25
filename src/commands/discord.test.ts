@@ -1554,6 +1554,14 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(line).toContain("active provider: kimi");
     expect(line).toContain("model: k3.1-pro → kimi-k3.1-pro");
 
+    const backingOff = formatBrokerLaneStatus(
+      { ...lane, state: "backoff", requestedProvider: "kimi", launchProvider: "laneApi" },
+      4_000
+    );
+    expect(backingOff).toContain("configured provider: kimi");
+    expect(backingOff).toContain("active provider: unavailable (backoff)");
+    expect(backingOff).not.toContain("active provider: laneApi");
+
     const legacy = formatBrokerLaneStatus(
       { ...lane, requestedProvider: undefined, launchProvider: undefined },
       4_000

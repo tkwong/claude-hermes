@@ -2822,7 +2822,9 @@ export function formatBrokerLaneStatus(
   const backend = lane.launchModel ? resolvePlanModel(lane.launchModel, lane.fallbackPlan) : undefined;
   const model = backend ? `; model: ${lane.requestedModel || "default"} → ${backend}` : "";
   const configuredProvider = lane.requestedProvider ? `; configured provider: ${lane.requestedProvider}` : "";
-  const activeProvider = lane.launchProvider ? `; active provider: ${lane.launchProvider}` : "";
+  const activeProvider = lane.launchProvider
+    ? `; active provider: ${lane.state === "live" ? lane.launchProvider : `unavailable (${lane.state})`}`
+    : "";
   return `  \`${lane.sessionKey.slice(0, 20)}\` → **${lane.state}** (pong ${age}s ago, failures: ${lane.failures}${configuredProvider}${activeProvider}${model})`;
 }
 

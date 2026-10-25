@@ -2051,13 +2051,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const spawnEffort = override?.effort?.trim() || laneEffort;
     const modelMapping = currentModelMapping();
     let route: LaneRoute;
+    entry.requestedModel = spawnModel;
     try {
       route = resolveLaneRoute(spawnModel, {
         laneApi,
         laneProviders: currentLaneProviders(),
         modelMapping,
       });
+      entry.requestedModel = route.model;
+      entry.requestedProvider = route.provider;
     } catch (error) {
+      entry.requestedProvider = "invalid";
       return {
         ok: false,
         stderr: `lane provider route rejected: ${error instanceof Error ? error.message : String(error)}`,
@@ -2175,8 +2179,6 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       (route.explicit ? route.wireModel : resolveMappedModel(spawnModel, modelMapping));
     entry.fallbackPlan = fallbackPlan;
     entry.launchModel = launchModel;
-    entry.requestedModel = route.model;
-    entry.requestedProvider = route.provider;
     entry.launchProvider = route.provider;
     if (route.explicit || modelMapping || fallbackPlan.primaryModel) {
       log(`lane ${entry.sessionKey} provider ${route.provider} model: ${route.model || "default"} → ${resolvePlanModel(launchModel, fallbackPlan)}`);
@@ -3073,6 +3075,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const current = resolvePlanModel(hop.model, entry.fallbackPlan);
     if (!own || own.toLowerCase() === current.toLowerCase()) return;
     const sk = entry.sessionKey;
+    const requestedProviderAtStart = entry.requestedProvider;
+    const requestedModelAtStart = entry.requestedModel;
     entry.hopReturn = { lastAt: now(), inFlight: true };
     pending.push(
       (async () => {
@@ -3084,7 +3088,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         }
         if (entry.hopReturn) entry.hopReturn.inFlight = false;
         // The probe takes seconds: act only if nothing moved underneath it.
-        if (registry.get(sk) !== entry || shuttingDown || entry.modelHop !== hop) return;
+        if (
+          registry.get(sk) !== entry ||
+          shuttingDown ||
+          entry.modelHop !== hop ||
+          entry.requestedProvider !== requestedProviderAtStart ||
+          entry.requestedModel !== requestedModelAtStart
+        ) return;
         if (oldestUnansweredAt?.(sk) != null) return;
         if (verdict !== "ok") {
           log(`sweep: lane ${sk} still on ${hop.model} (model hop); canary on ${own}: ${verdict}`);
@@ -3400,11 +3410,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         return "unavailable";
       }
     };
-    const providerAtStart = entry.launchProvider;
+    const launchProviderAtStart = entry.launchProvider;
+    const requestedProviderAtStart = entry.requestedProvider;
+    const requestedModelAtStart = entry.requestedModel;
     // The probes take seconds; by the time one returns the lane may be gone, the
     // broker stopping, or the row answered — act on none of those.
     const gone = (): boolean => {
-      if (entry.launchProvider !== providerAtStart) {
+      if (
+        entry.launchProvider !== launchProviderAtStart ||
+        entry.requestedProvider !== requestedProviderAtStart ||
+        entry.requestedModel !== requestedModelAtStart
+      ) {
         entry.ladder = undefined;
         log(`sweep: lane ${sk} recovery ladder: provider changed while the canary ran; discarding stale verdict`);
         return true;
