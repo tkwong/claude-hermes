@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isLaneAllowedForUser } from "./user-lanes";
 
 // config.ts now resolves its filesystem paths lazily via `src/paths.ts` helpers,
 // so we only need to chdir before the first call (not before module load). We
@@ -722,39 +723,104 @@ describe("userLanes (per-user lane ACL)", () => {
     expect(Object.keys(s.discord.userLanes ?? {})).toEqual(["1539832651886895105"]);
   });
 
-  test("(spec 5) a non-array value is dropped, not coerced — that user stays unscoped", async () => {
-    // Coercing "/a" into ["/a"] would invent a scope nobody wrote. Dropping it
-    // leaves the user exactly as they were before the typo.
-    await writeSettings(
-      `{"telegram": {"userLanes": {"777": "/Users/b/Projects/kt-fund-2026", "888": ["/ok"]}}}`
-    );
-    expect((await config.reloadSettings()).telegram.userLanes).toEqual({ "888": ["/ok"] });
-  });
+  for (const surface of ["discord", "telegram", "mattermost"] as const) {
+    describe(surface, () => {
+      test.each([
+        ["null", null],
+        ["false", false],
+        ["number", 0],
+        ["string", "everyone"],
+        ["empty string", ""],
+        ["array", ["/a"]],
+        ["empty array", []],
+      ])("rejects an explicit invalid map: %s", async (_label, userLanes) => {
+        await writeSettings(JSON.stringify({ [surface]: { userLanes } }));
+        await expect(config.reloadSettings()).rejects.toThrow(`${surface}.userLanes`);
+      });
 
-  test("non-string elements inside a good array are dropped individually", async () => {
-    await writeSettings(`{"telegram": {"userLanes": {"777": ["/a", 1, null, {"p": "/b"}, "  /c  "]}}}`);
-    expect((await config.reloadSettings()).telegram.userLanes).toEqual({ "777": ["/a", "/c"] });
-  });
+      test.each([
+        ["non-array", "/a"],
+        ["null entry", null],
+        ["object entry", { path: "/a" }],
+        ["mixed number", ["/a", 1]],
+        ["mixed null", ["/a", null]],
+        ["mixed object", ["/a", { path: "/b" }]],
+        ["blank path", [""]],
+        ["whitespace path", ["/a", " \t "]],
+      ])("rejects an invalid scope without dropping the user: %s", async (_label, paths) => {
+        await writeSettings(JSON.stringify({ [surface]: { userLanes: { "777": paths, "888": ["/ok"] } } }));
+        await expect(config.reloadSettings()).rejects.toThrow(`${surface}.userLanes`);
+      });
 
-  test("(spec 6) an empty array SURVIVES parsing — it is a deliberate lockout", async () => {
-    // If parsing dropped it as "empty", the entry would vanish and the user would
-    // fall back to unscoped — turning a total lockout into total access.
-    await writeSettings(`{"telegram": {"userLanes": {"777": []}}}`);
-    expect((await config.reloadSettings()).telegram.userLanes).toEqual({ "777": [] });
-  });
+      test("absent and empty maps preserve genuinely unscoped users", async () => {
+        for (const raw of [{}, { userLanes: {} }]) {
+          await writeSettings(JSON.stringify({ [surface]: raw }));
+          const acl = (await config.reloadSettings())[surface]?.userLanes;
+          expect(isLaneAllowedForUser("777", "/anywhere", acl)).toBe(true);
+        }
+      });
 
-  test("a userLanes that is not an object at all falls back to undefined, no throw", async () => {
-    await writeSettings(`{"telegram": {"userLanes": "everyone"}, "discord": {"userLanes": ["/a"]}}`);
-    const s = await config.reloadSettings();
-    expect(s.telegram.userLanes).toBeUndefined();
-    expect(s.discord.userLanes).toBeUndefined();
-  });
+      test("valid scopes, explicit lockout and unaffected users keep their permissions", async () => {
+        await writeSettings(
+          JSON.stringify({
+            [surface]: {
+              userLanes: { "777": [" /a/ ", "/c"], "888": [], "999": ["/ok"] },
+            },
+          })
+        );
+        const acl = (await config.reloadSettings())[surface]?.userLanes;
+        expect(acl).toEqual({ "777": ["/a/", "/c"], "888": [], "999": ["/ok"] });
+        expect(isLaneAllowedForUser("777", "/a", acl)).toBe(true);
+        expect(isLaneAllowedForUser("777", "/private", acl)).toBe(false);
+        expect(isLaneAllowedForUser("888", "/a", acl)).toBe(false);
+        expect(isLaneAllowedForUser("999", "/ok", acl)).toBe(true);
+        expect(isLaneAllowedForUser("999", "/private", acl)).toBe(false);
+        expect(isLaneAllowedForUser("1000", "/anywhere", acl)).toBe(true);
+      });
 
-  test("a map whose every entry is malformed collapses to undefined, not {}", async () => {
-    // {} and undefined behave identically in the predicate, but undefined is the
-    // honest "nothing usable was configured" and is what the hot-reload log counts.
-    await writeSettings(`{"telegram": {"userLanes": {"777": "nope", "888": 5}}}`);
-    expect((await config.reloadSettings()).telegram.userLanes).toBeUndefined();
+      test("a rejected reload leaves the entire last-known-good settings in force", async () => {
+        await writeSettings(
+          JSON.stringify({
+            model: "original",
+            [surface]: {
+              userLanes: { "777": ["/a"], "888": ["/ok"] },
+            },
+          })
+        );
+        const before = await config.reloadSettings();
+        await writeSettings(
+          JSON.stringify({
+            model: "not-applied",
+            [surface]: {
+              userLanes: { "777": "invalid", "888": ["/private"] },
+            },
+          })
+        );
+        await expect(config.reloadSettings()).rejects.toThrow(`${surface}.userLanes`);
+        expect(config.getSettings()).toBe(before);
+        expect(await config.loadSettings()).toBe(before);
+        expect(isLaneAllowedForUser("777", "/private", config.getSettings()[surface]?.userLanes)).toBe(false);
+        expect(isLaneAllowedForUser("888", "/ok", config.getSettings()[surface]?.userLanes)).toBe(true);
+        expect(isLaneAllowedForUser("888", "/private", config.getSettings()[surface]?.userLanes)).toBe(false);
+        await writeSettings(JSON.stringify({ [surface]: { userLanes: { "777": [] } } }));
+        const repaired = await config.reloadSettings();
+        expect(isLaneAllowedForUser("777", "/a", repaired[surface]?.userLanes)).toBe(false);
+      });
+
+      test("cold loading invalid ACLs does not install permissive defaults", async () => {
+        config.resetSettingsCacheForTest();
+        await writeSettings(JSON.stringify({ [surface]: { userLanes: null } }));
+        await expect(config.loadSettings()).rejects.toThrow(`${surface}.userLanes`);
+        expect(() => config.getSettings()).toThrow("Settings not loaded");
+      });
+    });
+  }
+
+  test("explicit prototype-named entries survive as own entries instead of becoming absent", async () => {
+    await writeSettings('{"telegram":{"userLanes":{"__proto__":["/only"]}}}');
+    const acl = (await config.reloadSettings()).telegram.userLanes;
+    expect(Object.hasOwn(acl ?? {}, "__proto__")).toBe(true);
+    expect(isLaneAllowedForUser("__proto__", "/private", acl)).toBe(false);
   });
 });
 
