@@ -36,6 +36,8 @@ import {
   threadTaskFrameLine,
   trackKnownThread,
   discordLaneAcl,
+  describeLaneModelRoute,
+  formatBrokerLaneStatus,
 } from "./discord";
 
 // Task 8: makeStatusPoster — edit-in-place, debounced, clears on reply
@@ -1479,6 +1481,92 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(report).toContain("configured backend: gpt-6-astra");
     expect(report).toContain("active backend: gpt-6.1-sol (last spawn)");
     expect(report).toContain("next lane spawn");
+  });
+
+  test("model report separates configured provider from the last-spawn provider", () => {
+    const report = COMMAND_NOTICES.laneTierReport(
+      "/tmp/p",
+      "`kimi:k3.1-pro`",
+      "`high`",
+      "kimi-k3.1-pro",
+      {
+        state: "live",
+        launchModel: "claude-sonnet-4-6[1m]",
+        launchProvider: "laneApi",
+        fallbackPlan: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, skipped: [] },
+      },
+      "kimi"
+    );
+    expect(report).toContain("configured provider: kimi (next lane spawn)");
+    expect(report).toContain("active provider: laneApi (last spawn)");
+    expect(report).toContain("configured backend: kimi-k3.1-pro");
+    expect(report).toContain("active backend: gpt-6.1-sol (last spawn)");
+  });
+
+  test("model report marks active provider unavailable without a live lane", () => {
+    const report = COMMAND_NOTICES.laneTierReport(
+      "/tmp/p",
+      "`kimi:k3.1-pro`",
+      "`high`",
+      "kimi-k3.1-pro",
+      null,
+      "kimi"
+    );
+    expect(report).toContain("active provider: unavailable (no active lane)");
+    expect(report).not.toContain("active provider: kimi");
+  });
+
+  test("invalid persisted routes render unavailable instead of throwing", () => {
+    const settings = {
+      laneProviders: {
+        kimi: {
+          baseUrl: "https://kimi.example.test",
+          keychainService: "kimi-keychain",
+          models: { "k3.1-pro": "kimi-k3.1-pro" },
+        },
+      },
+    };
+    expect(describeLaneModelRoute("kimi:k3.1-pro", settings)).toEqual({
+      provider: "kimi",
+      backend: "kimi-k3.1-pro",
+    });
+    expect(() => describeLaneModelRoute("removed:old-model", settings)).not.toThrow();
+    expect(describeLaneModelRoute("removed:old-model", settings)).toEqual({
+      backend: "unavailable (invalid route)",
+    });
+  });
+
+  test("broker status includes provider metadata only when the lane has it", () => {
+    const lane = {
+      sessionKey: "workspace:abcdef1234567890",
+      state: "live" as const,
+      lastPongAt: 1_000,
+      failures: 0,
+      requestedModel: "k3.1-pro",
+      launchModel: "claude-sonnet-4-6[1m]",
+      requestedProvider: "kimi",
+      launchProvider: "kimi",
+      fallbackPlan: { modelOverrides: { "claude-sonnet-4-6": "kimi-k3.1-pro" }, skipped: [] },
+    };
+    const line = formatBrokerLaneStatus(lane, 4_000);
+    expect(line).toContain("pong 3s ago");
+    expect(line).toContain("configured provider: kimi");
+    expect(line).toContain("active provider: kimi");
+    expect(line).toContain("model: k3.1-pro → kimi-k3.1-pro");
+
+    const backingOff = formatBrokerLaneStatus(
+      { ...lane, state: "backoff", requestedProvider: "kimi", launchProvider: "laneApi" },
+      4_000
+    );
+    expect(backingOff).toContain("configured provider: kimi");
+    expect(backingOff).toContain("active provider: unavailable (backoff)");
+    expect(backingOff).not.toContain("active provider: laneApi");
+
+    const legacy = formatBrokerLaneStatus(
+      { ...lane, requestedProvider: undefined, launchProvider: undefined },
+      4_000
+    );
+    expect(legacy).not.toContain("provider:");
   });
 
   test("recycleNoLane still surfaces the truncated session key", () => {

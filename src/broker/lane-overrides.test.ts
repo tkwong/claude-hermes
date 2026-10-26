@@ -93,6 +93,13 @@ describe("setLaneOverride", () => {
     expect(readLaneOverride("/proj", file)).toEqual({ model: "sonnet", effort: "low" });
   });
 
+  test("a full provider route round-trips without disturbing effort", () => {
+    setLaneOverride("/proj", { model: "kimi:k3.1-pro", effort: "high" }, file);
+    expect(readLaneOverride("/proj", file)).toEqual({ model: "kimi:k3.1-pro", effort: "high" });
+    setLaneOverride("/proj", { effort: "xhigh" }, file);
+    expect(readLaneOverride("/proj", file)).toEqual({ model: "kimi:k3.1-pro", effort: "xhigh" });
+  });
+
   test("null clears one field and leaves the other in place", () => {
     setLaneOverride("/proj", { model: "sonnet", effort: "low" }, file);
     expect(setLaneOverride("/proj", { model: null }, file)).toEqual({ effort: "low" });

@@ -16,6 +16,8 @@ test.skipIf(!tmuxBin)(
     const cli = join(dir, "fake cli");
     const launchArgs: string[][] = [];
     let apiKey: string | null = "fake-first-key";
+    let route = "kimi:k3.1-pro";
+    const keychainReads: string[] = [];
     let sup: SessionSupervisor | undefined;
     function tmux(args: string[], env = process.env) {
       const result = Bun.spawnSync([tmuxBin!, "-S", socket, "-f", "/dev/null", ...args], { cwd: dir, env });
@@ -62,7 +64,23 @@ setInterval(()=>{},1000);
         readProcessMemory: () => new Map(),
         killPid: () => {},
         laneApi: { baseUrl: "https://proxy.test", keychainService: "fake-service" },
-        readKeychainSecret: () => apiKey,
+        laneProviders: {
+          kimi: {
+            baseUrl: "https://kimi.test",
+            keychainService: "svc-kimi",
+            models: { "k3.1-pro": "kimi-k3.1-pro" },
+          },
+          openai: {
+            baseUrl: "https://openai.test",
+            keychainService: "svc-openai",
+            models: { gpt: "gpt-custom" },
+          },
+        },
+        laneOverrides: () => ({ model: route }),
+        readKeychainSecret: (service) => {
+          keychainReads.push(service);
+          return apiKey;
+        },
         spawn: (_bin, args, opts) => {
           if (args[0] === "new-session") launchArgs.push(args);
           return tmux(args, opts.env);
@@ -72,7 +90,9 @@ setInterval(()=>{},1000);
       const first = await report("workspace:first");
       expect(first.tty).toBe(true);
       expect(first.hashes.ANTHROPIC_API_KEY).toBe(hash("fake-first-key"));
+      expect(first.hashes.ANTHROPIC_BASE_URL).toBe(hash("https://kimi.test"));
       expect(first.hashes.HERMES_TOKEN).toBe(hash(sup.get("workspace:first")!.token));
+      expect(sup.get("workspace:first")?.launchProvider).toBe("kimi");
       expect(
         Number(
           tmux([
@@ -86,15 +106,19 @@ setInterval(()=>{},1000);
       ).toBe(first.pid);
 
       apiKey = "fake-rotated-key";
+      route = "openai:gpt";
       await sup.ensureSession("workspace:second", dir);
       const second = await report("workspace:second");
       expect(second.hashes.ANTHROPIC_API_KEY).toBe(hash("fake-rotated-key"));
       expect(second.hashes.ANTHROPIC_AUTH_TOKEN).toBe(hash("fake-rotated-key"));
+      expect(second.hashes.ANTHROPIC_BASE_URL).toBe(hash("https://openai.test"));
       expect(second.hashes.HERMES_TOKEN).toBe(hash(sup.get("workspace:second")!.token));
+      expect(sup.get("workspace:second")?.launchProvider).toBe("openai");
       expect(second.hashes.HERMES_TOKEN).not.toBe(first.hashes.HERMES_TOKEN);
       expect(second.tty).toBe(true);
 
       apiKey = null;
+      route = "opus";
       for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]) {
         expect(Object.hasOwn(process.env, name)).toBe(false);
         process.env[name] = "fake-inherited-parent-value";
@@ -105,6 +129,8 @@ setInterval(()=>{},1000);
       expect(oauth.hashes.ANTHROPIC_AUTH_TOKEN).toBeNull();
       expect(oauth.hashes.ANTHROPIC_BASE_URL).toBeNull();
       expect(oauth.hashes.HERMES_TOKEN).toBe(hash(sup.get("workspace:oauth")!.token));
+      expect(sup.get("workspace:oauth")?.launchProvider).toBe("laneApi");
+      expect(keychainReads).toEqual(["svc-kimi", "svc-openai", "fake-service"]);
       expect(readdirSync(root)).toHaveLength(0);
       for (const args of launchArgs) {
         expect(args.join(" ").includes("fake-first-key")).toBe(false);

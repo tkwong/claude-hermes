@@ -260,6 +260,54 @@ ladder still gives a stuck row one fresh session, then holds), `fallback.chain` 
 into `fallbackModel` / `modelOverrides`), and `contextRelief`. Per-lane model /
 effort overrides live in `.claude/hermes/lane-overrides.json`, not here.
 
+### Lane provider profiles
+
+Optional top-level `laneProviders` gives broker lanes explicit Anthropic-compatible
+provider routes without storing credentials in settings:
+
+```json
+{
+  "laneProviders": {
+    "kimi": {
+      "baseUrl": "https://provider.example/anthropic",
+      "keychainService": "hermes-kimi-code",
+      "models": {
+        "k3.1-pro": "kimi-k3.1-pro"
+      }
+    }
+  }
+}
+```
+
+Provider ids are lower-kebab-case; `claude`, `default`, and `laneApi` are reserved.
+Each profile has a closed alias → wire-model map. The `/model` menu allows 24
+settable choices plus `default`: the four legacy models, four direct-Claude routes,
+and at most 16 named-provider aliases.
+
+- `/model kimi:k3.1-pro` stores the full route in `lane-overrides.json` and recycles
+  the invoking lane. Other lanes on the same cwd pick it up on their next spawn.
+- `/model claude:opus` (also `sonnet` / `haiku` / `fable`) uses direct Claude Code
+  OAuth, bypassing `laneApi` and top-level `modelMapping` and stripping ambient
+  Anthropic proxy variables. `/model default` clears the override and restores the
+  legacy daemon default.
+- Provider definitions are resolved at spawn and command time; changing one does
+  not mutate a live lane. Dropdown changes appear only when commands are rebuilt
+  at daemon boot. There is no mid-turn or automatic cross-provider fallback.
+- An unknown provider/alias or an unreadable named-provider keychain item refuses
+  the spawn rather than falling back to OAuth. Missing named credentials alert at
+  most once per provider on repeated attempts. The legacy unprefixed `laneApi`
+  route deliberately keeps its old missing-credential OAuth fallback.
+- Explicit `claude:` and named-provider routes do not inherit `fallback.chain`,
+  model hops, hop-return probes, or the laneApi canary. A provider change also
+  invalidates an in-flight legacy canary verdict. Secrets still travel through the
+  private lane-env handoff, never tmux argv, logs, or status output.
+
+A bare `/model` and `/status` distinguish configured route/backend from the
+last-spawn provider/backend; no live lane means active is unavailable, and an
+invalid persisted route is reported as invalid rather than throwing. Real provider
+canaries and runtime settings/keychain changes are deployment work, not part of the
+provider-profile code change.
+
 `emailWatcher` turns `watch_task` email watches from deadline-only into real
 wakes: `{ "accounts": [{ "email", "serviceAccountKeyFile" } | { "email",
 "oauthCredentialsFile" }], "intervalMs"? }` (default 45s, floor 15s). Paths

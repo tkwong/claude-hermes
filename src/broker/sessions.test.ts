@@ -540,6 +540,215 @@ describe("session supervisor (stubbed spawn)", () => {
     }
   });
 
+  test("named providers keep model, endpoint and credentials isolated per lane", async () => {
+    const reads: string[] = [];
+    const { sup, calls } = makeSup({
+      model: "opus",
+      modelMapping: { opus: "gpt-global", "k3.1-pro": "global-wrong" },
+      fallbackChain: ["gpt-fallback"],
+      laneApi: { baseUrl: "https://default.test", keychainService: "svc-default" },
+      laneProviders: {
+        kimi: {
+          baseUrl: "https://kimi.test",
+          keychainService: "svc-kimi",
+          models: { "k3.1-pro": "kimi-k3.1-pro" },
+        },
+        openai: {
+          baseUrl: "https://openai.test",
+          keychainService: "svc-openai",
+          models: { gpt: "gpt-custom" },
+        },
+      },
+      laneOverrides: (cwd) => ({ model: cwd === "/tmp/kimi" ? "kimi:k3.1-pro" : "openai:gpt" }),
+      readKeychainSecret: (service) => {
+        reads.push(service);
+        return service === "svc-kimi"
+          ? "fake-kimi-token"
+          : service === "svc-openai"
+            ? "fake-openai-token"
+            : null;
+      },
+    });
+    try {
+      await sup.ensureSession("workspace:kimi", "/tmp/kimi");
+      await sup.ensureSession("workspace:openai", "/tmp/openai");
+      expect(reads).toEqual(["svc-kimi", "svc-openai"]);
+
+      const settingsFor = (cwd: string) => {
+        const path = argvOf(calls, cwd).match(/--settings (\S+)/)?.[1];
+        return JSON.parse(readFileSync(path!, "utf8"));
+      };
+      const kimiSettings = settingsFor("/tmp/kimi");
+      const openaiSettings = settingsFor("/tmp/openai");
+      expect(kimiSettings.modelOverrides).toEqual({ "claude-sonnet-4-6": "kimi-k3.1-pro" });
+      expect(openaiSettings.modelOverrides).toEqual({ "claude-sonnet-4-6": "gpt-custom" });
+      for (const settings of [kimiSettings, openaiSettings]) {
+        expect(settings.fallbackModel).toBeUndefined();
+        expect(JSON.stringify(settings)).not.toContain("gpt-global");
+        expect(JSON.stringify(settings)).not.toContain("gpt-fallback");
+      }
+      expect(argvOf(calls, "/tmp/kimi")).toContain("--model claude-sonnet-4-6");
+      expect(argvOf(calls, "/tmp/openai")).toContain("--model claude-sonnet-4-6");
+
+      const root = join(dir, "lane-env");
+      const handoffFor = (key: string) => {
+        const token = sup.get(key)!.token;
+        return readdirSync(root)
+          .map((folder) => readFileSync(join(root, folder, "env"), "utf8"))
+          .find((text) => text.includes(token))!;
+      };
+      const kimiEnv = handoffFor("workspace:kimi");
+      const openaiEnv = handoffFor("workspace:openai");
+      expect(kimiEnv).toContain("https://kimi.test");
+      expect(kimiEnv).toContain("fake-kimi-token");
+      expect(kimiEnv).not.toContain("https://openai.test");
+      expect(kimiEnv).not.toContain("fake-openai-token");
+      expect(openaiEnv).toContain("https://openai.test");
+      expect(openaiEnv).toContain("fake-openai-token");
+      expect(openaiEnv).not.toContain("https://kimi.test");
+      expect(openaiEnv).not.toContain("fake-kimi-token");
+
+      expect(sup.get("workspace:kimi")).toMatchObject({
+        requestedProvider: "kimi",
+        launchProvider: "kimi",
+        requestedModel: "k3.1-pro",
+      });
+      expect(sup.get("workspace:openai")).toMatchObject({
+        requestedProvider: "openai",
+        launchProvider: "openai",
+        requestedModel: "gpt",
+      });
+    } finally {
+      await sup.shutdown();
+    }
+  });
+
+  test("explicit Claude bypasses proxy mapping and strips ambient provider env", async () => {
+    const previous = new Map<string, string | undefined>();
+    for (const name of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+      previous.set(name, process.env[name]);
+      process.env[name] = `fake-inherited-${name}`;
+    }
+    const reads: string[] = [];
+    const { sup, calls } = makeSup({
+      model: "opus",
+      modelMapping: { opus: "gpt-global" },
+      fallbackChain: ["gpt-fallback"],
+      laneApi: { baseUrl: "https://default.test", keychainService: "svc-default" },
+      laneOverrides: () => ({ model: "claude:opus" }),
+      readKeychainSecret: (service) => {
+        reads.push(service);
+        return "fake-default-token";
+      },
+    });
+    try {
+      await sup.ensureSession("workspace:direct", "/tmp/direct");
+      expect(reads).toEqual([]);
+      const argv = argvOf(calls, "/tmp/direct");
+      expect(argv).toContain("--model opus");
+      expect(argv).not.toContain("claude-sonnet-4-6");
+      const settingsPath = argv.match(/--settings (\S+)/)?.[1];
+      const settings = JSON.parse(readFileSync(settingsPath!, "utf8"));
+      expect(settings.fallbackModel).toBeUndefined();
+      expect(settings.modelOverrides).toBeUndefined();
+      const ns = calls.find((call) => call.args[0] === "new-session")!;
+      for (const name of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+        expect(Object.hasOwn(ns.env ?? {}, name)).toBe(false);
+      }
+      const root = join(dir, "lane-env");
+      const env = readFileSync(join(root, readdirSync(root)[0], "env"), "utf8");
+      expect(env).not.toContain("ANTHROPIC_BASE_URL");
+      expect(env).not.toContain("ANTHROPIC_AUTH_TOKEN");
+      expect(env).not.toContain("ANTHROPIC_API_KEY");
+      expect(sup.get("workspace:direct")).toMatchObject({
+        requestedProvider: "claude",
+        launchProvider: "claude",
+        requestedModel: "opus",
+      });
+    } finally {
+      await sup.shutdown();
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  test("unknown explicit routes refuse spawn before reading credentials", async () => {
+    const reads: string[] = [];
+    const { sup, calls } = makeSup({
+      laneApi: { baseUrl: "https://default.test", keychainService: "svc-default" },
+      laneOverrides: () => ({ model: "missing:gpt" }),
+      readKeychainSecret: (service) => {
+        reads.push(service);
+        return "fake-default-token";
+      },
+    });
+    await sup.ensureSession("workspace:unknown-provider", "/tmp/p");
+    expect(reads).toEqual([]);
+    expect(calls.filter((call) => call.args[0] === "new-session")).toHaveLength(0);
+    expect(sup.get("workspace:unknown-provider")?.state).toBe("backoff");
+    await sup.shutdown();
+  });
+
+  test("missing named credentials refuse OAuth fallback and alert once per provider", async () => {
+    const alerts: string[] = [];
+    const reads: string[] = [];
+    const { sup, calls } = makeSup({
+      laneApi: { baseUrl: "https://default.test", keychainService: "svc-default" },
+      laneProviders: {
+        kimi: {
+          baseUrl: "https://kimi.test",
+          keychainService: "svc-kimi",
+          models: { "k3.1-pro": "kimi-k3.1-pro" },
+        },
+      },
+      laneOverrides: () => ({ model: "kimi:k3.1-pro" }),
+      readKeychainSecret: (service) => {
+        reads.push(service);
+        return null;
+      },
+      onAlert: (_key, message) => alerts.push(message),
+    });
+    await sup.ensureSession("workspace:missing-credential", "/tmp/p");
+    await sup.recycleSession("workspace:missing-credential", "test retry", true);
+    expect(reads).toEqual(["svc-kimi", "svc-kimi"]);
+    expect(calls.filter((call) => call.args[0] === "new-session")).toHaveLength(0);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("kimi");
+    expect(sup.get("workspace:missing-credential")?.state).toBe("backoff");
+    await sup.shutdown();
+  });
+
+  test("a failed provider switch updates requested route but preserves the last launch route", async () => {
+    let model = "opus";
+    const { sup } = makeSup({
+      model: "opus",
+      laneApi: { baseUrl: "https://default.test", keychainService: "svc-default" },
+      laneProviders: {
+        kimi: {
+          baseUrl: "https://kimi.test",
+          keychainService: "svc-kimi",
+          models: { "k3.1-pro": "kimi-k3.1-pro" },
+        },
+      },
+      laneOverrides: () => ({ model }),
+      readKeychainSecret: (service) => (service === "svc-default" ? "fake-default-token" : null),
+    });
+    await sup.ensureSession("workspace:failed-switch", "/tmp/p");
+    const launchModel = sup.get("workspace:failed-switch")?.launchModel;
+    model = "kimi:k3.1-pro";
+    await sup.recycleSession("workspace:failed-switch", "test provider switch", true);
+    expect(sup.get("workspace:failed-switch")).toMatchObject({
+      state: "backoff",
+      requestedProvider: "kimi",
+      requestedModel: "k3.1-pro",
+      launchProvider: "laneApi",
+      launchModel,
+    });
+    await sup.shutdown();
+  });
+
   test("no fallbackChain leaves the lane settings byte-identical to before", async () => {
     // Unconfigured lanes must keep holding on an upstream block exactly as they
     // did — no stray keys that could change how claude resolves a model.
@@ -2856,6 +3065,8 @@ describe("session supervisor (stubbed spawn)", () => {
       claudeSessionExists: () => true, // a transcript on disk: every spawn --resume's it
       model: "claude-opus-5",
       fallbackChain,
+      laneApi: { baseUrl: "https://cp.test", keychainService: "svc-cp" },
+      readKeychainSecret: () => "fake-cp-token",
       ...extra,
     });
     const start = async () => {
@@ -3036,7 +3247,10 @@ describe("session supervisor (stubbed spawn)", () => {
   // the 18:54 outage were still on it 40 min after Claude recovered. Once nothing
   // is owed and the lane is quiet, the sweep canaries the lane's own model and
   // recycles back when it answers.
-  function makeReturnSup(verdicts: ("ok" | "fail" | "unavailable")[]) {
+  function makeReturnSup(
+    verdicts: ("ok" | "fail" | "unavailable")[],
+    extra: Partial<Parameters<typeof createSessionSupervisor>[0]> = {}
+  ) {
     const probed: (string | undefined)[] = [];
     const h = makeHopSup(coolingPane("claude-opus-5", "claude"), undefined, {
       canaryProbe: async (m) => {
@@ -3044,6 +3258,7 @@ describe("session supervisor (stubbed spawn)", () => {
         return verdicts.shift() ?? "fail";
       },
       hopReturnProbeMs: 300_000,
+      ...extra,
     });
     return { ...h, probed };
   }
@@ -3145,6 +3360,50 @@ describe("session supervisor (stubbed spawn)", () => {
       "🔀 claude-opus-5 好返，轉返用 claude-opus-5 / claude-opus-5 is answering again — back on it"
     );
     expect(h.sup.recycleTally()).toEqual({ "model-hop": 2 });
+    await h.sup.shutdown();
+  });
+
+  test("hop return: a failed provider switch discards the in-flight verdict", async () => {
+    let release: ((value: "ok") => void) | undefined;
+    let model = "claude-opus-5";
+    const probed: (string | undefined)[] = [];
+    const h = makeReturnSup([], {
+      laneProviders: {
+        kimi: {
+          baseUrl: "https://kimi.test",
+          keychainService: "svc-kimi",
+          models: { "k3.1-pro": "kimi-k3.1-pro" },
+        },
+      },
+      laneOverrides: () => ({ model }),
+      readKeychainSecret: (service) => (service === "svc-cp" ? "fake-cp-token" : null),
+      canaryProbe: async (candidate) => {
+        probed.push(candidate);
+        return new Promise<"ok">((resolve) => {
+          release = resolve;
+        });
+      },
+    });
+    await h.start();
+    await h.breach();
+    h.lane.owed = null;
+    h.lane.pane = "  ⏺ done\n❯ ";
+    h.lane.clock += 80_000;
+    const slow = h.sup.sweep();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(probed).toEqual(["claude-opus-5"]);
+
+    model = "kimi:k3.1-pro";
+    await h.sup.recycleSession(HOP_KEY, "test provider switch", true);
+    const recyclesAfterFailedSwitch = h.sup.recycleTally();
+    const killsAfterFailedSwitch = h.kills();
+    release?.("ok");
+    await slow;
+
+    expect(h.sup.recycleTally()).toEqual(recyclesAfterFailedSwitch);
+    expect(h.kills()).toBe(killsAfterFailedSwitch);
+    expect(h.statuses.join("\n")).not.toContain("好返");
+    expect(h.spawns()).toHaveLength(2);
     await h.sup.shutdown();
   });
 
@@ -3730,6 +3989,45 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("hop return does not probe after the last-spawn route becomes explicit", async () => {
+    const h = makeReturnSup(["ok"]);
+    await h.start();
+    await h.breach();
+    h.sup.get(HOP_KEY)!.launchProvider = "kimi";
+    h.lane.owed = null;
+    h.lane.pane = "done\n❯ ";
+    h.lane.clock += 80_000;
+    await h.sup.sweep();
+    expect(h.probed).toEqual([]);
+    expect(h.spawns()).toHaveLength(2);
+    await h.sup.shutdown();
+  });
+
+  test("hop return does not probe a newly requested named route through laneApi", async () => {
+    let model = "claude-opus-5";
+    const h = makeReturnSup(["ok"], {
+      laneProviders: {
+        kimi: {
+          baseUrl: "https://kimi.test",
+          keychainService: "svc-kimi",
+          models: { "k3.1-pro": "kimi-k3.1-pro" },
+        },
+      },
+      laneOverrides: () => ({ model }),
+      readKeychainSecret: () => "fake-provider-token",
+    });
+    await h.start();
+    await h.breach();
+    model = "kimi:k3.1-pro";
+    h.lane.owed = null;
+    h.lane.pane = "done\n❯ ";
+    h.lane.clock += 80_000;
+    await h.sup.sweep();
+    expect(h.probed).toEqual([]);
+    expect(h.spawns()).toHaveLength(2);
+    await h.sup.shutdown();
+  });
+
   // --- reply-SLA × unknown-error recovery ladder (2026-09-28) ---------------
   // An owed row stuck behind an error nothing earlier in the breach chain can
   // name: a blank pane — no usage-policy text, no cooldown, no auth, no rate
@@ -3744,6 +4042,7 @@ describe("session supervisor (stubbed spawn)", () => {
       verdict?: (model: string | undefined) => LadderVerdict | Promise<LadderVerdict>;
       probe?: false;
       nextOwed?: () => number | null;
+      extra?: Partial<Parameters<typeof createSessionSupervisor>[0]>;
     } = {}
   ) {
     const lane = {
@@ -3790,6 +4089,9 @@ describe("session supervisor (stubbed spawn)", () => {
               probed.push(m);
               return verdict(m);
             },
+      laneApi: { baseUrl: "https://cp.test", keychainService: "svc-cp" },
+      readKeychainSecret: () => "fake-cp-token",
+      ...o.extra,
     });
     const start = async () => {
       await sup.ensureSession(LADDER_KEY, "/tmp/p");
@@ -4123,6 +4425,100 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(h.quarantined).toEqual([]);
     expect(h.kills()).toBe(k2);
     expect(h.alerts).toEqual([]);
+    expect(h.withPrefix(h.statuses, "🧯")).toHaveLength(0);
+    expect(h.sup.get(LADDER_KEY)?.ladder).toBeUndefined();
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: explicit providers never run the legacy laneApi canary", async () => {
+    const h = makeLadderSup({
+      extra: {
+        laneProviders: {
+          kimi: {
+            baseUrl: "https://kimi.test",
+            keychainService: "svc-kimi",
+            models: { "k3.1-pro": "kimi-k3.1-pro" },
+          },
+        },
+        laneOverrides: () => ({ model: "kimi:k3.1-pro" }),
+        readKeychainSecret: () => "fake-kimi-token",
+      },
+    });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const k2 = h.kills();
+    await h.breach();
+    expect(h.probed).toEqual([]);
+    expect(h.quarantined).toEqual([]);
+    expect(h.kills()).toBe(k2);
+    expect(h.sup.get(LADDER_KEY)?.launchProvider).toBe("kimi");
+    expect(h.alerts.join("\n")).toContain("explicit provider");
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: a provider change invalidates an in-flight canary verdict", async () => {
+    let release: ((v: LadderVerdict) => void) | undefined;
+    const h = makeLadderSup({
+      verdict: () =>
+        new Promise<LadderVerdict>((resolve) => {
+          release = resolve;
+        }),
+    });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    const k2 = h.kills();
+    h.lane.clock += 80_000;
+    const slow = h.sup.sweep();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(h.probed).toEqual(["claude-opus-5"]);
+    h.sup.get(LADDER_KEY)!.launchProvider = "kimi";
+    release?.("ok");
+    await slow;
+    expect(h.quarantined).toEqual([]);
+    expect(h.kills()).toBe(k2);
+    expect(h.alerts).toEqual([]);
+    expect(h.sup.get(LADDER_KEY)?.ladder).toBeUndefined();
+    await h.sup.shutdown();
+  });
+
+  test("recovery ladder: a failed provider switch invalidates an in-flight canary", async () => {
+    let release: ((v: LadderVerdict) => void) | undefined;
+    let model = "claude-opus-5";
+    const h = makeLadderSup({
+      verdict: () =>
+        new Promise<LadderVerdict>((resolve) => {
+          release = resolve;
+        }),
+      extra: {
+        laneProviders: {
+          kimi: {
+            baseUrl: "https://kimi.test",
+            keychainService: "svc-kimi",
+            models: { "k3.1-pro": "kimi-k3.1-pro" },
+          },
+        },
+        laneOverrides: () => ({ model }),
+        readKeychainSecret: (service) => (service === "svc-cp" ? "fake-cp-token" : null),
+      },
+    });
+    await h.start();
+    await h.breach();
+    await h.breach();
+    h.lane.clock += 80_000;
+    const slow = h.sup.sweep();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(h.probed).toEqual(["claude-opus-5"]);
+
+    model = "kimi:k3.1-pro";
+    await h.sup.recycleSession(LADDER_KEY, "test provider switch", true);
+    const killsAfterFailedSwitch = h.kills();
+    release?.("ok");
+    await slow;
+
+    expect(h.quarantined).toEqual([]);
+    expect(h.kills()).toBe(killsAfterFailedSwitch);
     expect(h.withPrefix(h.statuses, "🧯")).toHaveLength(0);
     expect(h.sup.get(LADDER_KEY)?.ladder).toBeUndefined();
     await h.sup.shutdown();

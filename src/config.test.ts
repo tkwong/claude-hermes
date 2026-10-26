@@ -541,6 +541,30 @@ describe("loadSettings / reloadSettings", () => {
     expect(config.getSettings().laneApi).toBeUndefined();
   });
 
+  test("laneProviders round-trips and rejects invalid profiles", async () => {
+    const profile = {
+      baseUrl: " https://api.kimi.ai/coding/ ",
+      keychainService: " hermes-kimi-code ",
+      models: { "k3.1-pro": " kimi-k3.1-pro " },
+    };
+    await writeSettings(JSON.stringify({ laneProviders: { kimi: profile } }));
+    await config.reloadSettings();
+    expect(config.getSettings().laneProviders).toEqual({
+      kimi: {
+        baseUrl: "https://api.kimi.ai/coding",
+        keychainService: "hermes-kimi-code",
+        models: { "k3.1-pro": "kimi-k3.1-pro" },
+      },
+    });
+
+    await writeSettings(JSON.stringify({}));
+    await config.reloadSettings();
+    expect(config.getSettings().laneProviders).toBeUndefined();
+
+    await writeSettings(JSON.stringify({ laneProviders: { claude: profile } }));
+    await expect(config.reloadSettings()).rejects.toThrow(/reserved/i);
+  });
+
   test("reloadSettings bypasses cache and picks up on-disk changes", async () => {
     // Seed an initial settings file and prime the cache via reloadSettings
     // (loadSettings would return whatever a previous test left cached).

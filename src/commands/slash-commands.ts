@@ -144,8 +144,24 @@ function normalizeDescription(raw: string, fallbackName: string): string {
   return `Custom skill: ${fallbackName}`.slice(0, DISCORD_DESCRIPTION_MAX);
 }
 
-export function buildSlashCommandList(skills: SkillInfo[]): SlashCommandSpec[] {
-  const out: SlashCommandSpec[] = [...HARDCODED_COMMANDS];
+export function buildSlashCommandList(
+  skills: SkillInfo[],
+  modelChoices: readonly SlashCommandOptionChoice[] = MODEL_CHOICES,
+): SlashCommandSpec[] {
+  const out: SlashCommandSpec[] = HARDCODED_COMMANDS.map((command) =>
+    command.name === "model"
+      ? {
+          ...command,
+          options: [{
+            ...MODEL_OPTION,
+            choices: [
+              ...modelChoices.map((choice) => ({ name: choice.name, value: choice.value })),
+              { name: "Default — clear the override (use the daemon setting)", value: CLEAR_VALUE },
+            ],
+          }],
+        }
+      : command,
+  );
   const used = new Set<string>(HARDCODED_COMMANDS.map((c) => c.name));
 
   for (const skill of skills) {

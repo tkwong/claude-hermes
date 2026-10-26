@@ -3,6 +3,7 @@ import {
   type EmailWatchAccount,
   type EmailWatcherConfig,
 } from "./broker/email-watcher";
+import { parseLaneProviders, type LaneProviderMap } from "./broker/lane-providers";
 import { isAbsolute, relative, resolve } from "path";
 import { mkdir } from "fs/promises";
 import { existsSync } from "fs";
@@ -284,6 +285,7 @@ export interface Settings {
    * restart (spawn-time config, like model/effort).
    */
   laneApi?: { baseUrl: string; keychainService: string };
+  laneProviders?: LaneProviderMap;
   /**
    * Email watcher (broker/email-watcher.ts): the mailboxes event-driven
    * `watch_task` email watches are matched against. Credential FILE PATHS only
@@ -727,6 +729,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
             keychainService: raw.laneApi.keychainService.trim(),
           }
         : undefined,
+    laneProviders: parseLaneProviders(raw.laneProviders),
     emailWatcher: parseEmailWatcher(raw.emailWatcher),
     effort:
       raw.effort === "low" || raw.effort === "medium" || raw.effort === "high" || raw.effort === "xhigh" || raw.effort === "max"
