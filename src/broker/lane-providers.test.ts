@@ -61,7 +61,9 @@ describe("parseLaneProviders", () => {
   });
 
   test("rejects an empty model map even after a valid profile", () => {
-    expect(() => parseLaneProviders({ kimi: kimiProfile(), broken: { ...kimiProfile(), models: {} } })).toThrow(/at least one model/);
+    expect(() =>
+      parseLaneProviders({ kimi: kimiProfile(), broken: { ...kimiProfile(), models: {} } })
+    ).toThrow(/at least one model/);
   });
 
   test("rejects more than 16 named-provider aliases", () => {

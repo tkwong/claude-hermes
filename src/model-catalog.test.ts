@@ -35,9 +35,19 @@ describe("unified model catalog", () => {
   test("offers all five coding routes plus legacy/direct choices and default", () => {
     const choices = getModelChoices(undefined, providers());
     expect(choices.map((choice) => choice.value)).toEqual([
-      "opus", "sonnet", "haiku", "fable",
-      "claude:opus", "claude:sonnet", "claude:haiku", "claude:fable",
-      "openai:sol", "openai:astra", "openai:luna", "kimi:k3.1-pro", "kimi:k3.1-pro-highspeed",
+      "opus",
+      "sonnet",
+      "haiku",
+      "fable",
+      "claude:opus",
+      "claude:sonnet",
+      "claude:haiku",
+      "claude:fable",
+      "openai:sol",
+      "openai:astra",
+      "openai:luna",
+      "kimi:k3.1-pro",
+      "kimi:k3.1-pro-highspeed",
     ]);
     expect([...choices, { name: "Default", value: CLEAR_VALUE }]).toHaveLength(14);
     expect(choices.find((choice) => choice.value === "openai:sol")).toEqual({
@@ -67,10 +77,16 @@ describe("unified model catalog", () => {
       name: "GPT 6 Luna",
       provider: "openai",
     });
-    expect(presentLaunchedModel("claude-haiku-4-5-20251001[1m]", {
-      modelOverrides: { "claude-haiku-4-5-20251001": "kimi-k3.1-pro" },
-      skipped: [],
-    }, "kimi")).toEqual({
+    expect(
+      presentLaunchedModel(
+        "claude-haiku-4-5-20251001[1m]",
+        {
+          modelOverrides: { "claude-haiku-4-5-20251001": "kimi-k3.1-pro" },
+          skipped: [],
+        },
+        "kimi"
+      )
+    ).toEqual({
       requestedId: "claude-haiku-4-5-20251001[1m]",
       backendId: "kimi-k3.1-pro",
       name: "Kimi 3.1 Pro",

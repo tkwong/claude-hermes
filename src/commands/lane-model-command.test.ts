@@ -67,17 +67,19 @@ describe("lane model reports", () => {
 
   test("bare report separates configured and last-spawn providers and backends", async () => {
     setLaneOverride("/project", { model: "openai:luna" }, file);
-    const result = await executeLaneModelCommand(input({
-      lane: {
-        state: "live",
-        launchModel: "claude-sonnet-4-6[1m]",
-        launchProvider: "laneApi",
-        fallbackPlan: {
-          modelOverrides: { "claude-sonnet-4-6": "gpt-6-astra" },
-          skipped: [],
+    const result = await executeLaneModelCommand(
+      input({
+        lane: {
+          state: "live",
+          launchModel: "claude-sonnet-4-6[1m]",
+          launchProvider: "laneApi",
+          fallbackPlan: {
+            modelOverrides: { "claude-sonnet-4-6": "gpt-6-astra" },
+            skipped: [],
+          },
         },
-      },
-    }));
+      })
+    );
     expect(result.kind).toBe("report");
     expect(result.message).toContain("configured: GPT 6 Luna (next lane spawn; channel override)");
     expect(result.message).toContain("configured provider: openai");
@@ -106,12 +108,14 @@ describe("lane model changes", () => {
     test(`${arg} stores the canonical full route, preserves effort, and recycles once`, async () => {
       setLaneOverride("/project", { model: "sonnet", effort: "xhigh" }, file);
       let recycles = 0;
-      const result = await executeLaneModelCommand(input({
-        arg,
-        recycleLane: async () => {
-          recycles++;
-        },
-      }));
+      const result = await executeLaneModelCommand(
+        input({
+          arg,
+          recycleLane: async () => {
+            recycles++;
+          },
+        })
+      );
       expect(result.kind).toBe("set");
       expect(readLaneOverride("/project", file)).toEqual({ model: route, effort: "xhigh" });
       expect(recycles).toBe(1);
@@ -130,12 +134,14 @@ describe("lane model changes", () => {
     setLaneOverride("/project", { model: "sonnet" }, file);
     const before = readLaneOverrides(file);
     let recycles = 0;
-    const result = await executeLaneModelCommand(input({
-      arg: "gpt-9",
-      recycleLane: async () => {
-        recycles++;
-      },
-    }));
+    const result = await executeLaneModelCommand(
+      input({
+        arg: "gpt-9",
+        recycleLane: async () => {
+          recycles++;
+        },
+      })
+    );
     expect(result.kind).toBe("invalid");
     expect(readLaneOverrides(file)).toEqual(before);
     expect(recycles).toBe(0);
@@ -145,25 +151,29 @@ describe("lane model changes", () => {
     const asDirectory = join(dir, "override-directory");
     mkdirSync(asDirectory);
     let recycles = 0;
-    const result = await executeLaneModelCommand(input({
-      arg: "kimi:k3.1-pro",
-      overrideFile: asDirectory,
-      recycleLane: async () => {
-        recycles++;
-      },
-    }));
+    const result = await executeLaneModelCommand(
+      input({
+        arg: "kimi:k3.1-pro",
+        overrideFile: asDirectory,
+        recycleLane: async () => {
+          recycles++;
+        },
+      })
+    );
     expect(result.kind).toBe("writeFailed");
     expect(recycles).toBe(0);
     expect(result.message).toContain("nothing changed");
   });
 
   test("recycle failure is distinct and preserves the saved full route", async () => {
-    const result = await executeLaneModelCommand(input({
-      arg: "openai:luna",
-      recycleLane: async () => {
-        throw new Error("tmux unavailable");
-      },
-    }));
+    const result = await executeLaneModelCommand(
+      input({
+        arg: "openai:luna",
+        recycleLane: async () => {
+          throw new Error("tmux unavailable");
+        },
+      })
+    );
     expect(result.kind).toBe("recycleFailed");
     expect(readLaneOverride("/project", file)?.model).toBe("openai:luna");
     expect(result.message).toContain("saved");
