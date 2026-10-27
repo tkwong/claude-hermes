@@ -89,6 +89,27 @@ describe("lane model reports", () => {
     expect(result.message).not.toContain("active: claude-sonnet-4-6");
   });
 
+  test("stale configured route renders invalid while retaining last-spawn information", async () => {
+    setLaneOverride("/project", { model: "removed:old-model" }, file);
+    const result = await executeLaneModelCommand(
+      input({
+        lane: {
+          state: "live",
+          launchModel: "claude-sonnet-4-6[1m]",
+          launchProvider: "laneApi",
+          fallbackPlan: {
+            modelOverrides: { "claude-sonnet-4-6": "gpt-6-astra" },
+            skipped: [],
+          },
+        },
+      })
+    );
+    expect(result.kind).toBe("report");
+    expect(result.message).toContain("configured: unavailable (invalid route)");
+    expect(result.message).toContain("active: GPT 6 Astra (last spawn)");
+    expect(result.message).toContain("active provider: laneApi (last spawn)");
+  });
+
   test("no live lane is unavailable rather than the configured backend", async () => {
     setLaneOverride("/project", { model: "openai:luna" }, file);
     const result = await executeLaneModelCommand(input({ lane: null }));

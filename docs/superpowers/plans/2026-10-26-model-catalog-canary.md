@@ -34,16 +34,18 @@ Call it `TEST_CWD`; do not infer it from the thread id. Confirm the lane key is
 ```bash
 RUN="$HOME/Projects/claude-hermes/runtime/.claude/hermes"
 SETTINGS="$RUN/settings.json"
-OVERRIDES="$TEST_CWD/.claude/hermes/lane-overrides.json"
+OVERRIDES="$RUN/lane-overrides.json"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-cp -p "$SETTINGS" "$SETTINGS.bak-model-catalog-$STAMP"
+SETTINGS_BACKUP="$SETTINGS.bak-model-catalog-$STAMP"
+OVERRIDE_BACKUP="$OVERRIDES.bak-model-catalog-$STAMP"
+cp -p "$SETTINGS" "$SETTINGS_BACKUP"
 if [ -f "$OVERRIDES" ]; then
-  cp -p "$OVERRIDES" "$OVERRIDES.bak-model-catalog-$STAMP"
+  cp -p "$OVERRIDES" "$OVERRIDE_BACKUP"
 fi
 ```
 
-Preserve the test cwd's existing model/effort override for restoration. Do not
-run other `/model` or `/effort` changes during the canary.
+Preserve the test cwd's entry in the daemon's shared override file for
+restoration. Do not run other `/model` or `/effort` changes during the canary.
 
 Obtain the already-approved Anthropic-compatible cliproxy base URL and keychain
 service reference from the operator's existing provider configuration. Export
@@ -137,18 +139,30 @@ lost reply, or tool/readiness regression. A failed route is not verified.
 
 Restoration is required after both success and failure:
 
-1. Restore the original settings byte-for-byte from the backup created above.
-2. Restore the test cwd's original override. If it had no override file before,
-   remove only the override created for this canary; do not delete another
-   lane's pre-existing file.
-3. Clear the canary model override so the test lane returns to its original
-   default, preserving its original effort.
-4. Boot the daemon again inside the same approved window so Discord command
+1. Restore the original settings and the daemon's actual override file. Do not
+   run `/model default` afterward: byte-for-byte restoration is the only
+   override-cleanup step, and another clear would delete the restored original.
+
+   ```bash
+   cp -p "$SETTINGS_BACKUP" "$SETTINGS"
+   if [ -f "$OVERRIDE_BACKUP" ]; then
+     cp -p "$OVERRIDE_BACKUP" "$OVERRIDES"
+   else
+     rm -f "$OVERRIDES"
+   fi
+   ```
+
+   The `else` branch applies only when no override file existed before this
+   canary; the no-other-changes rule above makes the canary-created file safe
+   to remove.
+2. Boot the daemon again inside the same approved window so Discord command
    choices are rebuilt without the temporary profiles. Verify the restored
    daemon pid/boot banner, original default route, and a normal test-thread
    reply.
-5. Confirm the original settings and override match their backups, no canary
-   profiles remain, and no other machine or channel was changed.
+3. Confirm settings match `SETTINGS_BACKUP` with `cmp`. If an override backup
+   exists, confirm `OVERRIDES` matches it with `cmp`; otherwise confirm the
+   canary-created override file is absent. Confirm no canary profiles remain
+   and no other machine or channel was changed.
 
 If the candidate itself is implicated, roll back to the prior reviewed daemon
 code using the normal maintenance rollback, then perform the same settings and

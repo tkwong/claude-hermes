@@ -690,10 +690,14 @@ export function isTelegramDaemonCommand(text: string, botUsername?: string | nul
   return cmd !== null && TELEGRAM_DAEMON_COMMANDS.has(cmd);
 }
 
-function isTelegramCommandForOtherBot(text: string, botUsername: string | null): boolean {
-  if (!botUsername) return false;
+function isTelegramScopedCommand(text: string): boolean {
   const firstToken = text.trim().split(/\s+/, 1)[0] ?? "";
-  if (!firstToken.startsWith("/") || !firstToken.includes("@")) return false;
+  return firstToken.startsWith("/") && firstToken.includes("@");
+}
+
+function isTelegramCommandForOtherBot(text: string, botUsername: string | null): boolean {
+  if (!botUsername || !isTelegramScopedCommand(text)) return false;
+  const firstToken = text.trim().split(/\s+/, 1)[0] ?? "";
   return firstToken.split("@", 2)[1]?.toLowerCase() !== botUsername.toLowerCase();
 }
 
@@ -1522,7 +1526,13 @@ export async function startTelegramGateway(
         ].filter((m): m is TelegramMessage => Boolean(m));
 
         for (const msg of incomingMessages) {
-          if (isTelegramCommandForOtherBot(getMessageText(msg), identity.username)) continue;
+          const chatType = msg.chat.type;
+          const isGroup = chatType === "group" || chatType === "supergroup";
+          const text = getMessageText(msg);
+          if (
+            isTelegramCommandForOtherBot(text, identity.username) ||
+            (isGroup && !identity.username && isTelegramScopedCommand(text))
+          ) continue;
 
           // Re-resolve the per-group maps from live settings for THIS message:
           // the gateway config is captured once at boot, so without this a group
@@ -1533,8 +1543,6 @@ export async function startTelegramGateway(
           // Group trigger check (requires bot identity; done here, not in the
           // pure mapping function, so tests can exercise telegramMessageToInbound
           // without needing botUsername/botId populated).
-          const chatType = msg.chat.type;
-          const isGroup = chatType === "group" || chatType === "supergroup";
           if (isGroup) {
             const _r = groupTriggerReason(msg, identity);
             // Full same-brain mode bypasses the @-mention/command/reply gate:

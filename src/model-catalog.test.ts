@@ -95,6 +95,24 @@ describe("unified model catalog", () => {
     expect(presentLaunchedModel(undefined)).toBeUndefined();
   });
 
+  test("uses laneApi for mapped legacy choices and the native default provider", () => {
+    const laneApi = { baseUrl: "https://cp.test", keychainService: "svc-cp" };
+    const mapping = { opus: "gpt-6.1-sol" };
+    expect(getModelChoices(mapping, providers(), laneApi)[0]).toEqual({
+      name: "laneApi: GPT 6.1 Sol (gpt-6.1-sol)",
+      value: "opus",
+    });
+    expect(resolveModelChoice("laneApi: GPT 6.1 Sol (gpt-6.1-sol)", mapping, providers(), laneApi)).toBe(
+      "opus"
+    );
+    expect(presentConfiguredModel("", undefined, { laneApi })).toEqual({
+      requestedId: "default",
+      backendId: "default",
+      name: "default",
+      provider: "laneApi",
+    });
+  });
+
   test("keeps unknown backend ids raw and native default free of mapping.default", () => {
     expect(modelDisplayName("custom-backend-9")).toBe("custom-backend-9");
     for (const empty of ["", "  "]) {

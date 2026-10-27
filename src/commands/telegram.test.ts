@@ -33,6 +33,8 @@ import type {
 } from "./telegram";
 import { resolveGroupCwd } from "./telegram-egress";
 import { workspaceKey } from "../router/session-key";
+import { setLaneOverride } from "../broker/lane-overrides";
+import { executeLaneModelCommand } from "./lane-model-command";
 
 describe("scoped legacy chat ACL", () => {
   const config = {
@@ -1541,6 +1543,55 @@ describe("getUpdates offset durability", () => {
     expect(sent.filter((message) => message.text === "MODEL-OK")).toHaveLength(0);
   });
 
+  test("scoped group /model is dropped when bot identity is unavailable", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      respondToAllGroupMessages: true,
+    };
+    const updates = [
+      {
+        update_id: 5352,
+        message: {
+          message_id: 96,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: -100, type: "supergroup" },
+          text: "/model@OtherBot 2",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    const capture = makeCapturingFetch(updates, sent);
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes("/getMe")) {
+        return new Response(JSON.stringify({ ok: false, description: "identity unavailable" }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return capture(input, init);
+    }) as typeof fetch;
+    let forwarded = 0;
+    const calls: string[] = [];
+    await startTelegramGateway(
+      config,
+      async () => {
+        forwarded++;
+        return { seq: 1, inserted: true };
+      },
+      undefined,
+      undefined,
+      tempDir,
+      async (_sessionKey, command) => {
+        calls.push(command);
+        return "MODEL-OK";
+      }
+    );
+    expect(forwarded).toBe(0);
+    expect(calls).toEqual([]);
+    expect(sent.filter((message) => message.text === "MODEL-OK")).toHaveLength(0);
+  });
+
   test("/peek is intercepted (not forwarded) and routed to onDaemonCommand", async () => {
     const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
     const updates = [
@@ -1871,6 +1922,36 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
     );
     expect(reply).toContain("idle");
     expect(reply).toContain("configured: Kimi 3.1 Pro");
+  });
+
+  test("/status renders a stale configured route as invalid", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "hermes-tg-model-status-"));
+    try {
+      const overrideFile = join(dir, "overrides.json");
+      setLaneOverride("/project", { model: "removed:old-model" }, overrideFile);
+      const reply = await buildTelegramDaemonReply(
+        "workspace:aaaa1111",
+        "/status",
+        { chatType: "private", arg: null, cwd: "/project" },
+        makeDeps({
+          modelLane: async ({ cwd, arg, includeChoices }) => {
+            const result = await executeLaneModelCommand({
+              cwd,
+              arg,
+              includeChoices,
+              globalModel: "sonnet",
+              overrideFile,
+              lane: null,
+            });
+            return result.message;
+          },
+        })
+      );
+      expect(reply).toContain("No active lane");
+      expect(reply).toContain("configured: unavailable (invalid route)");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("/compact still returns the not-wired notice", async () => {

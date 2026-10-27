@@ -39,7 +39,7 @@ export async function executeLaneModelCommand(
   if (!arg) return report(input);
 
   const clearing = arg.toLowerCase() === CLEAR_VALUE;
-  const value = clearing ? null : resolveModelChoice(arg, input.modelMapping, input.laneProviders);
+  const value = clearing ? null : resolveModelChoice(arg, input.modelMapping, input.laneProviders, input.laneApi);
   if (!clearing && !value) {
     return {
       kind: "invalid",
@@ -89,7 +89,15 @@ export async function executeLaneModelCommand(
 
 function report(input: LaneModelCommandInput): LaneModelCommandResult {
   const current = readLaneOverride(input.cwd, input.overrideFile);
-  const configured = presentConfiguredModel(current?.model ?? input.globalModel, input.modelMapping, input);
+  let configuredName = "unavailable (invalid route)";
+  let configuredProvider: string | undefined;
+  try {
+    const configured = presentConfiguredModel(current?.model ?? input.globalModel, input.modelMapping, input);
+    configuredName = configured.name;
+    configuredProvider = configured.provider;
+  } catch {
+    // A removed provider must not hide the last-known live route.
+  }
   const source = current?.model ? "channel override" : "daemon default";
   const active = input.lane?.state === "live"
     ? presentLaunchedModel(input.lane.launchModel, input.lane.fallbackPlan, input.lane.launchProvider)
@@ -97,8 +105,8 @@ function report(input: LaneModelCommandInput): LaneModelCommandResult {
   const unavailable = `unavailable${input.lane ? ` (${input.lane.state})` : " (no active lane)"}`;
   const lines = [
     `🎛️ 呢個 channel 條 lane \`${input.cwd}\` / this channel's lane`,
-    `• configured: ${configured.name} (next lane spawn; ${source})`,
-    ...(configured.provider ? [`• configured provider: ${configured.provider} (next lane spawn)`] : []),
+    `• configured: ${configuredName} (next lane spawn; ${source})`,
+    ...(configuredProvider ? [`• configured provider: ${configuredProvider} (next lane spawn)`] : []),
   ];
   if (input.lane !== undefined) {
     lines.push(
@@ -112,7 +120,7 @@ function report(input: LaneModelCommandInput): LaneModelCommandResult {
   if (input.effort) lines.push(`• effort: ${input.effort}`);
   if (input.includeChoices) {
     lines.push("", "Available models / 可用 model:");
-    getModelChoices(input.modelMapping, input.laneProviders).forEach((choice, index) => {
+    getModelChoices(input.modelMapping, input.laneProviders, input.laneApi).forEach((choice, index) => {
       lines.push(`${index + 1}. ${choice.name}`);
     });
     lines.push("用 `/model <編號或名>` 轉，`/model default` 清除 override / use a number or name; default clears");

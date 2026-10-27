@@ -2080,7 +2080,7 @@ async function registerSlashCommands(token: string): Promise<void> {
   // Discovery failures must never block boot — fall back to the hardcoded
   // baseline by passing an empty skill list.
   const skills = await discoverSkills().catch(() => [] as never[]);
-  const commands = buildSlashCommandList(skills, getModelChoices(getSettings().modelMapping, getSettings().laneProviders));
+  const commands = buildSlashCommandList(skills, getModelChoices(getSettings().modelMapping, getSettings().laneProviders, getSettings().laneApi));
 
   await discordApi(
     token,
