@@ -587,7 +587,7 @@ describe("session supervisor (stubbed spawn)", () => {
         expect(JSON.stringify(settings)).not.toContain("gpt-global");
         expect(JSON.stringify(settings)).not.toContain("gpt-fallback");
       }
-      expect(argvOf(calls, "/tmp/kimi")).toContain("--model claude-sonnet-4-6");
+      expect(argvOf(calls, "/tmp/kimi")).toContain("--model 'claude-sonnet-4-6[1m]'");
       expect(argvOf(calls, "/tmp/openai")).toContain("--model claude-sonnet-4-6");
 
       const root = join(dir, "lane-env");
@@ -3533,6 +3533,16 @@ describe("session supervisor (stubbed spawn)", () => {
       model: "claude-sonnet-4-6",
       left: ["claude-opus-5"],
     });
+    await h.sup.shutdown();
+  });
+
+  test("auth_unavailable hop: notices use friendly backend names", async () => {
+    const h = makeHopSup(noAuthPane("claude"), ["gpt-6.1-sol"]);
+    await h.start();
+    await h.breach();
+    expect(h.statuses.filter((t) => t.startsWith("🔀"))).toEqual([
+      "🔀 Claude 所有 credential 都用唔到（503 auth_unavailable），轉用 GPT 6.1 Sol 再試 / no usable Claude credential upstream (503 auth_unavailable) — retrying on GPT 6.1 Sol",
+    ]);
     await h.sup.shutdown();
   });
 

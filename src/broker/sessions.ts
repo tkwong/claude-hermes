@@ -67,7 +67,7 @@ import { cleanupStaleLaneEnvs, createLaneEnvHandoff, LANE_ENV_NAMES, type LaneEn
  */
 const PROTOCOL_LOOKBACK_MS = 60_000;
 import { isNativeModelId, type LaneFallbackPlan, planLaneFallback, resolveMappedModel, resolvePlanModel } from "./lane-fallback";
-import { resolveLaneRoute, type LaneProviderMap, type LaneRoute } from "./lane-providers";
+import { modelDisplayName, resolveLaneRoute, type LaneProviderMap, type LaneRoute } from "./lane-providers";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -3497,7 +3497,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       const target = resolvePlanModel(m, entry.fallbackPlan);
       log(`sweep: lane ${sk} recovery ladder: canary failed on ${leftWire}, passed on ${target}; hopping (owed ${owedS}s)`);
       try {
-        onStatus?.(sk, `🔀 ${leftWire} 上游連簡單 request 都覆唔到，轉用 ${target} 再試 / ${leftWire} failed a trivial request upstream — retrying on ${target}`);
+        onStatus?.(sk, `🔀 ${modelDisplayName(leftWire)} 上游連簡單 request 都覆唔到，轉用 ${modelDisplayName(target)} 再試 / ${modelDisplayName(leftWire)} failed a trivial request upstream — retrying on ${modelDisplayName(target)}`);
       } catch {
         /* never crash the sweep */
       }
@@ -3937,7 +3937,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 const hopPos = cooledClaudePool ? hopChain.indexOf(cooldownHop) + 1 : hopIndex + 1;
                 log(`sweep: lane ${entry.sessionKey} SLA breach on a model cooldown (${cooled}${cooledClaudePool ? ", whole Claude pool" : ""}: ${upstreamBlock?.line}); hopping to ${target} (${hopPos}/${hopChain.length}), owed ${owedS}s`);
                 try {
-                  onStatus?.(entry.sessionKey, `🔀 ${cooled} 上游 cooling down（429），轉用 ${target} 再試 / ${cooled} cooling down upstream — retrying on ${target}`);
+                  onStatus?.(entry.sessionKey, `🔀 ${modelDisplayName(cooled)} 上游 cooling down（429），轉用 ${modelDisplayName(target)} 再試 / ${modelDisplayName(cooled)} cooling down upstream — retrying on ${modelDisplayName(target)}`);
                 } catch {
                   /* never crash the sweep */
                 }
@@ -3956,7 +3956,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                 const providers = noAuthProviders.join(",");
                 log(`sweep: lane ${entry.sessionKey} SLA breach on auth_unavailable (${providers}: ${upstreamBlock?.line}); hopping to ${target}, owed ${owedS}s`);
                 try {
-                  onStatus?.(entry.sessionKey, `🔀 Claude 所有 credential 都用唔到（503 auth_unavailable），轉用 ${target} 再試 / no usable Claude credential upstream (503 auth_unavailable) — retrying on ${target}`);
+                  onStatus?.(entry.sessionKey, `🔀 Claude 所有 credential 都用唔到（503 auth_unavailable），轉用 ${modelDisplayName(target)} 再試 / no usable Claude credential upstream (503 auth_unavailable) — retrying on ${modelDisplayName(target)}`);
                 } catch {
                   /* never crash the sweep */
                 }

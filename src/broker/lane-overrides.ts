@@ -29,23 +29,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { hermesDir } from "../paths";
+import { MODEL_CHOICES } from "./lane-providers";
+export { MODEL_CHOICES };
 
 /** `claude --effort <level>` (v2.1.235). */
 export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type LaneEffort = (typeof EFFORT_LEVELS)[number];
-
-/**
- * Model values offered by `/model`. Aliases, not pinned ids: `claude --model`
- * documents 'fable' / 'opus' / 'sonnet' as "the latest model" aliases, so an
- * alias keeps tracking the current generation instead of rotting into a
- * hardcoded date-stamped id the next time a model ships.
- */
-export const MODEL_CHOICES = [
-  { name: "Opus — strongest (default)", value: "opus" },
-  { name: "Sonnet — faster, cheaper", value: "sonnet" },
-  { name: "Haiku — fastest, cheapest", value: "haiku" },
-  { name: "Fable", value: "fable" },
-] as const;
 
 /** Sentinel choice meaning "drop the override, fall back to the global setting". */
 export const CLEAR_VALUE = "default";

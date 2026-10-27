@@ -304,9 +304,40 @@ and at most 16 named-provider aliases.
 
 A bare `/model` and `/status` distinguish configured route/backend from the
 last-spawn provider/backend; no live lane means active is unavailable, and an
-invalid persisted route is reported as invalid rather than throwing. Real provider
-canaries and runtime settings/keychain changes are deployment work, not part of the
-provider-profile code change.
+invalid persisted route is reported as invalid rather than throwing. Friendly
+names come from the shared catalog (for example `GPT 6.1 Sol` and
+`Kimi 3.1 Pro`); unknown wire ids stay raw. Normal reports use the supervisor's
+last-spawn route and fallback plan, including the existing caveat that
+CC-internal fallback is not tracked. They do not inspect live transcripts;
+transcript `message.model` is canary evidence, not a status data source.
+
+The unified catalog has 13 settable routes plus `default`: four legacy choices,
+four direct-Claude choices, and these five named routes. The named profiles are
+isolated canary examples, not new fleet defaults; Luna is experimental and is
+never a default or a global subagent model.
+
+| route | wire model |
+|---|---|
+| `openai:sol` | `gpt-6.1-sol` |
+| `openai:astra` | `gpt-6-astra` |
+| `openai:luna` | `gpt-6-luna` |
+| `kimi:k3.1-pro` | `kimi-k3.1-pro` |
+| `kimi:k3.1-pro-highspeed` | `kimi-k3.1-pro-highspeed` |
+
+Air's Kimi default and mini/VM107's GPT defaults remain machine configuration,
+unchanged by the catalog. Every provider profile must have a nonempty `models`
+map; an empty later profile is rejected just like an empty first one. Only
+`kimi-k3.1-pro` has the approved 1,000,000-token compact window. Highspeed and
+Luna have no inferred window.
+
+Telegram `/model` accepts a number, friendly name, or full `provider:model`
+route and persists the canonical full route without changing effort. Invalid
+input and failed writes never recycle; a failed recycle is reported separately
+from a failed write. `/status` appends the same configured/last-spawn report.
+Group commands scoped to another bot are ignored.
+
+Real provider canaries and runtime settings/keychain changes are deployment
+work, not part of the provider-profile code change.
 
 `emailWatcher` turns `watch_task` email watches from deadline-only into real
 wakes: `{ "accounts": [{ "email", "serviceAccountKeyFile" } | { "email",

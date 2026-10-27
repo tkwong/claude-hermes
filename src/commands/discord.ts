@@ -32,8 +32,9 @@ import {
 } from "../broker/lane-overrides";
 import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
-import { resolveMappedModel, resolvePlanModel } from "../broker/lane-fallback";
-import { isLaneModelChoice, laneModelChoices, resolveLaneRoute } from "../broker/lane-providers";
+import { resolveMappedModel } from "../broker/lane-fallback";
+import { isLaneModelChoice } from "../broker/lane-providers";
+import { getModelChoices, modelDisplayName, presentConfiguredModel, presentLaunchedModel } from "../model-catalog";
 import type { SessionEntry, SessionSupervisor } from "../broker/sessions";
 
 // --- Discord API constants ---
@@ -2079,7 +2080,7 @@ async function registerSlashCommands(token: string): Promise<void> {
   // Discovery failures must never block boot — fall back to the hardcoded
   // baseline by passing an empty skill list.
   const skills = await discoverSkills().catch(() => [] as never[]);
-  const commands = buildSlashCommandList(skills, laneModelChoices(getSettings().laneProviders));
+  const commands = buildSlashCommandList(skills, getModelChoices(getSettings().modelMapping, getSettings().laneProviders, getSettings().laneApi));
 
   await discordApi(
     token,
@@ -2759,8 +2760,8 @@ export const COMMAND_NOTICES = {
     lane?: Pick<SessionEntry, "state" | "launchModel" | "launchProvider" | "fallbackPlan"> | null,
     configuredProvider?: string,
   ) => {
-    const active = lane?.state === "live" && lane.launchModel
-      ? resolvePlanModel(lane.launchModel, lane.fallbackPlan)
+    const active = lane?.state === "live"
+      ? presentLaunchedModel(lane.launchModel, lane.fallbackPlan, lane.launchProvider)
       : undefined;
     const activeProvider = lane?.state === "live" && lane.launchProvider
       ? `${lane.launchProvider} (last spawn)`
@@ -2769,10 +2770,10 @@ export const COMMAND_NOTICES = {
       `🎛️ 呢個 channel 條 lane \`${cwd}\` / this channel's lane`,
       `• model: ${model}`,
       ...(configuredProvider ? [`• configured provider: ${configuredProvider} (next lane spawn)`] : []),
-      ...(backend ? [`• configured backend: ${backend} (next lane spawn)`] : []),
+      ...(backend ? [`• configured backend: ${modelDisplayName(backend)} (next lane spawn)`] : []),
       ...(lane !== undefined && (configuredProvider || lane?.launchProvider) ? [`• active provider: ${activeProvider}`] : []),
       ...(lane !== undefined ? [
-        `• active backend: ${active ? `${active} (last spawn)` : `unavailable${lane ? ` (${lane.state})` : " (no active lane)"}`}`,
+        `• active backend: ${active ? `${active.name} (last spawn)` : `unavailable${lane ? ` (${lane.state})` : " (no active lane)"}`}`,
       ] : []),
       ...(lane?.fallbackPlan?.fallbackModel?.length ? ["CC 內部 fallback 未追蹤 / CC-internal fallback not tracked"] : []),
       `• effort: ${effort}`,
@@ -2780,7 +2781,7 @@ export const COMMAND_NOTICES = {
     ].join("\n");
   },
   laneTierSet: (field: string, value: string, recycled: boolean, backend?: string) => {
-    const label = backend && backend !== value ? `${value} → ${backend}` : value;
+    const label = backend && backend !== value ? `${value} → ${modelDisplayName(backend)}` : value;
     return recycled
       ? `🎛️ ${field} 改咗做 **${label}**,條 lane recycle 緊 / ${field} set to ${label} — lane recycling`
       : `🎛️ ${field} 改咗做 **${label}**,下次開 lane 生效 / ${field} set to ${label} — applies on next lane spawn`;
@@ -2807,8 +2808,8 @@ export function describeLaneModelRoute(
   settings: Pick<Settings, "laneApi" | "laneProviders" | "modelMapping">,
 ): { provider?: string; backend: string } {
   try {
-    const route = resolveLaneRoute(value, settings);
-    return { provider: route.provider, backend: route.wireModel || "default" };
+    const presentation = presentConfiguredModel(value, settings.modelMapping, settings);
+    return { provider: presentation.provider, backend: presentation.name };
   } catch {
     return { backend: "unavailable (invalid route)" };
   }
@@ -2819,8 +2820,8 @@ export function formatBrokerLaneStatus(
   now = Date.now(),
 ): string {
   const age = Math.round((now - lane.lastPongAt) / 1000);
-  const backend = lane.launchModel ? resolvePlanModel(lane.launchModel, lane.fallbackPlan) : undefined;
-  const model = backend ? `; model: ${lane.requestedModel || "default"} → ${backend}` : "";
+  const backend = presentLaunchedModel(lane.launchModel, lane.fallbackPlan, lane.launchProvider);
+  const model = backend ? `; model: ${lane.requestedModel || "default"} → ${backend.name}` : "";
   const configuredProvider = lane.requestedProvider ? `; configured provider: ${lane.requestedProvider}` : "";
   const activeProvider = lane.launchProvider
     ? `; active provider: ${lane.state === "live" ? lane.launchProvider : `unavailable (${lane.state})`}`
@@ -3013,11 +3014,11 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           ? COMMAND_NOTICES.laneTierCleared(
               field,
               describeLaneTier(undefined, field === "model" ? globalSettings.model : globalSettings.effort) +
-                (field === "model" && globalSettings.modelMapping ? ` → ${resolveMappedModel(globalSettings.model, globalSettings.modelMapping)}` : ""),
+                (field === "model" && globalSettings.modelMapping ? ` → ${modelDisplayName(resolveMappedModel(globalSettings.model, globalSettings.modelMapping))}` : ""),
               recycled,
             )
           : COMMAND_NOTICES.laneTierSet(field, value, recycled,
-              field === "model" ? resolveLaneRoute(value, globalSettings).wireModel : undefined),
+              field === "model" ? presentConfiguredModel(value, globalSettings.modelMapping, globalSettings).name : undefined),
       });
       return;
     }
@@ -3062,7 +3063,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
           `Session: \`${session.sessionId.slice(0, 8)}\``,
           `Turns: ${(session as any).turnCount ?? 0}`,
           `Model: ${settings.model || "default"}` +
-            (settings.modelMapping ? ` → ${resolveMappedModel(settings.model, settings.modelMapping)}` : ""),
+            (settings.modelMapping ? ` → ${modelDisplayName(resolveMappedModel(settings.model, settings.modelMapping))}` : ""),
           `Security: ${settings.security.level}`,
           `Created: ${session.createdAt}`,
           `Last used: ${session.lastUsedAt}`,

@@ -675,16 +675,30 @@ export function extractTelegramCommandArg(text: string): string | null {
  * onDaemonCommand hook rather than forwarded to the model as a <command-name>
  * prompt it can only pretend to satisfy (#90).
  */
-const TELEGRAM_DAEMON_COMMANDS = new Set(["/reset", "/compact", "/status", "/peek", "/watch"]);
+const TELEGRAM_DAEMON_COMMANDS = new Set(["/reset", "/compact", "/status", "/peek", "/watch", "/model"]);
 
 /** The reply sent when a daemon-control command is intercepted (#90). */
 export const TELEGRAM_DAEMON_COMMAND_NOTICE =
   "The /reset, /compact and /status commands aren't supported on Telegram yet — use Discord for those for now.";
 
 /** True if `text`'s leading token is a daemon-control command (/reset /compact /status /peek /watch). */
-export function isTelegramDaemonCommand(text: string): boolean {
+export function isTelegramDaemonCommand(text: string, botUsername?: string | null): boolean {
+  const firstToken = text.trim().split(/\s+/, 1)[0] ?? "";
+  const scopedBot = firstToken.includes("@") ? firstToken.split("@", 2)[1]?.toLowerCase() : undefined;
+  if (scopedBot && botUsername && scopedBot !== botUsername.toLowerCase()) return false;
   const cmd = extractTelegramCommand(text);
   return cmd !== null && TELEGRAM_DAEMON_COMMANDS.has(cmd);
+}
+
+function isTelegramScopedCommand(text: string): boolean {
+  const firstToken = text.trim().split(/\s+/, 1)[0] ?? "";
+  return firstToken.startsWith("/") && firstToken.includes("@");
+}
+
+function isTelegramCommandForOtherBot(text: string, botUsername: string | null): boolean {
+  if (!botUsername || !isTelegramScopedCommand(text)) return false;
+  const firstToken = text.trim().split(/\s+/, 1)[0] ?? "";
+  return firstToken.split("@", 2)[1]?.toLowerCase() !== botUsername.toLowerCase();
 }
 
 // ---------------------------------------------------------------------------
@@ -778,6 +792,12 @@ export interface TelegramDaemonDeps {
   getLaneState: (sessionKey: string) => string | null;
   capturePane: (sessionKey: string) => string | null;
   listLanes: () => TelegramPeekLane[];
+  modelLane: (input: {
+    cwd: string;
+    sessionKey: string;
+    arg: string | null;
+    includeChoices: boolean;
+  }) => Promise<string>;
 }
 
 /**
@@ -790,16 +810,23 @@ export interface TelegramDaemonDeps {
 export async function buildTelegramDaemonReply(
   sessionKey: string,
   command: string,
-  ctx: { chatType: string; arg: string | null },
+  ctx: { chatType: string; arg: string | null; cwd?: string },
   deps: TelegramDaemonDeps,
 ): Promise<string> {
   if (command === "/reset") {
     await deps.resetLane(sessionKey);
     return "🔄 Broker lane reset — next turn starts a fresh conversation.";
   }
+  if (command === "/model") {
+    if (!ctx.cwd) return "No project directory is available for this lane.";
+    return deps.modelLane({ cwd: ctx.cwd, sessionKey, arg: ctx.arg, includeChoices: true });
+  }
   if (command === "/status") {
     const state = deps.getLaneState(sessionKey);
-    return state ? `Lane \`${sessionKey.slice(0, 12)}\`: ${state}` : "No active lane for this chat yet.";
+    const status = state ? `Lane \`${sessionKey.slice(0, 12)}\`: ${state}` : "No active lane for this chat yet.";
+    if (!ctx.cwd) return status;
+    const model = await deps.modelLane({ cwd: ctx.cwd, sessionKey, arg: null, includeChoices: false });
+    return `${status}\n\n${model}`;
   }
   if (command === "/peek" || command === "/watch") {
     return buildTelegramPeekReply({
@@ -1405,7 +1432,7 @@ export async function startTelegramGateway(
   onDaemonCommand?: (
     sessionKey: string,
     command: string,
-    ctx: { chatType: string; arg: string | null },
+    ctx: { chatType: string; arg: string | null; cwd: string },
   ) => Promise<string>,
 ): Promise<void> {
   const workCwd = cwd ?? process.cwd();
@@ -1499,6 +1526,14 @@ export async function startTelegramGateway(
         ].filter((m): m is TelegramMessage => Boolean(m));
 
         for (const msg of incomingMessages) {
+          const chatType = msg.chat.type;
+          const isGroup = chatType === "group" || chatType === "supergroup";
+          const text = getMessageText(msg);
+          if (
+            isTelegramCommandForOtherBot(text, identity.username) ||
+            (isGroup && !identity.username && isTelegramScopedCommand(text))
+          ) continue;
+
           // Re-resolve the per-group maps from live settings for THIS message:
           // the gateway config is captured once at boot, so without this a group
           // added to settings.json stays invisible to ingress until a restart
@@ -1508,8 +1543,6 @@ export async function startTelegramGateway(
           // Group trigger check (requires bot identity; done here, not in the
           // pure mapping function, so tests can exercise telegramMessageToInbound
           // without needing botUsername/botId populated).
-          const chatType = msg.chat.type;
-          const isGroup = chatType === "group" || chatType === "supergroup";
           if (isGroup) {
             const _r = groupTriggerReason(msg, identity);
             // Full same-brain mode bypasses the @-mention/command/reply gate:
@@ -1528,7 +1561,7 @@ export async function startTelegramGateway(
           if (
             fromId !== undefined &&
             isTelegramAllowed(fromId, msgConfig, msg.chat.id) &&
-            isTelegramDaemonCommand(getMessageText(msg))
+            isTelegramDaemonCommand(getMessageText(msg), identity.username)
           ) {
             // #90: route to the real daemon handler (reset/status the lane) when
             // wired; otherwise fall back to the static "not supported" notice.
@@ -1551,7 +1584,7 @@ export async function startTelegramGateway(
             const sessionKey = workspaceKey(cmdCwd);
             // chatType + arg only exist here: extractTelegramCommand drops the
             // argument, and chat type never reaches the supervisor otherwise.
-            const ctx = { chatType, arg: extractTelegramCommandArg(getMessageText(msg)) };
+            const ctx = { chatType, arg: extractTelegramCommandArg(getMessageText(msg)), cwd: cmdCwd };
             const reply = onDaemonCommand
               ? await onDaemonCommand(sessionKey, cmd, ctx).catch(() => TELEGRAM_DAEMON_COMMAND_NOTICE)
               : TELEGRAM_DAEMON_COMMAND_NOTICE;

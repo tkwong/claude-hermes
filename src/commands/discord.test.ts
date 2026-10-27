@@ -1437,10 +1437,10 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
 
   test("model notices distinguish logical choice from mapped backend", () => {
     expect(COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol")).toContain(
-      "backend: gpt-6.1-sol"
+      "backend: GPT 6.1 Sol"
     );
     expect(COMMAND_NOTICES.laneTierSet("model", "fable", true, "gpt-6-astra")).toContain(
-      "fable → gpt-6-astra"
+      "fable → GPT 6 Astra"
     );
     expect(COMMAND_NOTICES.laneTierSet("effort", "max", true)).not.toContain("backend");
   });
@@ -1454,14 +1454,14 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
         skipped: [],
       },
     });
-    expect(report).toContain("configured backend: gpt-6.1-sol");
-    expect(report).toContain("active backend: gpt-6-astra (last spawn)");
-    expect(report).not.toContain("active backend: gpt-6.1-sol");
+    expect(report).toContain("configured backend: GPT 6.1 Sol");
+    expect(report).toContain("active backend: GPT 6 Astra (last spawn)");
+    expect(report).not.toContain("active backend: GPT 6.1 Sol");
   });
 
   test("model report does not claim a configured backend is active when no lane is running", () => {
     const absent = COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol", null);
-    expect(absent).toContain("configured backend: gpt-6.1-sol");
+    expect(absent).toContain("configured backend: GPT 6.1 Sol");
     expect(absent).toContain("active backend: unavailable");
     const held = COMMAND_NOTICES.laneTierReport("/tmp/p", "opus", "max", "gpt-6.1-sol", {
       state: "backoff",
@@ -1469,7 +1469,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
       fallbackPlan: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, skipped: [] },
     });
     expect(held).toContain("active backend: unavailable (backoff)");
-    expect(held).not.toContain("active backend: gpt-6.1-sol");
+    expect(held).not.toContain("active backend: GPT 6.1 Sol");
   });
 
   test("model report retains the live backend when the configured mapping has changed", () => {
@@ -1478,8 +1478,8 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
       launchModel: "claude-sonnet-4-6",
       fallbackPlan: { modelOverrides: { "claude-sonnet-4-6": "gpt-6.1-sol" }, skipped: [] },
     });
-    expect(report).toContain("configured backend: gpt-6-astra");
-    expect(report).toContain("active backend: gpt-6.1-sol (last spawn)");
+    expect(report).toContain("configured backend: GPT 6 Astra");
+    expect(report).toContain("active backend: GPT 6.1 Sol (last spawn)");
     expect(report).toContain("next lane spawn");
   });
 
@@ -1499,8 +1499,8 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     );
     expect(report).toContain("configured provider: kimi (next lane spawn)");
     expect(report).toContain("active provider: laneApi (last spawn)");
-    expect(report).toContain("configured backend: kimi-k3.1-pro");
-    expect(report).toContain("active backend: gpt-6.1-sol (last spawn)");
+    expect(report).toContain("configured backend: Kimi 3.1 Pro");
+    expect(report).toContain("active backend: GPT 6.1 Sol (last spawn)");
   });
 
   test("model report marks active provider unavailable without a live lane", () => {
@@ -1528,7 +1528,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     };
     expect(describeLaneModelRoute("kimi:k3.1-pro", settings)).toEqual({
       provider: "kimi",
-      backend: "kimi-k3.1-pro",
+      backend: "Kimi 3.1 Pro",
     });
     expect(() => describeLaneModelRoute("removed:old-model", settings)).not.toThrow();
     expect(describeLaneModelRoute("removed:old-model", settings)).toEqual({
@@ -1552,7 +1552,7 @@ describe("COMMAND_NOTICES — bilingual house style", () => {
     expect(line).toContain("pong 3s ago");
     expect(line).toContain("configured provider: kimi");
     expect(line).toContain("active provider: kimi");
-    expect(line).toContain("model: k3.1-pro → kimi-k3.1-pro");
+    expect(line).toContain("model: k3.1-pro → Kimi 3.1 Pro");
 
     const backingOff = formatBrokerLaneStatus(
       { ...lane, state: "backoff", requestedProvider: "kimi", launchProvider: "laneApi" },

@@ -60,6 +60,12 @@ describe("parseLaneProviders", () => {
     expect(() => parseLaneProviders({ "bad provider": kimiProfile() })).toThrow(/provider id/i);
   });
 
+  test("rejects an empty model map even after a valid profile", () => {
+    expect(() =>
+      parseLaneProviders({ kimi: kimiProfile(), broken: { ...kimiProfile(), models: {} } })
+    ).toThrow(/at least one model/);
+  });
+
   test("rejects more than 16 named-provider aliases", () => {
     const models = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`m${i}`, `wire-${i}`]));
     expect(() => parseLaneProviders({ kimi: { ...kimiProfile(), models } })).toThrow(/16/);
@@ -78,7 +84,7 @@ describe("laneModelChoices", () => {
       "claude:fable",
     ]);
     expect(choices).toContainEqual({
-      name: "kimi: k3.1-pro → kimi-k3.1-pro",
+      name: "kimi: Kimi 3.1 Pro (kimi-k3.1-pro)",
       value: "kimi:k3.1-pro",
     });
     expect(new Set(choices.map((choice) => choice.value)).size).toBe(choices.length);
