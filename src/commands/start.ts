@@ -12,6 +12,7 @@ import {
 } from "../broker/degraded-alert";
 import { claimGatewayLock, releaseGatewayLock } from "../broker/gateway-lock";
 import { readLaneOverride } from "../broker/lane-overrides";
+import { executeLaneModelCommand } from "./lane-model-command";
 import { createForwardGate, type ForwardGate } from "./forward-cooldown";
 import {
   getSettings,
@@ -1811,13 +1812,32 @@ export async function start(args: string[] = []) {
       const tgDaemonCommand = async (
         sessionKey: string,
         command: string,
-        ctx: { chatType: string; arg: string | null },
+        ctx: { chatType: string; arg: string | null; cwd: string },
       ): Promise<string> =>
         buildTelegramDaemonReply(sessionKey, command, ctx, {
           resetLane: (key) => supervisor.resetLane(key),
           getLaneState: (key) => supervisor.get(key)?.state ?? null,
           capturePane: (key) => supervisor.capturePane(key),
           listLanes: () => supervisor.list().map((e) => ({ sessionKey: e.sessionKey, cwd: e.cwd })),
+          modelLane: async ({ cwd, sessionKey: key, arg, includeChoices }) => {
+            const settings = getSettings();
+            const lane = supervisor.get(key) ?? null;
+            const result = await executeLaneModelCommand({
+              cwd,
+              arg,
+              globalModel: settings.model,
+              modelMapping: settings.modelMapping,
+              laneApi: settings.laneApi,
+              laneProviders: settings.laneProviders,
+              lane,
+              effort: readLaneOverride(cwd)?.effort ?? settings.effort,
+              includeChoices,
+              recycleLane: lane
+                ? () => supervisor.recycleSession(key, "operator /model", true)
+                : undefined,
+            });
+            return result.message;
+          },
         });
       if (tgToken && tgUseBroker) {
         // #79: refuse a second getUpdates long-poll on the same bot token from a

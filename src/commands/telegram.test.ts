@@ -146,13 +146,16 @@ describe("telegram gateway mapping", () => {
     expect(isTelegramAllowed(42, { groupDirectories: {}, allowedUserIds: [42] })).toBe(true);
   });
 
-  test("isTelegramDaemonCommand matches /reset /compact /status (scoped + cased), not others (#90)", () => {
+  test("isTelegramDaemonCommand matches daemon commands and only the intended bot", () => {
     expect(isTelegramDaemonCommand("/reset")).toBe(true);
     expect(isTelegramDaemonCommand("/compact now please")).toBe(true);
-    expect(isTelegramDaemonCommand("/Status@testbot")).toBe(true); // @bot-scoped + mixed case
-    expect(isTelegramDaemonCommand("/deploy")).toBe(false); // non-daemon command still forwards
-    expect(isTelegramDaemonCommand("reset")).toBe(false); // not a slash-command
-    expect(isTelegramDaemonCommand("hello /reset")).toBe(false); // command must lead
+    expect(isTelegramDaemonCommand("/Status@testbot")).toBe(true);
+    expect(isTelegramDaemonCommand("/Model@testbot Kimi 3.1 Pro")).toBe(true);
+    expect(isTelegramDaemonCommand("/model@OtherBot 2", "testbot")).toBe(false);
+    expect(isTelegramDaemonCommand("/model@testbot 2", "testbot")).toBe(true);
+    expect(isTelegramDaemonCommand("/deploy")).toBe(false);
+    expect(isTelegramDaemonCommand("reset")).toBe(false);
+    expect(isTelegramDaemonCommand("hello /reset")).toBe(false);
   });
 });
 
@@ -1451,6 +1454,93 @@ describe("getUpdates offset durability", () => {
     expect(sent.some((s) => (s.text ?? "").includes("ROUTED-RESET-OK"))).toBe(true);
   });
 
+  test("/model is intercepted with its cwd and friendly-name argument, then replies exactly once", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+    };
+    const updates = [
+      {
+        update_id: 5350,
+        message: {
+          message_id: 94,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: 42, type: "private" },
+          text: "/Model@testbot   Kimi 3.1 Pro ",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+    let forwarded = 0;
+    const calls: Array<{ command: string; cwd?: string; arg?: string | null }> = [];
+    await startTelegramGateway(
+      config,
+      async () => {
+        forwarded++;
+        return { seq: 1, inserted: true };
+      },
+      undefined,
+      undefined,
+      tempDir,
+      async (_sessionKey, command, ctx) => {
+        calls.push({ command, cwd: ctx.cwd, arg: ctx.arg });
+        return "MODEL-OK";
+      }
+    );
+    expect(forwarded).toBe(0);
+    expect(calls).toEqual([
+      {
+        command: "/model",
+        cwd: resolveGroupCwd("42", {}),
+        arg: "Kimi 3.1 Pro",
+      },
+    ]);
+    expect(sent.filter((message) => message.text === "MODEL-OK")).toHaveLength(1);
+  });
+
+  test("/model scoped to another bot is ignored in respondToAll same-brain groups", async () => {
+    const config: TelegramGatewayConfig = {
+      token: "fake-token",
+      allowedUserIds: [42],
+      groupDirectories: {},
+      respondToAllGroupMessages: true,
+    };
+    const updates = [
+      {
+        update_id: 5351,
+        message: {
+          message_id: 95,
+          from: { id: 42, username: "alice", first_name: "Alice" },
+          chat: { id: -100, type: "supergroup" },
+          text: "/model@OtherBot 2",
+        },
+      },
+    ];
+    const sent: Array<{ text?: string }> = [];
+    globalThis.fetch = makeCapturingFetch(updates, sent) as typeof fetch;
+    let forwarded = 0;
+    const calls: string[] = [];
+    await startTelegramGateway(
+      config,
+      async () => {
+        forwarded++;
+        return { seq: 1, inserted: true };
+      },
+      undefined,
+      undefined,
+      tempDir,
+      async (_sessionKey, command) => {
+        calls.push(command);
+        return "MODEL-OK";
+      }
+    );
+    expect(forwarded).toBe(0);
+    expect(calls).toEqual([]);
+    expect(sent.filter((message) => message.text === "MODEL-OK")).toHaveLength(0);
+  });
+
   test("/peek is intercepted (not forwarded) and routed to onDaemonCommand", async () => {
     const config: TelegramGatewayConfig = { token: "fake-token", allowedUserIds: [42], groupDirectories: {} };
     const updates = [
@@ -1703,6 +1793,7 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
       getLaneState: () => null,
       capturePane: () => "PANE-TEXT",
       listLanes: () => lanes,
+      modelLane: async () => "MODEL-REPORT",
       ...overrides,
     };
   }
@@ -1737,6 +1828,49 @@ describe("buildTelegramDaemonReply — command dispatch", () => {
 
     const none = await buildTelegramDaemonReply("workspace:zzzz", "/status", dmCtx, makeDeps());
     expect(none).toContain("No active lane");
+  });
+
+  test("/model delegates to the shared operation with the gateway cwd", async () => {
+    const calls: Array<{
+      cwd: string;
+      sessionKey: string;
+      arg: string | null;
+      includeChoices: boolean;
+    }> = [];
+    const reply = await buildTelegramDaemonReply(
+      "workspace:aaaa1111",
+      "/model",
+      { chatType: "private", arg: "Kimi 3.1 Pro", cwd: "/project" },
+      makeDeps({
+        modelLane: async (input) => {
+          calls.push(input);
+          return "Kimi 3.1 Pro — lane recycling";
+        },
+      })
+    );
+    expect(calls).toEqual([
+      {
+        cwd: "/project",
+        sessionKey: "workspace:aaaa1111",
+        arg: "Kimi 3.1 Pro",
+        includeChoices: true,
+      },
+    ]);
+    expect(reply).toBe("Kimi 3.1 Pro — lane recycling");
+  });
+
+  test("/status appends the model report when cwd is available", async () => {
+    const reply = await buildTelegramDaemonReply(
+      "workspace:aaaa1111",
+      "/status",
+      { chatType: "private", arg: null, cwd: "/project" },
+      makeDeps({
+        getLaneState: () => "idle",
+        modelLane: async () => "configured: Kimi 3.1 Pro",
+      })
+    );
+    expect(reply).toContain("idle");
+    expect(reply).toContain("configured: Kimi 3.1 Pro");
   });
 
   test("/compact still returns the not-wired notice", async () => {
