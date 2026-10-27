@@ -64,6 +64,7 @@ export type ModelMapping = Readonly<Record<string, string>>;
 const BACKEND_COMPACT_WINDOWS = new Map([
   ["gpt-6.1-sol", 800000],
   ["gpt-6-astra", 800000],
+  ["kimi-k3.1-pro", 1000000],
 ]);
 
 function bareModelId(model: string): string {

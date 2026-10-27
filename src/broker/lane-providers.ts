@@ -1,5 +1,34 @@
-import { MODEL_CHOICES } from "./lane-overrides";
 import { resolveMappedModel } from "./lane-fallback";
+
+export const MODEL_CHOICES = [
+  { name: "Claude Opus (latest alias)", value: "opus" },
+  { name: "Claude Sonnet (latest alias)", value: "sonnet" },
+  { name: "Claude Haiku (latest alias)", value: "haiku" },
+  { name: "Claude Fable (latest alias)", value: "fable" },
+] as const;
+
+const BACKEND_NAMES: Readonly<Record<string, string>> = {
+  "claude-opus-5-5": "Claude Opus 5.5",
+  "claude-sonnet-5-5": "Claude Sonnet 5.5",
+  "claude-fable-5-1": "Claude Fable 5.1",
+  "claude-sonnet-4-6": "Claude Sonnet 4.6",
+  "claude-sonnet-4-6[1m]": "Claude Sonnet 4.6 (1M)",
+  "claude-haiku-4-5-20251001": "Claude Haiku 4.5",
+  "claude-haiku-4-5-20251001[1m]": "Claude Haiku 4.5 (1M)",
+  "claude-opus-4-6": "Claude Opus 4.6",
+  "gpt-6.1-sol": "GPT 6.1 Sol",
+  "gpt-6-astra": "GPT 6 Astra",
+  "gpt-6-luna": "GPT 6 Luna",
+  "kimi-k3.1-pro": "Kimi 3.1 Pro",
+  "kimi-k3.1-pro-highspeed": "Kimi 3.1 Pro Highspeed",
+};
+
+export function modelDisplayName(backendId: string): string {
+  const id = backendId.trim();
+  const normalized = id.toLowerCase();
+  if (Object.hasOwn(BACKEND_NAMES, normalized)) return BACKEND_NAMES[normalized]!;
+  return MODEL_CHOICES.find((choice) => choice.value === normalized)?.name ?? id;
+}
 
 export interface LaneApi {
   baseUrl: string;
@@ -58,8 +87,9 @@ export function parseLaneProviders(raw: unknown): LaneProviderMap | undefined {
       if (typeof rawWire !== "string" || !rawWire.trim()) throw new Error(`invalid wire model for ${id}:${alias}`);
       models[alias] = rawWire.trim();
     }
-    namedModels += Object.keys(models).length;
-    if (namedModels === 0) throw new Error(`lane provider ${id} requires at least one model`);
+    const profileModelCount = Object.keys(models).length;
+    if (profileModelCount === 0) throw new Error(`lane provider ${id} requires at least one model`);
+    namedModels += profileModelCount;
     out[id] = { baseUrl, keychainService, models };
   }
   if (namedModels > MAX_NAMED_MODELS) throw new Error("laneProviders allows at most 16 named-provider model aliases");
@@ -74,7 +104,7 @@ export function laneModelChoices(providers?: LaneProviderMap): { name: string; v
   ];
   for (const [provider, profile] of Object.entries(providers ?? {})) {
     for (const [alias, wire] of Object.entries(profile.models)) {
-      choices.push({ name: `${provider}: ${alias} → ${wire}`, value: `${provider}:${alias}` });
+      choices.push({ name: `${provider}: ${modelDisplayName(wire)} (${wire})`, value: `${provider}:${alias}` });
     }
   }
   if (choices.length > MAX_SETTABLE_CHOICES) throw new Error("lane model choices exceed the 24 settable-choice limit");

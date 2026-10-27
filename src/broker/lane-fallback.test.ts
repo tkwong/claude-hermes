@@ -155,6 +155,12 @@ describe("backend context budget", () => {
     });
   }
 
+  test("Kimi 3.1 Pro gets a 1M window without guessing highspeed or Luna", () => {
+    expect(planLaneFallback(undefined, "kimi-k3.1-pro")).toHaveProperty("autoCompactWindow", 1000000);
+    expect(planLaneFallback(undefined, "kimi-k3.1-pro-highspeed")).not.toHaveProperty("autoCompactWindow");
+    expect(planLaneFallback(undefined, "gpt-6-luna")).not.toHaveProperty("autoCompactWindow");
+  });
+
   test("the default native fallback does not shrink the mapped primary's 1M budget", () => {
     const plan = planLaneFallback(["claude-sonnet-5-5"], "claude-opus-5-5", DEFAULT_DECOY_POOL, {
       "claude-opus-5-5": "gpt-6.1-sol",
