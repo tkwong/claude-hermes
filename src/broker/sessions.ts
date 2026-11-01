@@ -884,6 +884,9 @@ export function installChannelShim(
   const backup = `${target}.orig-backup`;
   if (!existsSync(backup)) copyFileSync(target, backup);
   copyFileSync(shimPath, target);
+  for (const name of ["completion-verifier.ts", "transcript-evidence.ts"]) {
+    copyFileSync(join(dirname(shimPath), name), join(dir, name));
+  }
   return target;
 }
 
@@ -901,7 +904,11 @@ export function installedShimSha(home: string = pluginHome()): string {
   try {
     const dir = channelPluginDir("discord@claude-plugins-official", home);
     if (!dir) return "none";
-    return createHash("sha256").update(readFileSync(join(dir, "server.ts"))).digest("hex").slice(0, 8);
+    const hash = createHash("sha256");
+    for (const name of ["server.ts", "completion-verifier.ts", "transcript-evidence.ts"]) {
+      hash.update(name).update("\0").update(readFileSync(join(dir, name))).update("\0");
+    }
+    return hash.digest("hex").slice(0, 8);
   } catch {
     return "unknown";
   }

@@ -34,6 +34,8 @@ import {
   descendantPids,
   distillFrame,
   hasInteractiveSelector,
+  installChannelShim,
+  installedShimSha,
   parsePsTable,
   parseSelectorOptions,
   parseTopMem,
@@ -166,6 +168,40 @@ describe("buildChannelOnlyMcpConfig (the escape hatch --strict-mcp-config needs)
     const [ok] = fakeHome("0.0.4", '{"mcpServers":{"discord":{"command":"bun"}}}');
     expect(channelPluginDir("discord", ok)).toBeNull();
     rmSync(ok, { recursive: true, force: true });
+  });
+
+  test("installs all shim modules byte-identically and preserves the vendor backup", () => {
+    const [home, dir] = fakeHome("0.0.4", null);
+    const shimPath = join(import.meta.dir, "..", "shim", "channel-shim.ts");
+    const moduleNames = ["channel-shim.ts", "completion-verifier.ts", "transcript-evidence.ts"];
+
+    expect(installChannelShim(shimPath, "discord@claude-plugins-official", home)).toBe(
+      join(dir, "server.ts")
+    );
+    const firstHash = installedShimSha(home);
+    expect(readFileSync(join(dir, "server.ts.orig-backup"), "utf8")).toBe("// shim\n");
+    for (const name of moduleNames) {
+      const installedName = name === "channel-shim.ts" ? "server.ts" : name;
+      expect(readFileSync(join(dir, installedName))).toEqual(
+        readFileSync(join(import.meta.dir, "..", "shim", name))
+      );
+    }
+
+    installChannelShim(shimPath, "discord@claude-plugins-official", home);
+    expect(installedShimSha(home)).toBe(firstHash);
+    expect(readFileSync(join(dir, "server.ts.orig-backup"), "utf8")).toBe("// shim\n");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  test("changing only one installed verifier module changes the shim fingerprint", () => {
+    const [home, dir] = fakeHome("0.0.4", null);
+    const shimPath = join(import.meta.dir, "..", "shim", "channel-shim.ts");
+    installChannelShim(shimPath, "discord@claude-plugins-official", home);
+    const before = installedShimSha(home);
+
+    writeFileSync(join(dir, "completion-verifier.ts"), "// changed module\n");
+    expect(installedShimSha(home)).not.toBe(before);
+    rmSync(home, { recursive: true, force: true });
   });
 });
 
