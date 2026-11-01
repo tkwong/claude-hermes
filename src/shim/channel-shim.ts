@@ -788,50 +788,65 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       return { isError: true, content: [{ type: "text", text: "silent completion requires an inbound scope; pass completed_seqs" }] };
     }
     const scopedSeq = completedSeqs?.length === 1 ? completedSeqs[0] : undefined;
-    if (
+    const queue = unansweredSeqsByChat.get(a.chat_id);
+    const scoped =
       isFinal &&
       !silent &&
       (!a.files || a.files.length === 0) &&
       scopedSeq !== undefined &&
-      unansweredSeqsByChat.get(a.chat_id)?.includes(scopedSeq)
-    ) {
-      const decision = await verifyFinalReply(
-        { chatId: a.chat_id, seq: scopedSeq },
-        {
-          candidate: a.text,
-          inbounds: inboundTextsByChat.get(a.chat_id) ?? [],
-          generation: inboundGenerations.get(a.chat_id) ?? 0,
-        },
-      );
-      if (decision.action === "retry") {
-        return { isError: true, content: [{ type: "text", text: decision.feedback ?? "Revise the final reply." }] };
+      queue?.length === 1 &&
+      queue[0] === scopedSeq
+        ? { chatId: a.chat_id, seq: scopedSeq }
+        : undefined;
+    const sendReply = async () => {
+      if (scoped) {
+        const currentQueue = unansweredSeqsByChat.get(scoped.chatId);
+        if (!currentQueue?.includes(scoped.seq)) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "This inbound was already completed; the duplicate candidate was not sent." }],
+          };
+        }
+        if (currentQueue.length === 1 && currentQueue[0] === scoped.seq) {
+          const decision = await verifyFinalReply(scoped, {
+            candidate: a.text,
+            inbounds: inboundTextsByChat.get(a.chat_id) ?? [],
+            generation: inboundGenerations.get(a.chat_id) ?? 0,
+          });
+          if (decision.action === "retry") {
+            return {
+              isError: true,
+              content: [{ type: "text", text: decision.feedback ?? "Revise the final reply." }],
+            };
+          }
+        }
       }
-    }
-    const ack = await rpcReply({
-      chat_id: a.chat_id,
-      text: a.text,
-      reply_to: a.reply_to,
-      files: a.files,
-      completed_seqs: completedSeqs,
-      final: completedSeqs !== undefined,
-      silent,
-    });
-    if (!ack.ok) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: ack.error ?? "reply failed" }],
-      };
-    }
-    if (completedSeqs) {
-      for (const completedSeq of completedSeqs) verifierRepairs.delete(`${a.chat_id}:${completedSeq}`);
-      for (const [chat, queue] of unansweredSeqsByChat) {
-        const remaining = queue.filter((s) => !completedSeqs.includes(s));
-        if (remaining.length) unansweredSeqsByChat.set(chat, remaining);
-        else unansweredSeqsByChat.delete(chat);
+      const ack = await rpcReply({
+        chat_id: a.chat_id,
+        text: a.text,
+        reply_to: a.reply_to,
+        files: a.files,
+        completed_seqs: completedSeqs,
+        final: completedSeqs !== undefined,
+        silent,
+      });
+      if (!ack.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: ack.error ?? "reply failed" }],
+        };
       }
-    }
-    // Don't echo the broker's "sent" for a reply that was deliberately not sent.
-    return { content: [{ type: "text", text: silent ? "silent-ack (nothing posted)" : ack.id }] };
+      if (completedSeqs) {
+        for (const completedSeq of completedSeqs) verifierRepairs.delete(`${a.chat_id}:${completedSeq}`);
+        for (const [chat, queue] of unansweredSeqsByChat) {
+          const remaining = queue.filter((s) => !completedSeqs.includes(s));
+          if (remaining.length) unansweredSeqsByChat.set(chat, remaining);
+          else unansweredSeqsByChat.delete(chat);
+        }
+      }
+      return { content: [{ type: "text", text: silent ? "silent-ack (nothing posted)" : ack.id }] };
+    };
+    return scoped ? withVerifierSerial(`${scoped.chatId}:${scoped.seq}`, sendReply) : sendReply();
   }
   // POC sink: append to a log file.
   appendFileSync(
@@ -1002,6 +1017,7 @@ const unansweredSeqsByChat = new Map<string, number[]>();
 const inboundTextsByChat = new Map<string, Array<{ seq: number; text: string }>>();
 const inboundGenerations = new Map<string, number>();
 const verifierRepairs = new Map<string, number>();
+const verifierSerials = new Map<string, Promise<void>>();
 // Highest inbound seq already EMITTED to the parent Claude session. Seqs are
 // monotonic per broker and replay is ordered, so a simple high-water mark
 // dedups broker->session delivery: a row pushed live then replayed (or replayed
@@ -1306,6 +1322,23 @@ function recordVerifierEvent(
   } catch {}
 }
 
+async function withVerifierSerial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = verifierSerials.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  verifierSerials.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (verifierSerials.get(key) === tail) verifierSerials.delete(key);
+  }
+}
+
 async function verifyFinalReply(
   payload: { chatId: string; seq: number },
   context: { candidate: string; inbounds: Array<{ seq: number; text: string }>; generation: number },
@@ -1343,7 +1376,12 @@ async function verifyFinalReply(
       Date.now() - startedAt,
       errorCode,
     );
-    return { action: "send" };
+    return completionGateAction({
+      judgment: { verdict: "complete", reason: "" },
+      mode: profile.mode,
+      repairCount,
+      generationChanged: (inboundGenerations.get(payload.chatId) ?? 0) !== context.generation,
+    });
   }
 
   const latencyMs = Date.now() - startedAt;

@@ -212,6 +212,20 @@ describe("channel-shim completion verifier", () => {
     expect(getRow(db, first)?.state).toBe("answered");
   });
 
+  test("an already-pipelined default reply bypasses v1 even with one completed seq", async () => {
+    writeProfile("enforce");
+    const first = await inbound("pipeline one");
+    const second = await inbound("pipeline two");
+    const before = judgeCalls;
+    const result = await callReply({ text: "pipeline answer" });
+    expect(result.isError).toBeUndefined();
+    expect(judgeCalls).toBe(before);
+    expect(getRow(db, first)?.state).toBe("answered");
+    expect(getRow(db, second)?.state).toBe("delivered");
+    writeProfile("enforce", false);
+    await callReply({ text: "pipeline cleanup", completed_seqs: [second] });
+  });
+
   test("shadow records an incomplete verdict but sends the candidate unchanged", async () => {
     const seq = await inbound("shadow goal");
     judgeQueue.push({ kind: "verdict", verdict: "incomplete", reason: "missing artifact" });
@@ -273,6 +287,31 @@ describe("channel-shim completion verifier", () => {
     expect(getRow(db, seq)?.state).toBe("answered");
   });
 
+  test("concurrent replies for one seq allow only one initial rejection", async () => {
+    writeProfile("enforce");
+    const seq = await inbound("concurrent repair");
+    judgeQueue.push(
+      { kind: "verdict", verdict: "incomplete", reason: "first concurrent gap" },
+      { kind: "verdict", verdict: "incomplete", reason: "second concurrent gap" }
+    );
+    let release!: () => void;
+    judgeGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const judgeBefore = judgeCalls;
+    const repliesBefore = replies.length;
+    const first = callReply({ text: "first concurrent candidate" });
+    await waitForJudgeCalls(judgeBefore + 1);
+    const second = callReply({ text: "second concurrent candidate" });
+    release();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.isError).toBe(true);
+    expect(secondResult.isError).toBeUndefined();
+    expect(judgeCalls).toBe(judgeBefore + 2);
+    expect(replies).toHaveLength(repliesBefore + 1);
+    expect(getRow(db, seq)?.state).toBe("answered");
+  });
+
   test("needs_input returns the judge's specific question as feedback without sending", async () => {
     writeProfile("enforce");
     const seq = await inbound("ambiguous request");
@@ -330,6 +369,35 @@ describe("channel-shim completion verifier", () => {
     expect(getRow(db, original)?.state).toBe("answered");
     expect(getRow(db, newer)?.state).toBe("answered");
   });
+
+  for (const kind of ["timeout", "malformed"] as const) {
+    test(`a newer inbound fences a stale candidate after judge ${kind}`, async () => {
+      writeProfile("enforce");
+      const original = await inbound(`${kind} original`);
+      let release!: () => void;
+      judgeGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      judgeQueue.push(
+        kind === "timeout"
+          ? { kind: "verdict", verdict: "incomplete", reason: "late", delayMs: 150 }
+          : { kind: "malformed" }
+      );
+      const callsBefore = judgeCalls;
+      const pending = callReply({ text: `${kind} stale candidate` });
+      await waitForJudgeCalls(callsBefore + 1);
+      const newer = await inbound(`${kind} followup`);
+      release();
+      const result = await pending;
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain("Newer user message");
+      expect(replies.some((reply) => reply.text === `${kind} stale candidate`)).toBe(false);
+      expect(getRow(db, original)?.state).toBe("delivered");
+      expect(getRow(db, newer)?.state).toBe("delivered");
+      writeProfile("enforce", false);
+      await callReply({ text: `${kind} cleanup`, completed_seqs: [original, newer] });
+    });
+  }
 
   test("disabling the profile restores normal egress on the next reply", async () => {
     const seq = await inbound("disabled gate");
