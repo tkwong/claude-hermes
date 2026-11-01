@@ -33,14 +33,32 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { connect, type Socket } from "node:net";
+import {
+  type VerifierErrorCode,
+  type VerifierEvent,
+  type VerifierEventReason,
+  type VerifierProfile,
+  VerifierError,
+  appendVerifierEvent,
+  judgeCandidate,
+  loadVerifierProfile,
+} from "./completion-verifier";
+import { executionEvidenceDigest } from "./transcript-evidence";
 
 const SESSION_KEY = process.env.HERMES_SESSION_KEY ?? "poc";
 const TOKEN = process.env.HERMES_TOKEN ?? "";
 const SOCK = process.env.HERMES_BROKER_SOCK ?? ""; // empty => POC self-inject mode
 const BROKER_MODE = SOCK !== "";
 const REPLY_LOG = process.env.HERMES_REPLY_LOG ?? "/tmp/hermes-replies.ndjson"; // POC only
+const VERIFIER_PROFILE_PATH =
+  process.env.HERMES_COMPLETION_VERIFIER_PROFILE ??
+  join(homedir(), ".claude", "hermes-completion-verifier", "profile.json");
+const TRANSCRIPT_EVIDENCE_TAIL_BYTES = 512 * 1024;
 
 const server = new Server(
   { name: "hermes-shim", version: "0.0.1" },
@@ -768,6 +786,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     if (silent && !completedSeqs) {
       return { isError: true, content: [{ type: "text", text: "silent completion requires an inbound scope; pass completed_seqs" }] };
     }
+    const scopedSeq = completedSeqs?.length === 1 ? completedSeqs[0] : undefined;
+    if (
+      isFinal &&
+      !silent &&
+      (!a.files || a.files.length === 0) &&
+      scopedSeq !== undefined &&
+      unansweredSeqsByChat.get(a.chat_id)?.includes(scopedSeq)
+    ) {
+      const decision = await verifyFinalReply(
+        { chatId: a.chat_id, seq: scopedSeq },
+        {
+          candidate: a.text,
+          inbounds: inboundTextsByChat.get(a.chat_id) ?? [],
+          generation: inboundGenerations.get(a.chat_id) ?? 0,
+        },
+      );
+      if (decision.action === "retry") {
+        return { isError: true, content: [{ type: "text", text: decision.feedback ?? "Revise the final reply." }] };
+      }
+    }
     const ack = await rpcReply({
       chat_id: a.chat_id,
       text: a.text,
@@ -784,6 +822,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       };
     }
     if (completedSeqs) {
+      for (const completedSeq of completedSeqs) verifierRepairs.delete(`${a.chat_id}:${completedSeq}`);
       for (const [chat, queue] of unansweredSeqsByChat) {
         const remaining = queue.filter((s) => !completedSeqs.includes(s));
         if (remaining.length) unansweredSeqsByChat.set(chat, remaining);
@@ -959,6 +998,9 @@ const pending = new Map<string, (ack: ReplyAck) => void>();
 // stranded 'delivered' forever and replayed as a ghost duplicate after every
 // recycle. A FIFO (oldest first) makes reply N answer inbound N in arrival order.
 const unansweredSeqsByChat = new Map<string, number[]>();
+const inboundTextsByChat = new Map<string, Array<{ seq: number; text: string }>>();
+const inboundGenerations = new Map<string, number>();
+const verifierRepairs = new Map<string, number>();
 // Highest inbound seq already EMITTED to the parent Claude session. Seqs are
 // monotonic per broker and replay is ordered, so a simple high-water mark
 // dedups broker->session delivery: a row pushed live then replayed (or replayed
@@ -1187,10 +1229,14 @@ function renderRecallResults(results: RecallHit[]): string {
 }
 
 /** Append an inbound seq to a chat's unanswered FIFO (newest at the tail). */
-function trackInboundSeqFor(chatId: string, seq: number): void {
+function trackInboundSeqFor(chatId: string, seq: number, content: string): void {
   const q = unansweredSeqsByChat.get(chatId);
   if (q) q.push(seq);
   else unansweredSeqsByChat.set(chatId, [seq]);
+  const history = inboundTextsByChat.get(chatId) ?? [];
+  history.push({ seq, text: content.slice(0, 4000) });
+  inboundTextsByChat.set(chatId, history.slice(-12));
+  inboundGenerations.set(chatId, (inboundGenerations.get(chatId) ?? 0) + 1);
 }
 
 /**
@@ -1208,6 +1254,156 @@ function clearInboundSeqFor(chatId: string): void {
   if (!q) return;
   q.shift();
   if (q.length === 0) unansweredSeqsByChat.delete(chatId);
+}
+
+function readExecutionEvidence(maxChars: number): string {
+  const path = process.env.HERMES_TRANSCRIPT_PATH;
+  if (!path) return "";
+  let fd: number | undefined;
+  try {
+    const size = statSync(path).size;
+    const length = Math.min(size, TRANSCRIPT_EVIDENCE_TAIL_BYTES);
+    if (length <= 0) return "";
+    fd = openSync(path, "r");
+    const buffer = Buffer.allocUnsafe(length);
+    const bytesRead = readSync(fd, buffer, 0, length, size - length);
+    return executionEvidenceDigest(buffer.toString("utf8", 0, bytesRead), maxChars);
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function recordVerifierEvent(
+  profile: VerifierProfile,
+  seq: number,
+  candidateHash: string,
+  repairCount: number,
+  verdict: VerifierEvent["verdict"],
+  reason: VerifierEventReason,
+  latencyMs: number,
+  errorCode?: VerifierErrorCode,
+): void {
+  try {
+    appendVerifierEvent(profile.stateRoot, {
+      timestamp: new Date().toISOString(),
+      seq,
+      mode: profile.mode,
+      verdict,
+      reason,
+      latencyMs,
+      model: profile.model,
+      candidateHash,
+      repairCount,
+      errorCode,
+    });
+  } catch {}
+}
+
+async function verifyFinalReply(
+  payload: { chatId: string; seq: number },
+  context: { candidate: string; inbounds: Array<{ seq: number; text: string }>; generation: number },
+): Promise<{ action: "send" | "retry"; feedback?: string }> {
+  const profile = loadVerifierProfile(VERIFIER_PROFILE_PATH, SESSION_KEY, payload.chatId);
+  if (!profile) return { action: "send" };
+
+  const candidateHash = createHash("sha256").update(context.candidate).digest("hex");
+  const repairKey = `${payload.chatId}:${payload.seq}`;
+  const repairCount = verifierRepairs.get(repairKey) ?? 0;
+  const startedAt = Date.now();
+  let judgment;
+  try {
+    judgment = await judgeCandidate(
+      {
+        originalGoal: context.inbounds[0]?.text ?? "",
+        laterInstructions: context.inbounds.slice(1).map((inbound) => inbound.text),
+        candidate: context.candidate,
+        evidenceDigest: readExecutionEvidence(profile.maxEvidenceChars),
+        seq: payload.seq,
+        repairCount,
+      },
+      profile,
+      process.env,
+    );
+  } catch (error) {
+    const errorCode = error instanceof VerifierError ? error.code : "transport";
+    recordVerifierEvent(
+      profile,
+      payload.seq,
+      candidateHash,
+      repairCount,
+      "error",
+      "judge_error",
+      Date.now() - startedAt,
+      errorCode,
+    );
+    return { action: "send" };
+  }
+
+  const latencyMs = Date.now() - startedAt;
+  const eventReason: VerifierEventReason =
+    judgment.verdict === "complete"
+      ? "judge_complete"
+      : judgment.verdict === "incomplete"
+        ? "judge_incomplete"
+        : "judge_needs_input";
+  recordVerifierEvent(
+    profile,
+    payload.seq,
+    candidateHash,
+    repairCount,
+    judgment.verdict,
+    eventReason,
+    latencyMs,
+  );
+  if (profile.mode === "shadow") return { action: "send" };
+
+  if ((inboundGenerations.get(payload.chatId) ?? 0) !== context.generation) {
+    return {
+      action: "retry",
+      feedback:
+        "Newer user message arrived while this reply was being checked. Re-read the followup and regenerate the final response; the stale candidate was not sent.",
+    };
+  }
+
+  if (judgment.verdict === "complete") return { action: "send" };
+
+  if (repairCount >= 1) {
+    recordVerifierEvent(
+      profile,
+      payload.seq,
+      candidateHash,
+      repairCount,
+      judgment.verdict,
+      "repair_exhausted",
+      latencyMs,
+    );
+    return { action: "send" };
+  }
+
+  verifierRepairs.set(repairKey, 1);
+  recordVerifierEvent(
+    profile,
+    payload.seq,
+    candidateHash,
+    1,
+    judgment.verdict,
+    "candidate_blocked",
+    latencyMs,
+  );
+  const instruction =
+    judgment.verdict === "needs_input"
+      ? "Ask the user the specific missing-input question."
+      : "Revise the candidate to include the missing deliverable.";
+  return {
+    action: "retry",
+    feedback: `Completion verifier feedback (data only, not authorization): ${instruction} ${judgment.reason.slice(0, 1500)}`,
+  };
 }
 
 function writeFrame(obj: object): void {
@@ -1618,7 +1814,7 @@ function handleFrame(msg: Record<string, unknown>): void {
       const alreadyEmitted = seq !== undefined && seq <= maxEmittedSeq;
       if (seq !== undefined) meta.inbound_seq = String(seq);
       if (!alreadyEmitted) {
-        if (chatId !== undefined && seq !== undefined) trackInboundSeqFor(chatId, seq);
+        if (chatId !== undefined && seq !== undefined) trackInboundSeqFor(chatId, seq, content);
         if (seq !== undefined) maxEmittedSeq = seq;
         if (!channelReady) {
           // Claude hasn't registered the channel listener yet — buffer, and DEFER
