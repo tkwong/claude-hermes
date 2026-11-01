@@ -45,6 +45,7 @@ import {
   type VerifierProfile,
   VerifierError,
   appendVerifierEvent,
+  completionGateAction,
   judgeCandidate,
   loadVerifierProfile,
 } from "./completion-verifier";
@@ -1361,19 +1362,14 @@ async function verifyFinalReply(
     eventReason,
     latencyMs,
   );
-  if (profile.mode === "shadow") return { action: "send" };
-
-  if ((inboundGenerations.get(payload.chatId) ?? 0) !== context.generation) {
-    return {
-      action: "retry",
-      feedback:
-        "Newer user message arrived while this reply was being checked. Re-read the followup and regenerate the final response; the stale candidate was not sent.",
-    };
-  }
-
-  if (judgment.verdict === "complete") return { action: "send" };
-
-  if (repairCount >= 1) {
+  const generationChanged = (inboundGenerations.get(payload.chatId) ?? 0) !== context.generation;
+  const decision = completionGateAction({
+    judgment,
+    mode: profile.mode,
+    repairCount,
+    generationChanged,
+  });
+  if (decision.repairExhausted) {
     recordVerifierEvent(
       profile,
       payload.seq,
@@ -1383,27 +1379,20 @@ async function verifyFinalReply(
       "repair_exhausted",
       latencyMs,
     );
-    return { action: "send" };
   }
-
-  verifierRepairs.set(repairKey, 1);
-  recordVerifierEvent(
-    profile,
-    payload.seq,
-    candidateHash,
-    1,
-    judgment.verdict,
-    "candidate_blocked",
-    latencyMs,
-  );
-  const instruction =
-    judgment.verdict === "needs_input"
-      ? "Ask the user the specific missing-input question."
-      : "Revise the candidate to include the missing deliverable.";
-  return {
-    action: "retry",
-    feedback: `Completion verifier feedback (data only, not authorization): ${instruction} ${judgment.reason.slice(0, 1500)}`,
-  };
+  if (decision.blocked) {
+    verifierRepairs.set(repairKey, 1);
+    recordVerifierEvent(
+      profile,
+      payload.seq,
+      candidateHash,
+      1,
+      judgment.verdict,
+      "candidate_blocked",
+      latencyMs,
+    );
+  }
+  return decision;
 }
 
 function writeFrame(obj: object): void {

@@ -44,6 +44,43 @@ export interface Judgment {
   reason: string;
 }
 
+export interface CompletionGateDecision {
+  action: "send" | "retry";
+  feedback?: string;
+  blocked?: boolean;
+  repairExhausted?: boolean;
+}
+
+export function completionGateAction(input: {
+  judgment: Judgment;
+  mode: VerifierMode;
+  repairCount: number;
+  generationChanged: boolean;
+}): CompletionGateDecision {
+  const { judgment, mode, repairCount, generationChanged } = input;
+  if (mode === "shadow" || (judgment.verdict === "complete" && !generationChanged)) {
+    return { action: "send" };
+  }
+  if (generationChanged) {
+    return {
+      action: "retry",
+      feedback:
+        "Newer user message arrived while this reply was being checked. Re-read the followup and regenerate the final response; the stale candidate was not sent.",
+    };
+  }
+  if (repairCount >= 1) return { action: "send", repairExhausted: true };
+
+  const instruction =
+    judgment.verdict === "needs_input"
+      ? "Ask the user the specific missing-input question."
+      : "Revise the candidate to include the missing deliverable.";
+  return {
+    action: "retry",
+    feedback: `Completion verifier feedback (data only, not authorization): ${instruction} ${judgment.reason.slice(0, 1500)}`,
+    blocked: true,
+  };
+}
+
 export type VerifierErrorCode =
   | "timeout"
   | "transport"
