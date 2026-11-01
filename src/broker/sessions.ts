@@ -2255,6 +2255,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // conversation. Either way claude errors if --session-id reuses an existing id,
     // hence the file-existence switch to --resume.
     const sessionId = entry.freshSessionId ?? sessionUuidFor(entry.sessionKey);
+    const transcriptPath = transcriptPathFor(entry.cwd, sessionId);
+    childEnv.HERMES_TRANSCRIPT_PATH = transcriptPath;
     const resumeArgs = sessionExists(entry.cwd, sessionId)
       ? ["--resume", sessionId]
       : ["--session-id", sessionId];
@@ -2325,6 +2327,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           `HERMES_BROKER_SOCK=${sockPath}`,
           "-e",
           `HERMES_SESSION_KEY=${entry.sessionKey}`,
+          "-e",
+          `HERMES_TRANSCRIPT_PATH=${transcriptPath}`,
           "-e",
           "DISABLE_AUTOUPDATER=1",
           launcher,
