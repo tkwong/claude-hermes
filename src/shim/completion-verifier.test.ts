@@ -59,15 +59,18 @@ const BASE_ENV: NodeJS.ProcessEnv = {
   ANTHROPIC_AUTH_TOKEN: "test-token-not-real",
 };
 
-function writeProfile(overrides: Partial<VerifierProfile> = {}, mode = 0o600): string {
-  const profile = { ...BASE_PROFILE, ...overrides };
+function writeRawProfile(raw: string, mode = 0o600): string {
   const dir = join(tmpDir, "profile-dir");
   mkdirSync(dir, { recursive: true });
   const filePath = join(dir, "profile.json");
-  writeFileSync(filePath, JSON.stringify(profile), { mode });
+  writeFileSync(filePath, raw, { mode });
   // writeFileSync mode only applies on create; force-chmod to be sure
   chmodSync(filePath, mode);
   return filePath;
+}
+
+function writeProfile(overrides: Partial<VerifierProfile> = {}, mode = 0o600): string {
+  return writeRawProfile(JSON.stringify({ ...BASE_PROFILE, ...overrides }), mode);
 }
 
 function mockFetchJson(body: unknown, status = 200): void {
@@ -148,11 +151,7 @@ afterEach(() => {
 
 describe("loadVerifierProfile", () => {
   test("returns undefined when file does not exist", () => {
-    const result = loadVerifierProfile(
-      join(tmpDir, "nonexistent.json"),
-      "thread:discord:123",
-      "123"
-    );
+    const result = loadVerifierProfile(join(tmpDir, "nonexistent.json"), "thread:discord:123", "123");
     expect(result).toBeUndefined();
   });
 
@@ -227,6 +226,28 @@ describe("loadVerifierProfile", () => {
     const path = writeProfile({ version: 2 as unknown as 1 });
     const result = loadVerifierProfile(path, "thread:discord:123", "123");
     expect(result).toBeUndefined();
+  });
+
+  test("returns undefined when timeoutMs is Infinity", () => {
+    const raw = JSON.stringify(BASE_PROFILE).replace('"timeoutMs":5000', '"timeoutMs":1e400');
+    const path = writeRawProfile(raw);
+    expect(loadVerifierProfile(path, "thread:discord:123", "123")).toBeUndefined();
+  });
+
+  test("returns undefined when timeoutMs is fractional", () => {
+    const path = writeProfile({ timeoutMs: 1.5 });
+    expect(loadVerifierProfile(path, "thread:discord:123", "123")).toBeUndefined();
+  });
+
+  test("returns undefined when maxEvidenceChars is Infinity", () => {
+    const raw = JSON.stringify(BASE_PROFILE).replace('"maxEvidenceChars":2000', '"maxEvidenceChars":1e400');
+    const path = writeRawProfile(raw);
+    expect(loadVerifierProfile(path, "thread:discord:123", "123")).toBeUndefined();
+  });
+
+  test("returns undefined when maxEvidenceChars overflows the configured bound", () => {
+    const path = writeProfile({ maxEvidenceChars: Number.MAX_SAFE_INTEGER });
+    expect(loadVerifierProfile(path, "thread:discord:123", "123")).toBeUndefined();
   });
 });
 
@@ -326,6 +347,42 @@ describe("judgeCandidate", () => {
     }
   });
 
+  test("times out when headers arrive but the response body stalls", async () => {
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener("abort", () => {
+            controller.error(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        },
+      });
+      return Promise.resolve(
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const watchdogFailure = new Promise<never>((_resolve, reject) => {
+      watchdog = setTimeout(() => reject(new Error("watchdog: body deadline was cleared")), 500);
+    });
+
+    try {
+      await Promise.race([
+        judgeCandidate(BASE_INPUT, { ...BASE_PROFILE, timeoutMs: 100 }, BASE_ENV),
+        watchdogFailure,
+      ]);
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(VerifierError);
+      expect((err as VerifierError).code).toBe("timeout");
+    } finally {
+      if (watchdog) clearTimeout(watchdog);
+    }
+  });
+
   test("throws VerifierError(transport) on network error", async () => {
     mockFetchNetworkError();
 
@@ -388,7 +445,7 @@ describe("judgeCandidate", () => {
     expect(userContent).not.toContain("E".repeat(200));
   });
 
-  test("falls back to ANTHROPIC_API_KEY when AUTH_TOKEN is missing", async () => {
+  test("uses x-api-key when only ANTHROPIC_API_KEY is available", async () => {
     const captured: { init?: RequestInit } = {};
     globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
       captured.init = init;
@@ -408,7 +465,8 @@ describe("judgeCandidate", () => {
 
     await judgeCandidate(BASE_INPUT, BASE_PROFILE, envWithApiKey);
     const headers = captured.init?.headers as Record<string, string>;
-    expect(headers["authorization"]).toBe("Bearer fallback-key");
+    expect(headers["x-api-key"]).toBe("fallback-key");
+    expect(headers["authorization"]).toBeUndefined();
   });
 
   test("throws VerifierError(malformed) when response content array is empty", async () => {
@@ -437,21 +495,22 @@ describe("judgeCandidate", () => {
 // ---------------------------------------------------------------------------
 
 describe("appendVerifierEvent", () => {
+  const baseEvent: VerifierEvent = {
+    timestamp: "2026-11-01T00:00:00.000Z",
+    seq: 1,
+    mode: "shadow",
+    verdict: "complete",
+    reason: "judge_complete",
+    latencyMs: 150,
+    model: "claude-sonnet-4-6",
+    candidateHash: "a".repeat(64),
+    repairCount: 0,
+  };
+
   test("creates stateRoot directory with 0700 mode", () => {
     const root = join(tmpDir, "event-state");
-    const event: VerifierEvent = {
-      timestamp: new Date().toISOString(),
-      seq: 1,
-      mode: "shadow",
-      verdict: "complete",
-      reason: "ok",
-      latencyMs: 150,
-      model: "claude-sonnet-4-6",
-      candidateHash: "abc123",
-      repairCount: 0,
-    };
 
-    appendVerifierEvent(root, event);
+    appendVerifierEvent(root, baseEvent);
     expect(existsSync(root)).toBe(true);
     const stats = statSync(root);
     const mode = stats.mode & 0o777;
@@ -460,26 +519,16 @@ describe("appendVerifierEvent", () => {
 
   test("appends NDJSON line to events file", () => {
     const root = join(tmpDir, "event-ndjson");
-    const event1: VerifierEvent = {
-      timestamp: "2026-11-01T00:00:00Z",
-      seq: 1,
-      mode: "shadow",
-      verdict: "complete",
-      reason: "ok",
-      latencyMs: 100,
-      model: "claude-sonnet-4-6",
-      candidateHash: "hash1",
-      repairCount: 0,
-    };
+    const event1 = baseEvent;
     const event2: VerifierEvent = {
-      timestamp: "2026-11-01T00:00:01Z",
+      ...baseEvent,
+      timestamp: "2026-11-01T00:00:01.000Z",
       seq: 2,
       mode: "enforce",
-      verdict: "incomplete",
-      reason: "missing deliverable",
+      verdict: "error",
+      reason: "judge_error",
       latencyMs: 200,
-      model: "claude-sonnet-4-6",
-      candidateHash: "hash2",
+      candidateHash: "b".repeat(64),
       repairCount: 1,
       errorCode: "timeout",
     };
@@ -499,8 +548,57 @@ describe("appendVerifierEvent", () => {
 
     const parsed2 = JSON.parse(lines[1]);
     expect(parsed2.seq).toBe(2);
-    expect(parsed2.verdict).toBe("incomplete");
+    expect(parsed2.verdict).toBe("error");
     expect(parsed2.errorCode).toBe("timeout");
+  });
+
+  test("serializes only whitelisted fields when given extra runtime properties", () => {
+    const root = join(tmpDir, "event-extra-fields");
+    const candidateText = "secret candidate body";
+    const userText = "secret user body";
+    const toolOutput = "secret tool output";
+    const event = {
+      ...baseEvent,
+      candidate: candidateText,
+      userText,
+      toolOutput,
+    } as VerifierEvent;
+
+    appendVerifierEvent(root, event);
+    const content = readFileSync(join(root, "events.ndjson"), "utf-8");
+    expect(content).not.toContain(candidateText);
+    expect(content).not.toContain(userText);
+    expect(content).not.toContain(toolOutput);
+
+    const parsed = JSON.parse(content.trim());
+    expect(Object.keys(parsed).sort()).toEqual(
+      [
+        "timestamp",
+        "seq",
+        "mode",
+        "verdict",
+        "reason",
+        "latencyMs",
+        "model",
+        "candidateHash",
+        "repairCount",
+      ].sort()
+    );
+  });
+
+  test("rejects raw content in reason instead of writing it", () => {
+    const root = join(tmpDir, "event-raw-reason");
+    const candidateText = "This candidate text must never reach the event log";
+    const event = { ...baseEvent, reason: candidateText } as unknown as VerifierEvent;
+
+    try {
+      appendVerifierEvent(root, event);
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(VerifierError);
+      expect((err as VerifierError).code).toBe("event_invalid");
+    }
+    expect(existsSync(join(root, "events.ndjson"))).toBe(false);
   });
 
   test("event on disk contains no candidate or user text", () => {
@@ -512,19 +610,7 @@ describe("appendVerifierEvent", () => {
     const { createHash } = require("node:crypto");
     const hash = createHash("sha256").update(candidateText).digest("hex");
 
-    const event: VerifierEvent = {
-      timestamp: new Date().toISOString(),
-      seq: 99,
-      mode: "shadow",
-      verdict: "complete",
-      reason: "ok",
-      latencyMs: 50,
-      model: "claude-sonnet-4-6",
-      candidateHash: hash,
-      repairCount: 0,
-    };
-
-    appendVerifierEvent(root, event);
+    appendVerifierEvent(root, { ...baseEvent, candidateHash: hash });
     const eventsFile = join(root, "events.ndjson");
     const content = readFileSync(eventsFile, "utf-8");
 
@@ -541,34 +627,11 @@ describe("appendVerifierEvent", () => {
 
     // Write a large events file (just over 1MB)
     const eventsFile = join(root, "events.ndjson");
-    const bigLine = JSON.stringify({
-      timestamp: new Date().toISOString(),
-      seq: 0,
-      mode: "shadow",
-      verdict: "complete",
-      reason: "x".repeat(200),
-      latencyMs: 0,
-      model: "m",
-      candidateHash: "h",
-      repairCount: 0,
-    });
-    // ~260 bytes per line, need >1MB = ~4000+ lines
+    const bigLine = JSON.stringify({ ...baseEvent, reason: "judge_complete" });
     const lines = Array.from({ length: 5000 }, () => bigLine).join("\n") + "\n";
     writeFileSync(eventsFile, lines);
 
-    // Now append a new event — should trigger rotation
-    const event: VerifierEvent = {
-      timestamp: new Date().toISOString(),
-      seq: 1,
-      mode: "shadow",
-      verdict: "complete",
-      reason: "post-rotation",
-      latencyMs: 10,
-      model: "claude-sonnet-4-6",
-      candidateHash: "new",
-      repairCount: 0,
-    };
-    appendVerifierEvent(root, event);
+    appendVerifierEvent(root, { ...baseEvent, seq: 2 });
 
     // Old file should have been rotated
     expect(existsSync(join(root, "events.ndjson.old"))).toBe(true);
@@ -576,7 +639,27 @@ describe("appendVerifierEvent", () => {
     const content = readFileSync(eventsFile, "utf-8");
     const newLines = content.trim().split("\n");
     expect(newLines.length).toBe(1);
-    expect(JSON.parse(newLines[0]).seq).toBe(1);
+    expect(JSON.parse(newLines[0]).seq).toBe(2);
+  });
+
+  test("surfaces rotation failure without appending to the oversized active log", () => {
+    const root = join(tmpDir, "event-rotate-failure");
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const eventsFile = join(root, "events.ndjson");
+    const bigLine = JSON.stringify(baseEvent);
+    writeFileSync(eventsFile, Array.from({ length: 5000 }, () => bigLine).join("\n") + "\n");
+    // renameSync(file, existing-directory) fails on POSIX.
+    mkdirSync(join(root, "events.ndjson.old"));
+    const sizeBefore = statSync(eventsFile).size;
+
+    try {
+      appendVerifierEvent(root, { ...baseEvent, seq: 2 });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(VerifierError);
+      expect((err as VerifierError).code).toBe("event_io");
+    }
+    expect(statSync(eventsFile).size).toBe(sizeBefore);
   });
 });
 
