@@ -541,14 +541,20 @@ describe("judgeCandidate", () => {
 
   test("keychain subprocess has a bounded timeout", () => {
     let seenTimeout: number | undefined;
+    let seenCommand = "";
+    let seenArgs: string[] = [];
     const stalled = new Error("stalled keychain lookup");
     expect(() =>
-      readVerifierKeychainSecret("service", (_command, _args, options) => {
+      readVerifierKeychainSecret("service", (command, args, options) => {
+        seenCommand = command;
+        seenArgs = args;
         seenTimeout = options.timeout;
         throw stalled;
       })
     ).toThrow(stalled);
     expect(seenTimeout).toBe(5000);
+    expect(seenCommand).toBe("/usr/bin/security");
+    expect(seenArgs).toEqual(["find-generic-password", "-a", process.env.USER ?? "", "-s", "service", "-w"]);
   });
 
   test("throws VerifierError(malformed) when response content array is empty", async () => {
