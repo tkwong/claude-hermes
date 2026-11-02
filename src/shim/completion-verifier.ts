@@ -445,7 +445,7 @@ type KeychainExec = (
 ) => string;
 
 export function readVerifierKeychainSecret(service: string, exec: KeychainExec = execFileSync): string {
-  return exec("security", ["find-generic-password", "-s", service, "-w"], {
+  return exec("/usr/bin/security", ["find-generic-password", "-a", process.env.USER ?? "", "-s", service, "-w"], {
     timeout: 5000,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
