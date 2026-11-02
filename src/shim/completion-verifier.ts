@@ -8,6 +8,7 @@
  * Design: docs/superpowers/specs/2026-11-01-reply-completion-verifier-design.md
  */
 
+import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -28,6 +29,7 @@ export interface VerifierProfile {
   model: string;
   timeoutMs: number;
   maxEvidenceChars: number;
+  keychainService?: string;
 }
 
 export interface JudgeInput {
@@ -240,6 +242,9 @@ function isValidProfile(obj: unknown): obj is VerifierProfile {
   if (typeof p.model !== "string" || p.model.length === 0) return false;
   if (!isBoundedPositiveInteger(p.timeoutMs, MAX_TIMEOUT_MS)) return false;
   if (!isBoundedPositiveInteger(p.maxEvidenceChars, MAX_EVIDENCE_CHARS)) return false;
+  if (p.keychainService !== undefined && (typeof p.keychainService !== "string" || p.keychainService.length === 0)) {
+    return false;
+  }
 
   return true;
 }
@@ -270,7 +275,8 @@ function isBoundedPositiveInteger(value: unknown, maximum: number): value is num
 export async function judgeCandidate(
   input: JudgeInput,
   profile: VerifierProfile,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  readSecret: (service: string) => string = readKeychainSecret,
 ): Promise<Judgment> {
   // Enforce candidate size limit
   if (input.candidate.length > MAX_CANDIDATE_CHARS) {
@@ -284,14 +290,24 @@ export async function judgeCandidate(
   const boundedEvidence = input.evidenceDigest.slice(0, profile.maxEvidenceChars);
 
   const baseUrl = env.ANTHROPIC_BASE_URL ?? "";
-  const authToken = env.ANTHROPIC_AUTH_TOKEN?.trim() ?? "";
+  let authToken = env.ANTHROPIC_AUTH_TOKEN?.trim() ?? "";
   const apiKey = env.ANTHROPIC_API_KEY?.trim() ?? "";
 
-  if (!baseUrl || (!authToken && !apiKey)) {
-    throw new VerifierError(
-      "transport",
-      "Missing ANTHROPIC_BASE_URL or auth credential in environment"
-    );
+  if (!baseUrl) {
+    throw new VerifierError("transport", "Missing ANTHROPIC_BASE_URL in environment");
+  }
+  if (!authToken && !apiKey && profile.keychainService) {
+    try {
+      authToken = readSecret(profile.keychainService).trim();
+    } catch {
+      throw new VerifierError("transport", "Verifier keychain credential is unavailable");
+    }
+    if (!authToken) {
+      throw new VerifierError("transport", "Verifier keychain credential is empty");
+    }
+  }
+  if (!authToken && !apiKey) {
+    throw new VerifierError("transport", "Missing judge auth credential");
   }
 
   const headers: Record<string, string> = {
@@ -421,6 +437,13 @@ export function appendVerifierEvent(root: string, event: VerifierEvent): void {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+function readKeychainSecret(service: string): string {
+  return execFileSync("security", ["find-generic-password", "-s", service, "-w"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+}
 
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === "AbortError";

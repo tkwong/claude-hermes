@@ -228,6 +228,11 @@ describe("loadVerifierProfile", () => {
     expect(result).toBeUndefined();
   });
 
+  test("returns undefined when keychainService is empty", () => {
+    const path = writeProfile({ keychainService: "" });
+    expect(loadVerifierProfile(path, "thread:discord:123", "123")).toBeUndefined();
+  });
+
   test("returns undefined when timeoutMs is Infinity", () => {
     const raw = JSON.stringify(BASE_PROFILE).replace('"timeoutMs":5000', '"timeoutMs":1e400');
     const path = writeRawProfile(raw);
@@ -467,6 +472,70 @@ describe("judgeCandidate", () => {
     const headers = captured.init?.headers as Record<string, string>;
     expect(headers["x-api-key"]).toBe("fallback-key");
     expect(headers["authorization"]).toBeUndefined();
+  });
+
+  test("uses the profile keychain service when env credentials are absent", async () => {
+    const captured: { init?: RequestInit } = {};
+    const services: string[] = [];
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      captured.init = init;
+      return Promise.resolve(
+        new Response(
+          JSON.stringify(anthropicResponse(JSON.stringify({ verdict: "complete", reason: "ok" }))),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }
+        )
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    await judgeCandidate(
+      BASE_INPUT,
+      { ...BASE_PROFILE, keychainService: "husky-proxy-token" },
+      { ANTHROPIC_BASE_URL: "http://fake-anthropic.invalid" },
+      (service) => {
+        services.push(service);
+        return "keychain-test-token";
+      }
+    );
+    expect(services).toEqual(["husky-proxy-token"]);
+    const headers = captured.init?.headers as Record<string, string>;
+    expect(headers.authorization).toBe("Bearer keychain-test-token");
+    expect(headers["x-api-key"]).toBeUndefined();
+  });
+
+  test("environment credentials win without reading the keychain", async () => {
+    mockFetchJson(anthropicResponse(JSON.stringify({ verdict: "complete", reason: "ok" })));
+    await judgeCandidate(BASE_INPUT, { ...BASE_PROFILE, keychainService: "unused" }, BASE_ENV, () => {
+      throw new Error("keychain must not be read");
+    });
+  });
+
+  test("keychain read failures normalize to transport without calling fetch", async () => {
+    let fetchCalled = false;
+    globalThis.fetch = (() => {
+      fetchCalled = true;
+      return Promise.reject(new Error("must not fetch"));
+    }) as unknown as typeof globalThis.fetch;
+    const services: string[] = [];
+    try {
+      await judgeCandidate(
+        BASE_INPUT,
+        { ...BASE_PROFILE, keychainService: "missing-service" },
+        { ANTHROPIC_BASE_URL: "http://fake-anthropic.invalid" },
+        (service) => {
+          services.push(service);
+          throw new Error("not found");
+        }
+      );
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(VerifierError);
+      expect((err as VerifierError).code).toBe("transport");
+    }
+    expect(services).toEqual(["missing-service"]);
+    expect(fetchCalled).toBe(false);
   });
 
   test("throws VerifierError(malformed) when response content array is empty", async () => {
