@@ -34,6 +34,8 @@ import {
   descendantPids,
   distillFrame,
   hasInteractiveSelector,
+  installChannelShim,
+  installedShimSha,
   parsePsTable,
   parseSelectorOptions,
   parseTopMem,
@@ -166,6 +168,40 @@ describe("buildChannelOnlyMcpConfig (the escape hatch --strict-mcp-config needs)
     const [ok] = fakeHome("0.0.4", '{"mcpServers":{"discord":{"command":"bun"}}}');
     expect(channelPluginDir("discord", ok)).toBeNull();
     rmSync(ok, { recursive: true, force: true });
+  });
+
+  test("installs all shim modules byte-identically and preserves the vendor backup", () => {
+    const [home, dir] = fakeHome("0.0.4", null);
+    const shimPath = join(import.meta.dir, "..", "shim", "channel-shim.ts");
+    const moduleNames = ["channel-shim.ts", "completion-verifier.ts", "transcript-evidence.ts"];
+
+    expect(installChannelShim(shimPath, "discord@claude-plugins-official", home)).toBe(
+      join(dir, "server.ts")
+    );
+    const firstHash = installedShimSha(home);
+    expect(readFileSync(join(dir, "server.ts.orig-backup"), "utf8")).toBe("// shim\n");
+    for (const name of moduleNames) {
+      const installedName = name === "channel-shim.ts" ? "server.ts" : name;
+      expect(readFileSync(join(dir, installedName))).toEqual(
+        readFileSync(join(import.meta.dir, "..", "shim", name))
+      );
+    }
+
+    installChannelShim(shimPath, "discord@claude-plugins-official", home);
+    expect(installedShimSha(home)).toBe(firstHash);
+    expect(readFileSync(join(dir, "server.ts.orig-backup"), "utf8")).toBe("// shim\n");
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  test("changing only one installed verifier module changes the shim fingerprint", () => {
+    const [home, dir] = fakeHome("0.0.4", null);
+    const shimPath = join(import.meta.dir, "..", "shim", "channel-shim.ts");
+    installChannelShim(shimPath, "discord@claude-plugins-official", home);
+    const before = installedShimSha(home);
+
+    writeFileSync(join(dir, "completion-verifier.ts"), "// changed module\n");
+    expect(installedShimSha(home)).not.toBe(before);
+    rmSync(home, { recursive: true, force: true });
   });
 });
 
@@ -812,6 +848,9 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(args.some((a) => a.startsWith("HERMES_BROKER_SOCK=") && a.includes("broker.sock"))).toBe(true);
     expect(args).toContain("HERMES_SESSION_KEY=workspace:abc123");
     expect(args.some((a) => a.startsWith("HERMES_TOKEN="))).toBe(false);
+    const transcriptPath = transcriptPathFor("/tmp/projA", sessionUuidFor("workspace:abc123"));
+    expect(args).toContain(`HERMES_TRANSCRIPT_PATH=${transcriptPath}`);
+    expect(newSession?.env?.HERMES_TRANSCRIPT_PATH).toBe(transcriptPath);
     // First spawn (no transcript on disk for /tmp/projA) → --session-id with the
     // lane's deterministic uuid, so a later respawn can --resume it.
     expect(joined).toContain("--session-id");
@@ -932,6 +971,9 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.ensureSession("workspace:rc", "/tmp/p");
     const firstSpawn = calls.find((c) => c.args[0] === "new-session");
     expect(firstSpawn?.args.join(" ")).toContain("--resume"); // normally resumes
+    const resumedPath = transcriptPathFor("/tmp/p", deterministicId);
+    expect(firstSpawn?.args).toContain(`HERMES_TRANSCRIPT_PATH=${resumedPath}`);
+    expect(firstSpawn?.env?.HERMES_TRANSCRIPT_PATH).toBe(resumedPath);
     sup.markPong("workspace:rc");
     // A BOOT failure (claude crashed before hello — the resume-crash signature).
     await sup.recycleSession("workspace:rc", "connect timeout (no hello)"); // threshold=1 → breaker-open
@@ -944,6 +986,11 @@ describe("session supervisor (stubbed spawn)", () => {
     expect(joined).toContain("--session-id"); // fresh session
     expect(joined).not.toContain("--resume"); // NOT the poisoned transcript
     expect(joined).not.toContain(deterministicId); // a brand-new id
+    const freshId = sup.get("workspace:rc")?.freshSessionId;
+    expect(freshId).toBeDefined();
+    const freshPath = transcriptPathFor("/tmp/p", freshId!);
+    expect(halfOpen?.args).toContain(`HERMES_TRANSCRIPT_PATH=${freshPath}`);
+    expect(halfOpen?.env?.HERMES_TRANSCRIPT_PATH).toBe(freshPath);
     await sup.shutdown();
   });
 

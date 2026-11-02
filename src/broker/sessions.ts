@@ -884,6 +884,9 @@ export function installChannelShim(
   const backup = `${target}.orig-backup`;
   if (!existsSync(backup)) copyFileSync(target, backup);
   copyFileSync(shimPath, target);
+  for (const name of ["completion-verifier.ts", "transcript-evidence.ts"]) {
+    copyFileSync(join(dirname(shimPath), name), join(dir, name));
+  }
   return target;
 }
 
@@ -901,7 +904,11 @@ export function installedShimSha(home: string = pluginHome()): string {
   try {
     const dir = channelPluginDir("discord@claude-plugins-official", home);
     if (!dir) return "none";
-    return createHash("sha256").update(readFileSync(join(dir, "server.ts"))).digest("hex").slice(0, 8);
+    const hash = createHash("sha256");
+    for (const name of ["server.ts", "completion-verifier.ts", "transcript-evidence.ts"]) {
+      hash.update(name).update("\0").update(readFileSync(join(dir, name))).update("\0");
+    }
+    return hash.digest("hex").slice(0, 8);
   } catch {
     return "unknown";
   }
@@ -2255,6 +2262,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // conversation. Either way claude errors if --session-id reuses an existing id,
     // hence the file-existence switch to --resume.
     const sessionId = entry.freshSessionId ?? sessionUuidFor(entry.sessionKey);
+    const transcriptPath = transcriptPathFor(entry.cwd, sessionId);
+    childEnv.HERMES_TRANSCRIPT_PATH = transcriptPath;
     const resumeArgs = sessionExists(entry.cwd, sessionId)
       ? ["--resume", sessionId]
       : ["--session-id", sessionId];
@@ -2325,6 +2334,8 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           `HERMES_BROKER_SOCK=${sockPath}`,
           "-e",
           `HERMES_SESSION_KEY=${entry.sessionKey}`,
+          "-e",
+          `HERMES_TRANSCRIPT_PATH=${transcriptPath}`,
           "-e",
           "DISABLE_AUTOUPDATER=1",
           launcher,
