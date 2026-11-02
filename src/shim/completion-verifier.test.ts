@@ -24,6 +24,7 @@ import {
   appendVerifierEvent,
   judgeCandidate,
   loadVerifierProfile,
+  readVerifierKeychainSecret,
 } from "./completion-verifier";
 
 // ---------------------------------------------------------------------------
@@ -536,6 +537,18 @@ describe("judgeCandidate", () => {
     }
     expect(services).toEqual(["missing-service"]);
     expect(fetchCalled).toBe(false);
+  });
+
+  test("keychain subprocess has a bounded timeout", () => {
+    let seenTimeout: number | undefined;
+    const stalled = new Error("stalled keychain lookup");
+    expect(() =>
+      readVerifierKeychainSecret("service", (_command, _args, options) => {
+        seenTimeout = options.timeout;
+        throw stalled;
+      })
+    ).toThrow(stalled);
+    expect(seenTimeout).toBe(5000);
   });
 
   test("throws VerifierError(malformed) when response content array is empty", async () => {

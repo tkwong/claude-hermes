@@ -276,7 +276,7 @@ export async function judgeCandidate(
   input: JudgeInput,
   profile: VerifierProfile,
   env: NodeJS.ProcessEnv,
-  readSecret: (service: string) => string = readKeychainSecret,
+  readSecret: (service: string) => string = readVerifierKeychainSecret,
 ): Promise<Judgment> {
   // Enforce candidate size limit
   if (input.candidate.length > MAX_CANDIDATE_CHARS) {
@@ -438,8 +438,15 @@ export function appendVerifierEvent(root: string, event: VerifierEvent): void {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-function readKeychainSecret(service: string): string {
-  return execFileSync("security", ["find-generic-password", "-s", service, "-w"], {
+type KeychainExec = (
+  command: string,
+  args: string[],
+  options: { timeout: number; encoding: "utf8"; stdio: ["ignore", "pipe", "ignore"] },
+) => string;
+
+export function readVerifierKeychainSecret(service: string, exec: KeychainExec = execFileSync): string {
+  return exec("security", ["find-generic-password", "-s", service, "-w"], {
+    timeout: 5000,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
   });
