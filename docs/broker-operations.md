@@ -364,6 +364,22 @@ references it.
 
 ---
 
+## Optional task stop gate（v2，default-off）
+
+此功能係 execution discipline，唔係新工具授權器；部署／enforce 必須另外批准。唔將 v1 reply-completeness shadow 數字當 v2 completion evidence。
+
+- Profile：`~/.claude/hermes-task-stop/profile.json`，必須 mode `0600`、`version:2`、`enabled:true`、`mode:"shadow"|"enforce"`。
+- `enrollment` 明確列 `id,rootSeq,sessionKey,chatId,cwd,ownerId,goal,scopeText,acceptance[]`；root 必須係已入庫、真 Discord owner request。`acceptance` 每項列 `id,description,evidenceKind,dependsOn,allowedMilestones`；metadata／引用文字唔會自動變批准。
+- `judge` 列 `baseUrl`（HTTPS）、`model`、`timeoutMs`（≤8000）、`maxEvidenceChars`（≤12000），可指定 `keychainService` 名；唔可存 credential。獨立judge endpoint唔繼承lane credential，明確keychain reference優先；模型仍無工具。
+- `awaiting_input` 收到owner對已綁question嘅真reply會恢復同scope新revision。其他恢復／改scope用host profile `control:{action:"resume"|"revise",inboundSeq,revision}`；revision要恰好加1、inbound要較新且有可信root/outbound reference。Resume唔改scope、唔能解除awaiting_approval；新批准必須revise完整enrollment（rootSeq=inboundSeq）。同control重讀冇重複reset。
+- Broker 唯一持久狀態在 `inbox.db` 嘅 `task_contracts/task_bindings/task_reviews/task_anchors`。Message ACK 同 task complete 分開；只有合規 review＋送達 outcome 才改 task。
+- `continue` 回傳要求真正續做嘅 tool feedback，不 egress／不關 seq；restart/SLA recovery 會帶返已保存 nextStep。每 revision最多8次，首輪後連續2次無進展會停成blocked，唔會假裝complete。
+- `awaiting_input/awaiting_approval/blocked` 可以正常回答同關訊息，但task仍未完成。新指示有可信root/outbound reference可綁同task；無可信綁定則暫停舊task，唔猜新scope。
+- 目前 host local-check adapter 只核 exact `bun test <relative-test-files>` command、同一execution cwd、綁定turn、最新attempt嘅真test summary及target/test files fingerprint；criteria可帶 `check:{command,targetPath}`。較新failed／pending rerun會失效舊pass。其餘commands／外部effects冇對應host receipt時保持未驗證，不以tool success冒稱成功。
+- Shadow只記prediction，唔要求executor做多一步；`enabled:false` 每次RPC即時讀取，ordinary delivery保留。取消task／撤銷revision會fence舊review。
+- `bun scripts/eval-task-stop.ts` 預設離線，只測routing；實際model評估要經批准先加 `--live --profile <private-profile>`，最多30題。Production canary必須驗到真下一步執行及成果，唔只係JSON verdict。
+- Installer必須包括 `task-stop-policy.ts`；deploy要用clean durable release，唔只改plugin cache。保留現行release其他已批改動，唔以舊base覆蓋。
+
 ## 6. Known follow-ups
 
 The 2026-06-10 adversarial review of the Phase-1 branch raised six items. Four
