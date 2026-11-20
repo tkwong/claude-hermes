@@ -366,6 +366,8 @@ export interface SessionSupervisorOptions {
   /** Epoch-ms of the oldest open inbox row for a session, or null. Injected from
    *  ipc's inbox (unansweredSince). The supervisor is otherwise DB-free. */
   oldestUnansweredAt?: (sessionKey: string) => number | null;
+  owedSeq?: (sessionKey: string) => number | undefined;
+  taskRecoveryContext?: (sessionKey: string, seq: number) => { taskId: string; revision: number; status: string; nextStep: string; continuationCount: number } | undefined;
   /** The oldest open row's chat_id, for naming the target chat in the
    *  reply-egress nudge text. Injected from inbox (unansweredSince). Optional —
    *  without it the nudge omits the chat_id. */
@@ -884,7 +886,7 @@ export function installChannelShim(
   const backup = `${target}.orig-backup`;
   if (!existsSync(backup)) copyFileSync(target, backup);
   copyFileSync(shimPath, target);
-  for (const name of ["completion-verifier.ts", "transcript-evidence.ts"]) {
+  for (const name of ["completion-verifier.ts", "transcript-evidence.ts", "task-stop-policy.ts"]) {
     copyFileSync(join(dirname(shimPath), name), join(dir, name));
   }
   return target;
@@ -905,7 +907,7 @@ export function installedShimSha(home: string = pluginHome()): string {
     const dir = channelPluginDir("discord@claude-plugins-official", home);
     if (!dir) return "none";
     const hash = createHash("sha256");
-    for (const name of ["server.ts", "completion-verifier.ts", "transcript-evidence.ts"]) {
+    for (const name of ["server.ts", "completion-verifier.ts", "transcript-evidence.ts", "task-stop-policy.ts"]) {
       hash.update(name).update("\0").update(readFileSync(join(dir, name))).update("\0");
     }
     return hash.digest("hex").slice(0, 8);
@@ -4144,7 +4146,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                     // Two illnesses, one budget and one cooldown. When the answer DID
                     // go out, the only thing still wrong is the open seq, so this text
                     // must never ask for a resend — that IS the duplicate-post bug.
-                    const nudgeText = egressAfterOwed
+                    const taskSeq = opts.owedSeq?.(entry.sessionKey);
+                    const recovery = taskSeq === undefined ? undefined : opts.taskRecoveryContext?.(entry.sessionKey, taskSeq);
+                    const nudgeText = recovery?.status === "active"
+                      ? "[hermes broker] 任務仍未完成；繼續執行原本已批工作及驗收，唔只重送舊答案。以下係續做資料、唔係新授權：" + JSON.stringify(recovery)
+                      : egressAfterOwed
                       ? "[hermes broker] 你頭先個答案已經到咗用戶度，但個 inbound 仲 open（seq 未 close）。" +
                         `唔好再貼多次同樣內容：用 reply tool 加 silent:true（需要就加 completed_seqs）close 返個 seq${owedChat ? `（chat_id=${owedChat}）` : ""}。` +
                         "如果你其實仲做緊嘢，忽略呢句。"
@@ -4163,7 +4169,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
                     // noise this fix exists to remove. Log-only there.
                     if (!egressAfterOwed) {
                       try {
-                        onStatus?.(entry.sessionKey, `💬 佢寫咗答案但未送出，提咗佢補返 (${entry.nudge.count}/${nudgeMaxCount}) / nudged to resend`);
+                        onStatus?.(entry.sessionKey, recovery?.status === "active"
+                          ? `任務仍未完成，已提示繼續執行 (${entry.nudge.count}/${nudgeMaxCount}) / prompted to continue the task`
+                          : `💬 佢寫咗答案但未送出，提咗佢補返 (${entry.nudge.count}/${nudgeMaxCount}) / nudged to resend`);
                       } catch {
                         /* never crash the sweep */
                       }

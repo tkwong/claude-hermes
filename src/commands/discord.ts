@@ -1106,6 +1106,21 @@ function safeSplitPos(str: string, start: number, maxLen: number): number {
  * than merely un-quoted (live 2026/09/02: `sched:44:1788295440000`). Drop the
  * reference instead: the text still lands, just not as a native quote-reply.
  */
+export function authenticatedReplyReference(message: {
+  channel_id: string;
+  content?: string;
+  message_reference?: { type?: number; message_id?: string; channel_id?: string };
+  referenced_message?: { id?: string; author?: { id?: string; bot?: boolean } } | null;
+}, selfId: string | null): string | undefined {
+  const ref = message.message_reference;
+  const target = message.referenced_message;
+  if (!ref || ref.type === 1 || !isSnowflake(ref.message_id)) return undefined;
+  if (ref.channel_id && ref.channel_id !== message.channel_id) return undefined;
+  if (!target || target.id !== ref.message_id || !target.author?.id) return undefined;
+  if (target.author.bot && target.author.id !== selfId) return undefined;
+  return ref.message_id;
+}
+
 function isSnowflake(id: string | undefined): id is string {
   return typeof id === "string" && /^\d{17,20}$/.test(id);
 }
@@ -1130,9 +1145,11 @@ async function sendMessage(
   text: string,
   components?: unknown[],
   replyToMessageId?: string,
-): Promise<void> {
+): Promise<string[]> {
   const normalized = text.replace(/\[react:[^\]\r\n]+\]/gi, "").trim();
-  if (!normalized) return;
+  const messageIds: string[] = [];
+  let allIdsKnown = true;
+  if (!normalized) return messageIds;
   const MAX_LEN = 2000;
   let i = 0;
   while (i < normalized.length) {
@@ -1150,20 +1167,24 @@ async function sendMessage(
     if (isSnowflake(replyToMessageId) && i === 0) {
       body.message_reference = { message_id: replyToMessageId, fail_if_not_exists: false };
     }
+    let sent: { id?: string };
     try {
-      await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
+      sent = await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
     } catch (err) {
       // Reply reference to a system message → drop it and resend so the text
       // still lands (just not as a native quote-reply). See isSystemMessageReplyError.
       if (body.message_reference && isSystemMessageReplyError(err)) {
         delete body.message_reference;
-        await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
+        sent = await discordApi(token, "POST", `/channels/${channelId}/messages`, body);
       } else {
         throw err;
       }
     }
+    if (typeof sent?.id === "string" && sent.id) messageIds.push(sent.id);
+    else allIdsKnown = false;
     i = splitAt;
   }
+  return allIdsKnown ? messageIds : [];
 }
 
 /**
@@ -1436,7 +1457,7 @@ export async function brokerReply(
   text: string,
   replyTo?: string,
   files?: string[],
-): Promise<void> {
+): Promise<import("../broker/inbox").DeliveryReceipt | void> {
   const config = getSettings().discord;
   if (!config.token) {
     throw new Error("brokerReply: Discord token not configured");
@@ -1480,7 +1501,8 @@ export async function brokerReply(
     }
   }
   // `reply_to` → native Discord reply reference (a quote of that message).
-  await send(cleanedText);
+  const messageIds = await send(cleanedText);
+  if (messageIds.length && target === chatId) return { kind: "posted", messageIds };
 }
 
 /**
@@ -2703,6 +2725,8 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
       user: message.author.username,
       // #69: the bare text (no decoration) — what the prompt-relay may type.
       rawText: cleanContent.trim() || undefined,
+      discordAuthenticated: true,
+      replyReferenceId: authenticatedReplyReference(message, botUserId),
     });
 
     if (result.exitCode !== 0) {

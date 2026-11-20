@@ -844,6 +844,8 @@ export async function compactCurrentSession(
 /** Discord routing context for the broker lane: the real channel/thread to
  * reply into (chat_id) and the real message snowflake (gateway-resume de-dup key). */
 export interface DiscordRunContext {
+  discordAuthenticated?: boolean;
+  replyReferenceId?: string;
   channelId: string;
   messageId: string;
   userId?: string;
@@ -898,6 +900,9 @@ async function execClaude(
       cwd,
       // #69: undecorated user text for the prompt-relay (see DiscordRunContext).
       raw: discordCtx?.rawText,
+      source: "discord" as const,
+      discordAuthenticated: discordCtx?.discordAuthenticated === true,
+      replyReferenceId: discordCtx?.replyReferenceId,
     };
     try {
       // Persist BEFORE dispatch (UNIQUE de-dup), ensure the lane, push, then

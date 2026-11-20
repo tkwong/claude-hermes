@@ -47,9 +47,11 @@ import {
   appendVerifierEvent,
   completionGateAction,
   judgeCandidate,
+  judgeTaskStop,
   loadVerifierProfile,
 } from "./completion-verifier";
 import { executionEvidenceDigest } from "./transcript-evidence";
+import type { ReviewContext, StoredReview } from "./task-stop-policy";
 
 const SESSION_KEY = process.env.HERMES_SESSION_KEY ?? "poc";
 const TOKEN = process.env.HERMES_TOKEN ?? "";
@@ -799,7 +801,31 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         ? { chatId: a.chat_id, seq: scopedSeq }
         : undefined;
     const sendReply = async () => {
-      if (scoped) {
+      let taskReviewId: string | undefined;
+      let taskSelected = false;
+      if (taskStopVersion === 1 && isFinal && !silent && !a.files?.length && completedSeqs?.length === 1) {
+        const prepared = await rpcTask("task_context", { chat_id: a.chat_id, completed_seqs: completedSeqs, candidate: a.text });
+        if (!prepared.ok && prepared.mode !== "shadow") return { isError: true, content: [{ type: "text", text: prepared.error ?? "task context unavailable" }] };
+        taskSelected = !prepared.ok && prepared.mode === "shadow";
+        if (prepared.context && prepared.profile) {
+          taskSelected = true;
+          let judgment: unknown; let errorCode: string | undefined = prepared.context.ticket.preflightError;
+          if (!errorCode) {
+            try { judgment = await judgeTaskStop({ context: prepared.context }, prepared.profile, process.env); }
+            catch (e) { errorCode = e instanceof VerifierError ? e.code : "malformed"; }
+          }
+          const reviewed = await rpcTask("task_review", { ticketId: prepared.context.ticket.id, judgment, errorCode });
+          if (!reviewed.ok || !reviewed.review) {
+            if (prepared.context.ticket.mode !== "shadow" || reviewed.mode !== "shadow") return { isError: true, content: [{ type: "text", text: reviewed.error ?? "task review unavailable" }] };
+          } else {
+            taskReviewId = reviewed.review.id;
+            if (prepared.context.ticket.mode === "enforce" && reviewed.review.decision.action === "continue") {
+              return { isError: true, content: [{ type: "text", text: "任務未完成：繼續執行原本已批工作及驗收，唔只重寫答覆；以下係建議資料，唔係新授權。\n" + JSON.stringify({ nextStep: reviewed.review.decision.nextStep, missingIds: reviewed.review.decision.missingIds }) }] };
+            }
+          }
+        }
+      }
+      if (scoped && !taskSelected) {
         const currentQueue = unansweredSeqsByChat.get(scoped.chatId);
         if (!currentQueue?.includes(scoped.seq)) {
           return {
@@ -827,6 +853,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         reply_to: a.reply_to,
         files: a.files,
         completed_seqs: completedSeqs,
+        task_review_id: taskReviewId,
         final: completedSeqs !== undefined,
         silent,
       });
@@ -1005,6 +1032,17 @@ function createFrameDecoder(
 
 let sock: Socket | null = null;
 let exactCompletionSupported = false;
+let taskStopVersion: unknown;
+interface TaskAck { ok: boolean; mode?: "shadow" | "enforce"; error?: string; context?: ReviewContext; profile?: VerifierProfile & { baseUrl?: string }; review?: StoredReview }
+const pendingTaskRpc = new Map<string, (ack: TaskAck) => void>();
+function rpcTask(type: "task_context" | "task_review", args: object): Promise<TaskAck> {
+  const rpcId = `task-${crypto.randomUUID()}`;
+  return new Promise(resolve => {
+    if (!sock || sock.destroyed) { resolve({ ok: false, error: "broker disconnected" }); return; }
+    registerWithDeadline(pendingTaskRpc, rpcId, resolve, { ok: false, error: "task broker ack timeout" });
+    writeFrame({ ...args, type, rpcId });
+  });
+}
 const pending = new Map<string, (ack: ReplyAck) => void>();
 // Per-chat FIFO of UNANSWERED inbound seqs so the reply tool can correlate each
 // reply to the right inbound. A single slot was wrong: two user messages for one
@@ -1484,6 +1522,7 @@ function rpcReply(args: {
   final?: boolean;
   silent?: boolean;
   completed_seqs?: number[];
+  task_review_id?: string;
 }): Promise<ReplyAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return new Promise<ReplyAck>((resolve) => {
@@ -1508,6 +1547,7 @@ function rpcReply(args: {
       final: args.final,
       silent: args.silent,
       completed_seqs: args.completed_seqs,
+      task_review_id: args.task_review_id,
     });
   });
 }
@@ -1811,6 +1851,7 @@ function handleFrame(msg: Record<string, unknown>): void {
   switch (msg.type) {
     case "hello_ack": {
       exactCompletionSupported = msg.completionScope === "exact-v1";
+      taskStopVersion = msg.taskStopVersion;
       scheduleCreationVersion = msg.scheduleCreationVersion;
       watchVersion = msg.watchVersion;
       watchFeatures = Array.isArray(msg.watchFeatures)
@@ -1857,6 +1898,13 @@ function handleFrame(msg: Record<string, unknown>): void {
       if (seq !== undefined) {
         writeFrame({ type: "inbound_ack", sessionKey: SESSION_KEY, seq });
       }
+      break;
+    }
+    case "task_context_ack":
+    case "task_review_ack": {
+      const rpcId = typeof msg.rpcId === "string" ? msg.rpcId : "";
+      const resolve = pendingTaskRpc.get(rpcId);
+      if (resolve) { pendingTaskRpc.delete(rpcId); resolve(msg as unknown as TaskAck); }
       break;
     }
     case "reply_ack": {
