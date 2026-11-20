@@ -1,5 +1,7 @@
 // src/broker/transcript-activity.ts
 
+import { createHash } from "node:crypto";
+
 /**
  * Truncate to at most `max` UTF-16 code units without splitting a surrogate
  * pair at the boundary (a split pair is a lone surrogate — Telegram rejects it
@@ -153,9 +155,11 @@ export type UpstreamBlockKind =
    * sessions.ts.
    */
   | "stream-drop"
+  | "safety-refusal"
   | "unknown";
 export interface UpstreamBlock {
   kind: UpstreamBlockKind;
+  safetyOccurrence?: string;
   /** The matched pane line, trimmed — quoted back in the operator alert. */
   line: string;
   /** cliproxy `model_cooldown` (2026-09-23): the model its 429 names, lower-cased.
@@ -221,7 +225,8 @@ const BLOCK_FRAGMENTS: Array<[RegExp, UpstreamBlockKind]> = [
 
 /** A rendered error line, e.g. "API Error: Request rejected (429) …" or
  *  "⎿ Error: overloaded_error", allowing for tmux box/bullet glyphs. */
-const ERROR_SHAPED = /^[\s⎿│┃>·✗✘×●⏺*+-]*(?:api\s+)?error\b/i;
+const ERROR_SHAPED = /^[\s⎿│┃>·✗✘×●⏺*+-]*(?:api\s+)?error\s*:/i;
+const SAFETY_REFUSAL_RE = /^400thiscontentwasflaggedforpossiblecybersecurity/i;
 
 /** cliproxy rewrites its `model_cooldown` 429 into an Anthropic rate_limit_error,
  *  so the code itself never reaches the CLI — only this sentence does. An 80-col
@@ -277,10 +282,9 @@ function upstreamBlockAt(tail: string[], i: number, kind: UpstreamBlockKind): Up
  * Returns the last (closest-to-live) match in the pane tail, or null.
  */
 export function paneUpstreamBlock(paneText: string): UpstreamBlock | null {
-  const tail = paneText
-    .split(/\r?\n/)
-    .filter((l) => l.trim())
-    .slice(-UPSTREAM_BLOCK_TAIL_LINES);
+  const lines = paneText.split(/\r?\n/).filter((l) => l.trim());
+  const tailStart = Math.max(0, lines.length - UPSTREAM_BLOCK_TAIL_LINES);
+  const tail = lines.slice(tailStart);
 
   // Tier 3 candidate: the closest-to-live error-shaped line that no rule claimed.
   // Remembered rather than returned, so a KNOWN classification found further up
@@ -294,6 +298,22 @@ export function paneUpstreamBlock(paneText: string): UpstreamBlock | null {
       if (re.test(line)) return upstreamBlockAt(tail, i, kind);
     }
     if (ERROR_SHAPED.test(line)) {
+      const wrapped = [line];
+      for (const next of tail.slice(i + 1, i + 4)) {
+        if (/^\s*[⏺●⎿❯>]/.test(next)) break;
+        wrapped.push(next.trim());
+      }
+      const safetyBody = wrapped.join("").replace(ERROR_SHAPED, "").replace(/\s+/g, "");
+      const safetyMatch = SAFETY_REFUSAL_RE.exec(safetyBody);
+      if (safetyMatch) {
+        if (tail.slice(i + 1).some((next) => /^\s*(?:[⏺●⎿]|[❯>]\s*\S)/.test(next))) continue;
+        const context = lines.slice(0, tailStart + i)
+          .filter((previous) => !/^\s*[❯>]\s*$/.test(previous))
+          .join("")
+          .replace(/\s+/g, "");
+        const safetyOccurrence = createHash("sha256").update(context).update(safetyMatch[0].toLowerCase()).digest("hex");
+        return { kind: "safety-refusal", line: truncateSurrogateSafe(wrapped.join(" ").trim(), 200), safetyOccurrence };
+      }
       for (const [re, kind] of BLOCK_FRAGMENTS) {
         if (re.test(line)) return upstreamBlockAt(tail, i, kind);
       }
