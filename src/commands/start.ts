@@ -1761,6 +1761,7 @@ export async function start(args: string[] = []) {
           lastActivityAt: e.lastActivityAt,
         })),
       threadInfo: (chatId) => getKnownThreadInfo(chatId),
+      isSafetyRefusalHeld: (sessionKey, rowCreatedAt) => supervisor.isSafetyRefusalHeld(sessionKey, rowCreatedAt),
       ensureSession: (sessionKey, cwd) => supervisor.ensureSession(sessionKey, cwd),
       recycleSession: (sessionKey, reason) => supervisor.recycleSession(sessionKey, reason),
       verifyToken: (sessionKey, token) => supervisor.verifyToken(sessionKey, token),

@@ -60,6 +60,15 @@ test("an OpenAI stream drop shows as a retrying blocker, not a generic error", (
   expect(activityFeed.activityFeedText?.(pane)).not.toContain("service or tool error");
 });
 
+test("a safety refusal is displayed as non-retryable without exposing error details", () => {
+  const pane = "API Error: 400 This content was flagged for possible cybersecurity risk. private-value\n❯ ";
+  const text = activityFeed.activityFeedText(pane);
+  expect(text).toContain("safety refusal");
+  expect(text).toContain("no automatic retry");
+  expect(text).not.toContain("private-value");
+  expect(text).not.toContain("retrying");
+});
+
 test("an idle pane is awaiting an update, never declared complete or working", () => {
   expect(activityFeed.activityFeedText?.("Last result\n❯ ")).toContain("Idle, reply pending");
   expect(

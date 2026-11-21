@@ -37,7 +37,7 @@ import type { InboxMeta, InboxRow } from "./inbox";
 import type { DeliveryController } from "./delivery-contracts";
 import type { VerifierProfile } from "../shim/completion-verifier";
 import { UNFINISHED_NOTICE } from "../shim/task-stop-policy";
-import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnsweredThrough, markDelivered, markCompleted, validateCompletionScope, metaSource, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
+import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnswered, markAnsweredThrough, markDelivered, markCompleted, validateCompletionScope, metaSource, readMessageLog, recordInbound, replayFor, unansweredSince, REPLAY_MAX_DELIVERED_AGE_MS } from "./inbox";
 import { mirrorMessage } from "../state/message-mirror";
 import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
 import {
@@ -209,6 +209,7 @@ function probeSocketAlive(sockPath: string, timeoutMs = 300): Promise<boolean> {
 
 export interface BrokerIpcOptions {
   sockPath?: string;
+  isSafetyRefusalHeld?: (sessionKey: string, rowCreatedAt?: number) => boolean;
   /** The single broker-owned inbox DB handle (this module is the sole writer). */
   inboxDb: Database;
   taskController?: DeliveryController;
@@ -628,8 +629,15 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     "that answer was NEVER delivered — it was plain text, not a `reply` tool call. You MUST answer THIS " +
     "message via the reply tool NOW; plain text output does not reach the user.]";
 
+  function completeAction(sessionKey: string, seq: number): void {
+    if (!opts.isSafetyRefusalHeld?.(sessionKey)) return markAnsweredThrough(db, sessionKey, seq);
+    const row = getRow(db, seq);
+    if (row?.sessionKey === sessionKey && !opts.isSafetyRefusalHeld(sessionKey, row.createdAt)) markAnswered(db, seq);
+  }
+
   /** Write one inbound row to a conn exactly once (per-seq idempotent). */
   function deliverRow(conn: Conn, sessionKey: string, row: InboxRow, deliverOpts?: { replayed?: boolean }): void {
+    if (opts.isSafetyRefusalHeld?.(sessionKey, row.createdAt)) return;
     // Phase B: if the lane is sitting at a prompt awaiting a human answer, type
     // this inbound into its pane instead of delivering it as a fresh message —
     // and close the row (a relayed answer never gets an inbound_ack, so it would
@@ -639,7 +647,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const relayText = relayTextFor(row);
     if (relayText !== null && opts.tryRelayInbound?.(sessionKey, relayText, row.createdAt)) {
       try {
-        markAnsweredThrough(db, sessionKey, row.seq);
+        completeAction(sessionKey, row.seq);
       } catch (e) {
         logErr(`relay markAnsweredThrough(${sessionKey}, ${row.seq}) failed: ${String(e)}`);
       }
@@ -984,7 +992,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         );
         if (seq !== null) {
           try {
-            markAnsweredThrough(db, sessionKey, seq);
+            completeAction(sessionKey, seq);
           } catch (e) {
             logErr(`markAnsweredThrough(${sessionKey}, ${seq}) on create_thread failed: ${String(e)}`);
           }

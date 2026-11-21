@@ -695,7 +695,16 @@ export interface SessionSupervisorOptions {
   deliveryVerdict?: (cwd: string) => string | null;
 }
 
+const SAFETY_REFUSAL_LINE = "API Error: 400 This content was flagged for possible cybersecurity";
+
+type SafetyHold = {
+  owedAt: number | null;
+  line: typeof SAFETY_REFUSAL_LINE;
+  lastRefusal: string | null;
+};
+
 export interface SessionSupervisor {
+  isSafetyRefusalHeld(sessionKey: string, rowCreatedAt?: number): boolean;
   ensureSession(sessionKey: string, cwd: string): Promise<void>;
   /**
    * Recycle a lane. `manual=true` (operator `/discord recycle`) clears the
@@ -1622,6 +1631,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const registryPath = opts.registryPath ?? process.env.HERMES_SESSION_REGISTRY ?? sessionRegistryFile();
 
   const registry = new Map<string, SessionEntry>();
+  const safetyHolds = new Map<string, SafetyHold>();
   const laneEnvRoot = join(dirname(sockPath), "lane-env");
   const laneEnvFiles = new Map<string, LaneEnvHandoff>();
   let laneEnvSwept = false;
@@ -1748,6 +1758,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         reliefLastAt?: unknown;
       }>;
       tombstones?: Record<string, string>;
+      safetyHolds?: unknown;
     } | null = null;
     try {
       const text = readFileSync(registryPath, "utf8");
@@ -1765,6 +1776,18 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (parsed?.tombstones && typeof parsed.tombstones === "object") {
       for (const [k, v] of Object.entries(parsed.tombstones)) {
         if (typeof k === "string" && typeof v === "string" && v) poisonedTranscripts.set(k, v);
+      }
+    }
+    if (parsed?.safetyHolds && typeof parsed.safetyHolds === "object" && !Array.isArray(parsed.safetyHolds)) {
+      for (const [key, value] of Object.entries(parsed.safetyHolds)) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+        const hold = value as Record<string, unknown>;
+        if (
+          (hold.owedAt !== null && (typeof hold.owedAt !== "number" || !Number.isFinite(hold.owedAt) || hold.owedAt < 0)) ||
+          hold.line !== SAFETY_REFUSAL_LINE ||
+          (hold.lastRefusal !== null && (typeof hold.lastRefusal !== "string" || !/^[a-f0-9]{64}$/.test(hold.lastRefusal)))
+        ) continue;
+        safetyHolds.set(key, { owedAt: hold.owedAt as number | null, line: SAFETY_REFUSAL_LINE, lastRefusal: hold.lastRefusal as string | null });
       }
     }
     const sessions = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
@@ -1831,11 +1854,60 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // #86: persist the poison-abandon/reset tombstones so a decision survives the
     // idle-reap that deletes the lane's registry row (and with it, its freshSessionId).
     const tombstones = Object.fromEntries(poisonedTranscripts);
-    const next = writeChain.then(() => writeRegistry(registryPath, snapshot, tombstones));
+    const safetySnapshot = Object.fromEntries(safetyHolds);
+    const next = writeChain.then(() => writeRegistry(registryPath, snapshot, tombstones, safetySnapshot));
     writeChain = next.catch((err) => {
       log(`registry persist failed: ${err instanceof Error ? err.message : String(err)}`);
     });
     return next;
+  }
+
+  function isSafetyRefusalHeld(sessionKey: string, rowCreatedAt?: number): boolean {
+    const hold = safetyHolds.get(sessionKey);
+    if (!hold || hold.owedAt === null) return false;
+    if (oldestUnansweredAt && oldestUnansweredAt(sessionKey) !== hold.owedAt) {
+      safetyHolds.set(sessionKey, { ...hold, owedAt: null });
+      void persist().catch(() => undefined);
+      return false;
+    }
+    return rowCreatedAt === undefined || rowCreatedAt === hold.owedAt;
+  }
+
+  function observeSafetyRefusal(entry: SessionEntry, paneCache?: Map<string, string>): boolean {
+    const active = isSafetyRefusalHeld(entry.sessionKey);
+    const owedAt = oldestUnansweredAt?.(entry.sessionKey) ?? null;
+    if (owedAt === null && !safetyHolds.has(entry.sessionKey)) return active;
+    if (!relayable(entry) || !tmuxHasSession(entry.tmuxName)) return active;
+    let block: ReturnType<typeof paneUpstreamBlock>;
+    try {
+      const pane = paneCache?.get(entry.sessionKey) ?? capturePaneFn(entry.tmuxName);
+      paneCache?.set(entry.sessionKey, pane);
+      block = paneUpstreamBlock(pane);
+    } catch {
+      return active;
+    }
+    const fingerprint = block?.kind === "safety-refusal" ? block.safetyOccurrence ?? null : null;
+    const previous = safetyHolds.get(entry.sessionKey);
+    const latch = !active && owedAt !== null && fingerprint !== null && fingerprint !== previous?.lastRefusal;
+    if (latch || (previous && fingerprint !== previous.lastRefusal) || (!previous && fingerprint !== null)) {
+      safetyHolds.set(entry.sessionKey, {
+        owedAt: latch ? owedAt : previous?.owedAt ?? null,
+        line: SAFETY_REFUSAL_LINE,
+        lastRefusal: fingerprint,
+      });
+      void persist().catch(() => undefined);
+    }
+    if (latch) {
+      entry.upstreamHold = undefined;
+      entry.relayPending = undefined;
+      try {
+        onStatus?.(entry.sessionKey, "上游安全檢查拒絕咗呢個請求，唔係暫時斷線；已停止自動重試，任務仍未完成，需要人手檢視 / upstream safety refusal — no automatic retry; task remains open for review");
+      } catch {}
+      try {
+        onAlert?.(entry.sessionKey, `lane hit an upstream safety refusal — holding without retry, recycle, model hop or quarantine: ${SAFETY_REFUSAL_LINE}`);
+      } catch {}
+    }
+    return active || latch;
   }
 
   function tmux(args: string[], cwd?: string, env?: Record<string, string>): TmuxResult {
@@ -2399,6 +2471,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    * On a tmux-layer failure -> backoff bookkeeping + breaker check.
    */
   function trySpawn(entry: SessionEntry): boolean {
+    if (isSafetyRefusalHeld(entry.sessionKey)) return false;
     entry.state = "spawning";
     entry.bootAt = now();
     entry.workTokenPeaks = undefined;
@@ -2573,6 +2646,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return enqueueLane(sessionKey, async () => {
       if (shuttingDown) return;
       let entry = registry.get(sessionKey);
+      if (entry ? observeSafetyRefusal(entry) : isSafetyRefusalHeld(sessionKey)) return;
       // An inbound for this lane = user activity; push back the idle-reap clock.
       if (entry) entry.lastActivityAt = now();
 
@@ -2651,6 +2725,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         await delay(entry.nextBackoffMs);
         if (shuttingDown) return;
       }
+      if (observeSafetyRefusal(entry)) return;
       // Reap any stale tmux session before respawning (defensive).
       if (tmuxHasSession(entry.tmuxName)) tmuxKillSession(entry.tmuxName);
       // Mint a fresh one-time token for the new boot so a stale shim can't auth.
@@ -2674,6 +2749,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         log(`recycle ignored, unknown lane: ${sessionKey}`);
         return;
       }
+      if (observeSafetyRefusal(entry)) return;
       // Any recycle abandons a pending prompt-relay: the respawned lane is no
       // longer sitting at that prompt, and leaving relayPending set would make the
       // owed row's replay type itself into the fresh REPL (final-review CRITICAL).
@@ -2755,6 +2831,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       // ensureSession/recycle may have already moved it on while we were queued.
       if (!entry || entry.state !== "backoff") return;
       if (now() - entry.bootAt < entry.nextBackoffMs) return;
+      if (observeSafetyRefusal(entry)) return;
       log(`sweep: lane ${sessionKey} backoff window elapsed; respawning`);
       if (tmuxHasSession(entry.tmuxName)) tmuxKillSession(entry.tmuxName);
       entry.token = mintTokenValue();
@@ -2778,6 +2855,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       log(`reset ignored, unknown lane: ${sessionKey}`);
       return;
     }
+    if (observeSafetyRefusal(entry)) return;
     const fresh = randomSessionUuid();
     entry.freshSessionId = fresh;
     poisonedTranscripts.set(sessionKey, fresh);
@@ -3126,7 +3204,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     );
   }
 
-  function sweepContextRelief(entry: SessionEntry, pending: Promise<void>[]): void {
+  function sweepContextRelief(entry: SessionEntry, pending: Promise<void>[], cachedPane?: string): void {
     if (!reliefEnabled) return;
     // Fail-safe: without all three seams the cycle can neither verify nor act.
     if (!injectRelief || !reliefRowAnswered || !oldestUnansweredAt) return;
@@ -3176,7 +3254,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (entry.connected === false) return;
     if (now() - entry.lastPongAt > staleLanePongMs) return;
     if (!tmuxHasSession(entry.tmuxName)) return; // a dead tmux is the liveness sweep's job
-    const pane = capturePaneFn(entry.tmuxName);
+    const pane = cachedPane ?? capturePaneFn(entry.tmuxName);
     const owedAt = oldestUnansweredAt(entry.sessionKey);
 
     // Autocompact thrashing — Claude Code's own banner saying the context refills
@@ -3439,6 +3517,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         return true;
       }
       if (registry.get(sk) !== entry || shuttingDown || entry.ladder?.owedAt !== owedAt) return true;
+      if (observeSafetyRefusal(entry)) return true;
       if (oldestUnansweredAt?.(sk) === owedAt) return false;
       entry.ladder = undefined;
       log(`sweep: lane ${sk} recovery ladder: owed row answered while the canary ran; standing down`);
@@ -3446,6 +3525,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     };
     const curWire = entry.launchModel ? wireOf(entry.launchModel) : undefined;
     let verdict = await ask(curWire);
+    if (gone()) return;
     if (verdict === "fail") verdict = await ask(curWire); // one retry: a single 429 / 5xx is noise
     if (gone()) return;
 
@@ -3580,7 +3660,11 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // every lane is held that made an unbreakable respawn loop (2026-09-06 iMac,
     // 2 lanes, 65 boots in one morning).
     let pongExpected = 0;
-    for (const e of registry.values()) if (relayable(e)) pongExpected += 1;
+    const safetyPanes = new Map<string, string>();
+    for (const e of registry.values()) {
+      if (!observeSafetyRefusal(e, safetyPanes) && relayable(e)) pongExpected += 1;
+    }
+    await writeChain;
     // #104: coming back from "no eligible lane at all" — give that recovery one
     // bounded window to produce its first pong before the watchdog may fire.
     if (pongExpected > 0 && prevPongExpected === 0 && firstPongGraceArmed) {
@@ -3626,11 +3710,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     sweepMemoryGuard();
     const pending: Promise<void>[] = [];
     for (const entry of registry.values()) {
+      if (isSafetyRefusalHeld(entry.sessionKey)) continue;
       // Context-relief cycle (spec 2026-08-05): monitor an in-flight distill for
       // EVERY lane state (a backoff dip must not stall the answered/timeout
       // machine), and evaluate the trigger for live+healthy+quiet lanes. Runs
       // before the idle-reap so a triggered cycle isn't raced by a reap.
-      sweepContextRelief(entry, pending);
+      sweepContextRelief(entry, pending, safetyPanes.get(entry.sessionKey));
       sweepHopReturn(entry, pending);
       // Idle-reap first: a lane with no user activity for idleReapMs is killed
       // outright (no respawn) and dropped from the registry; the next inbound
@@ -3648,7 +3733,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           const reapKey = entry.sessionKey;
           void enqueueLane(reapKey, async () => {
             const e = registry.get(reapKey);
-            if (!e || e.state !== "live") return;
+            if (!e || e.state !== "live" || observeSafetyRefusal(e)) return;
             const txr = laneTranscriptMtime(e);
             const idleSinceR = Math.max(e.lastActivityAt, txr ?? 0);
             if (now() - idleSinceR <= idleReapMs) return;
@@ -3677,7 +3762,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           void persist().catch(() => undefined);
         }
         const alive = tmuxHasSession(entry.tmuxName);
-        let activityPane: string | undefined;
+        let activityPane = safetyPanes.get(entry.sessionKey);
         if (!alive) {
           log(`sweep: lane ${entry.sessionKey} tmux gone while live; recycling`);
           pending.push(recycleSession(entry.sessionKey, "tmux session died (sweep)").catch(() => undefined));
@@ -3752,7 +3837,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           now() - entry.lastPongAt <= staleLanePongMs // pong fresh: this is the connected-but-mute case; a stale pong is the wedge's job (avoids a double recycle)
         ) {
           const owedAt = oldestUnansweredAt(entry.sessionKey);
-          const pane = activityPane = capturePaneFn(entry.tmuxName);
+          const pane = activityPane ??= capturePaneFn(entry.tmuxName);
           observeActualWork(entry, pane); // also observe work BEFORE a follow-up arrives
           const activityAt = Math.max(entry.bootAt, entry.lastWorkAt ?? 0);
           const txStale = now() - activityAt;
@@ -3778,8 +3863,12 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
               // bound-timeout is handled unconditionally above, #71)
             } else {
               // 真 activity 已經過期；舊 spinner 唔可以遮住 known error 或 MCP rejection。
-              const upstreamBlock = paneUpstreamBlock(pane) ??
+              let upstreamBlock = paneUpstreamBlock(pane) ??
                 laneProtocolErrorFn(entry.cwd, owedAt - PROTOCOL_LOOKBACK_MS);
+              if (upstreamBlock?.kind === "safety-refusal") {
+                if (observeSafetyRefusal(entry)) continue;
+                upstreamBlock = null;
+              }
               const thrash = paneAutocompactThrash(pane);
               const policyRefusal = panePolicyRefusal(pane);
               // An "unknown" block is a GUESS — the pane tail ends in an error we
@@ -4469,6 +4558,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   return {
+    isSafetyRefusalHeld,
     ensureSession,
     recycleSession,
     resetLane,
@@ -4498,6 +4588,7 @@ async function writeRegistry(
   path: string,
   entries: SessionEntry[],
   tombstones: Record<string, string> = {},
+  safetyHolds: Record<string, SafetyHold> = {},
 ): Promise<void> {
   await mkdir(dirname(path), { recursive: true }).catch(() => {});
   // #86: `tombstones` (sessionKey → freshSessionId) is a DURABLE record of every
@@ -4508,7 +4599,7 @@ async function writeRegistry(
   // the known-poisoned deterministic transcript. Extra top-level key → an older
   // daemon parsing this file ignores it (forward-safe); a newer daemon reading an
   // older file with no `tombstones` falls back to the per-row freshSessionId.
-  const body = `${JSON.stringify({ sessions: entries, tombstones }, null, 2)}\n`;
+  const body = `${JSON.stringify({ sessions: entries, tombstones, safetyHolds }, null, 2)}\n`;
   const tmpPath = `${path}.tmp.${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
   try {
     await writeFile(tmpPath, body, "utf8");

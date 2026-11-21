@@ -1023,6 +1023,109 @@ test("paneUpstreamBlock: an error wording NO rule covers → unknown, with the r
   expect(hit?.line).toContain("503 upstream_connect_error");
 });
 
+test("paneUpstreamBlock: broker retry prose is not a rendered error", () => {
+  for (const pane of [
+    "error,唔使理,我過陣再試。",
+    "如果仲係\nerror,唔使理,我過陣再試。\n❯ ",
+    "[hermes broker] 如果仲係 error,唔使理,我過陣再試。\n❯ ",
+    "error that could not be retried (400)",
+  ]) {
+    expect(paneUpstreamBlock(pane)).toBeNull();
+  }
+});
+
+test("paneUpstreamBlock: cybersecurity safety refusal is explicit across wrapped error lines", () => {
+  for (const pane of [
+    "API Error: 400 This content was flagged for possible cybersecurity risk.",
+    "⏺ API Error: 400 This content was flagged for possible cybersecurity",
+    "⏺ API Error: 400 This content was flagged\n  for possible cybersecurity risk.\n❯ ",
+    "● API Error: 400 This content was flagged for\n  possible cybersecurity risk.\n❯ ",
+    "● API Error: 400 This content was flagged for possible\n  cybersecurity risk.\n❯ ",
+  ]) {
+    expect(paneUpstreamBlock(pane)?.kind).toBe("safety-refusal");
+  }
+});
+
+test("paneUpstreamBlock: terminal hard-wrap inside the safety refusal words remains classified", () => {
+  for (const pane of [
+    "⏺ API Error: 400 This content was flagged for possible cyber\nsecurity concerns.\n❯ ",
+    "⏺ API Error: 400 This content was flagged for possible cybersecuri\nty concerns.\n❯ ",
+    "⏺ API Error: 400 This content was flag\nged for possible cybersecurity concerns.\n❯ ",
+  ]) {
+    const block = paneUpstreamBlock(pane);
+    expect(block?.kind).toBe("safety-refusal");
+    expect(block?.line).toContain("400 This content was");
+  }
+});
+
+test("paneUpstreamBlock: historical safety refusals never fall back to unknown after a newer act", () => {
+  const refusal = "⏺ API Error: 400 This content was flagged for possible cyber\nsecurity concerns.";
+  for (const later of [
+    "⏺ Completed successfully.",
+    "● Read(file.ts)",
+    "⎿ Tool completed",
+    "❯ A different request",
+    "> A submitted request",
+  ]) {
+    expect(paneUpstreamBlock(`${refusal}\n${later}\n❯ `)).toBeNull();
+  }
+  for (const later of ["❯ ", "> ", "  ? for shortcuts", "  Context left: 75%\n❯ "]) {
+    expect(paneUpstreamBlock(`${refusal}\n${later}`)?.kind).toBe("safety-refusal");
+  }
+  expect(paneUpstreamBlock(`${refusal}\n⏺ Completed successfully.\n${refusal}\n❯ `)?.kind).toBe(
+    "safety-refusal"
+  );
+});
+
+test("paneUpstreamBlock: safety occurrence hashes distinguish visible turns but not wrapping or trailing status", () => {
+  const refusal = "⏺ API Error: 400 This content was flagged for possible cybersecurity concerns.";
+  const first = `❯ private first request\n${refusal}`;
+  const second = `${first}\n❯ private second request\n${refusal}`;
+  const repeated = `${first}\n${refusal}`;
+  const ids = [first, second, repeated].map((pane) => paneUpstreamBlock(pane)?.safetyOccurrence);
+  for (const id of ids) expect(id).toMatch(/^[a-f0-9]{64}$/);
+  expect(new Set(ids).size).toBe(3);
+  for (const pane of [first, second, repeated]) {
+    const expected = paneUpstreamBlock(pane)?.safetyOccurrence;
+    for (const width of [60, 80, 120]) {
+      const wrapped = pane
+        .split("\n")
+        .map((line) => {
+          const chars = [...line];
+          const chunks: string[] = [];
+          for (let start = 0; start < chars.length; start += width)
+            chunks.push(chars.slice(start, start + width).join(""));
+          return chunks.join("\n");
+        })
+        .join("\n");
+      expect(paneUpstreamBlock(wrapped)?.safetyOccurrence).toBe(expected);
+    }
+    for (const status of ["\n❯ ", "\nContext left: 75%\n❯ ", "\nContext left: 55%\n❯ "]) {
+      expect(paneUpstreamBlock(pane + status)?.safetyOccurrence).toBe(expected);
+    }
+  }
+});
+
+test("paneUpstreamBlock: hard-wrap normalization cannot cross a new terminal act", () => {
+  for (const pane of [
+    "⏺ API Error: 400 This content was flagged for possible cyber\n⏺ security concerns.\n❯ ",
+    "⏺ API Error: 400 This content was flagged for possible cyber\n❯ security concerns.",
+    "⏺ API Error: 503 gateway unavailable\n  400 This content was flagged for possible cybersecurity concerns.\n❯ ",
+  ]) {
+    expect(paneUpstreamBlock(pane)?.kind).not.toBe("safety-refusal");
+  }
+});
+
+test("paneUpstreamBlock: safety discussion and a separate later message do not classify another error", () => {
+  for (const pane of [
+    "⏺ This content was flagged for possible cybersecurity risk.\n❯ ",
+    "[hermes broker] This content was flagged for possible cybersecurity risk.\n❯ ",
+    "⏺ API Error: 503 gateway unavailable\n⏺ This content was flagged for possible cybersecurity risk.\n❯ ",
+  ]) {
+    expect(paneUpstreamBlock(pane)?.kind).not.toBe("safety-refusal");
+  }
+});
+
 test("paneUpstreamBlock: a KNOWN kind higher in the tail beats an unknown lower down", () => {
   // Both are visible; the 529 is the real diagnosis and earns the unbounded hold,
   // so it must win even though the unclassified line is closer to the prompt.

@@ -50,7 +50,7 @@ import {
   type SessionSupervisor,
   type TmuxResult,
 } from "./sessions";
-import { lastActualWorkMs } from "./transcript-activity";
+import { lastActualWorkMs, paneUpstreamBlock } from "./transcript-activity";
 import { createActivityFeed } from "../commands/activity-feed";
 
 test("transcriptPathFor uses the [^a-zA-Z0-9]→- encoder; transcriptMtimeMs reads mtime or null", () => {
@@ -2701,6 +2701,422 @@ describe("session supervisor (stubbed spawn)", () => {
     for (const t of statuses.filter((t) => t.includes("仲係卡住"))) {
       expect(t).toMatch(/retry #\d+, next in \d+m/);
     }
+    await sup.shutdown();
+  });
+
+  for (const previouslyUnknown of [false, true]) {
+    test(`reply-SLA safety refusal holds without recovery actions or closing owed rows (previously unknown: ${previouslyUnknown})`, async () => {
+      let clock = 9_000_000;
+      const txFrozen = clock;
+      let owedAt: number | null = 1;
+      let pane = previouslyUnknown
+        ? "API Error: 400 unclassified rejection\n❯ "
+        : "API Error: 400 This content was flagged for possible cybersecurity risk.\n❯ ";
+      let quarantines = 0;
+      let canaries = 0;
+      const sent: string[] = [];
+      const statuses: string[] = [];
+      const alerts: string[] = [];
+      const { sup, calls } = makeSup({
+        now: () => clock,
+        model: "claude-opus-5",
+        fallbackChain: ["claude-sonnet-5", "gpt-6-sol"],
+        laneApi: { baseUrl: "https://cp.test", keychainService: "svc-cp" },
+        readKeychainSecret: () => "fake-cp-token",
+        canaryProbe: async () => {
+          canaries += 1;
+          return "ok";
+        },
+        sweepIntervalMs: 30_000,
+        replySlaMs: 60_000,
+        staleLanePongMs: 90_000,
+        upstreamHoldRetryMs: 180_000,
+        upstreamHoldRetryMaxMs: 600_000,
+        unknownHoldMaxPokes: 3,
+        transcriptMtimeMs: () => txFrozen,
+        oldestUnansweredAt: () => owedAt,
+        capturePaneText: () => pane,
+        sendKeys: (_name, keys) => {
+          sent.push(keys);
+        },
+        onStatus: (_key, text) => {
+          statuses.push(text);
+        },
+        onAlert: (_key, text) => {
+          alerts.push(text);
+        },
+        quarantineOwed: () => {
+          quarantines += 1;
+          owedAt = null;
+          return 1;
+        },
+      });
+      const key = "workspace:safety-refusal";
+      await sup.ensureSession(key, "/tmp/p");
+      const callsBefore = calls.length;
+      sup.markPong(key);
+      await sup.sweep();
+      clock += 80_000;
+      sup.markPong(key);
+      await sup.sweep();
+      if (previouslyUnknown) {
+        expect(statuses.some((text) => text.includes("unknown error"))).toBe(true);
+        pane = "API Error: 400 This content was flagged for possible cybersecurity risk.\n❯ ";
+      }
+      for (let i = 0; i < 36; i++) {
+        clock += 80_000;
+        sup.markPong(key);
+        await sup.sweep();
+      }
+      expect(sent).toEqual([]);
+      expect(
+        calls.slice(callsBefore).filter((call) => ["kill-session", "new-session"].includes(call.args[0]))
+      ).toEqual([]);
+      expect(quarantines).toBe(0);
+      expect(canaries).toBe(0);
+      expect(owedAt).toBe(1);
+      expect(sup.get(key)?.modelHop).toBeUndefined();
+      expect(sup.get(key)?.launchModel).toBe("claude-opus-5");
+      expect(statuses.filter((text) => text.includes("safety refusal"))).toHaveLength(1);
+      expect(statuses.find((text) => text.includes("safety refusal"))).toContain("no automatic retry");
+      expect(alerts.filter((text) => text.includes("safety refusal"))).toHaveLength(1);
+      expect(statuses.some((text) => text.includes("still blocked — retry"))).toBe(false);
+      await sup.shutdown();
+    });
+  }
+
+  function safetyHarness(extra: Partial<Parameters<typeof createSessionSupervisor>[0]> = {}) {
+    const state = {
+      clock: 9_000_000,
+      owedAt: 1 as number | null,
+      pane: "⏺ API Error: 400 This content was flagged for possible cybersecurity concerns. private-suffix\n❯ ",
+      tx: 9_000_000,
+      quarantines: 0,
+      canaries: 0,
+      injections: 0,
+    };
+    const statuses: string[] = [];
+    const alerts: string[] = [];
+    const sent: string[] = [];
+    const options = {
+      now: () => state.clock,
+      model: "claude-opus-5",
+      fallbackChain: ["claude-sonnet-5", "gpt-6-sol"],
+      laneApi: { baseUrl: "https://cp.test", keychainService: "svc-cp" },
+      readKeychainSecret: () => "fake-cp-token",
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      connLostGraceMs: 10_000,
+      idleReapMs: 120_000,
+      contextRelief: { thrashResetMs: 60_000 },
+      transcriptMtimeMs: () => state.tx,
+      oldestUnansweredAt: () => state.owedAt,
+      capturePaneText: () => state.pane,
+      sendKeys: (_name: string, keys: string) => {
+        sent.push(keys);
+      },
+      onStatus: (_key: string, text: string) => {
+        statuses.push(text);
+      },
+      onAlert: (_key: string, text: string) => {
+        alerts.push(text);
+      },
+      canaryProbe: async () => {
+        state.canaries += 1;
+        return "ok" as const;
+      },
+      quarantineOwed: () => {
+        state.quarantines += 1;
+        state.owedAt = null;
+        return 1;
+      },
+      injectRelief: async () => {
+        state.injections += 1;
+        return { seq: 42, inserted: true };
+      },
+      reliefRowAnswered: () => true,
+      ...extra,
+    };
+    return { ...makeSup(options), options, state, statuses, alerts, sent, key: "workspace:durable-safety" };
+  }
+
+  for (const disruption of [
+    "pane-clear",
+    "disconnect",
+    "stale-pong",
+    "thrash",
+    "context-relief",
+    "tmux-gone",
+    "explicit-reset",
+    "ensure-respawn",
+  ] as const) {
+    test(`durable safety hold survives ${disruption} without recovery or closing owed`, async () => {
+      const h = safetyHarness();
+      await h.sup.ensureSession(h.key, "/tmp/p");
+      h.sup.markPong(h.key);
+      h.state.clock += 80_000;
+      h.sup.markPong(h.key);
+      await h.sup.sweep();
+      const before = h.calls.length;
+      if (disruption === "pane-clear") h.state.pane = "❯ ";
+      if (disruption === "disconnect") h.sup.markDisconnect(h.key);
+      if (disruption === "thrash") h.state.pane = "autocompact is thrashing\n❯ ";
+      if (disruption === "context-relief")
+        h.sup.get(h.key)!.relief = { phase: "distill", seq: 42, startedAt: h.state.clock };
+      if (disruption === "tmux-gone" || disruption === "ensure-respawn") h.live.clear();
+      for (let i = 0; i < 4; i++) {
+        h.state.clock += 80_000;
+        if (disruption !== "disconnect" && disruption !== "stale-pong") h.sup.markPong(h.key);
+        if (disruption === "pane-clear") h.state.tx = h.state.clock;
+        if (disruption === "explicit-reset") {
+          await h.sup.resetLane(h.key);
+          await h.sup.recycleSession(h.key, "queued automatic recovery", true);
+        }
+        if (disruption === "ensure-respawn") await h.sup.ensureSession(h.key, "/tmp/p");
+        await h.sup.sweep();
+      }
+      expect(
+        h.calls.slice(before).filter((c) => ["kill-session", "new-session"].includes(c.args[0]))
+      ).toEqual([]);
+      expect(h.sent).toEqual([]);
+      expect(h.state.owedAt).toBe(1);
+      expect(h.sup.isSafetyRefusalHeld(h.key)).toBe(true);
+      expect(h.sup.isSafetyRefusalHeld(h.key, 1)).toBe(true);
+      expect(h.sup.isSafetyRefusalHeld(h.key, 2)).toBe(false);
+      expect(h.sup.isSafetyRefusalHeld("another-lane", 1)).toBe(false);
+      expect(h.state.quarantines + h.state.canaries + h.state.injections).toBe(0);
+      expect(h.sup.get(h.key)?.freshSessionId).toBeUndefined();
+      expect(h.sup.get(h.key)?.modelHop).toBeUndefined();
+      expect(h.statuses.filter((t) => t.includes("safety refusal"))).toHaveLength(1);
+      expect(h.alerts.filter((t) => t.includes("safety refusal"))).toHaveLength(1);
+      await h.sup.shutdown();
+    });
+  }
+
+  for (const condition of ["disconnect", "stale-pong", "thrash"] as const) {
+    test(`durable safety refusal latches before ${condition} guard`, async () => {
+      const h = safetyHarness();
+      await h.sup.ensureSession(h.key, "/tmp/p");
+      h.sup.markPong(h.key);
+      if (condition === "disconnect") h.sup.markDisconnect(h.key);
+      if (condition === "thrash") h.state.pane = `autocompact is thrashing\n${h.state.pane}`;
+      const before = h.calls.length;
+      h.state.clock += 100_000;
+      if (condition === "thrash") h.sup.markPong(h.key);
+      await h.sup.sweep();
+      expect(h.statuses.filter((t) => t.includes("safety refusal"))).toHaveLength(1);
+      expect(
+        h.calls.slice(before).filter((c) => ["kill-session", "new-session"].includes(c.args[0]))
+      ).toEqual([]);
+      expect(h.sup.get(h.key)?.thrashSince).toBeUndefined();
+      expect(h.state.injections).toBe(0);
+      await h.sup.shutdown();
+    });
+  }
+
+  test("durable safety hold survives broker restart and persists only safe metadata", async () => {
+    const h = safetyHarness();
+    await h.sup.ensureSession(h.key, "/tmp/p");
+    h.sup.markPong(h.key);
+    h.state.clock += 80_000;
+    h.sup.markPong(h.key);
+    await h.sup.sweep();
+    await h.sup.shutdown();
+    const persisted = JSON.parse(readFileSync(registryPath, "utf8"));
+    expect(persisted.safetyHolds?.[h.key]?.owedAt).toBe(1);
+    expect(JSON.stringify(persisted.safetyHolds)).not.toContain("private-suffix");
+    h.state.pane = "";
+    const next = makeSup(h.options);
+    const before = next.calls.length;
+    await next.sup.ensureSession(h.key, "/tmp/p");
+    await next.sup.recycleSession(h.key, "recovery", true);
+    await next.sup.resetLane(h.key);
+    await next.sup.sweep();
+    expect(
+      next.calls.slice(before).filter((c) => ["kill-session", "new-session"].includes(c.args[0]))
+    ).toEqual([]);
+    expect(h.state.owedAt).toBe(1);
+    expect(h.statuses.filter((t) => t.includes("safety refusal"))).toHaveLength(1);
+    h.state.owedAt = null;
+    await next.sup.ensureSession(h.key, "/tmp/p");
+    expect(next.calls.slice(before).filter((c) => c.args[0] === "new-session")).toHaveLength(1);
+    await next.sup.shutdown();
+  });
+
+  test("durable safety hold retires on a new owed row without rebinding unchanged stale refusal", async () => {
+    const h = safetyHarness();
+    await h.sup.ensureSession(h.key, "/tmp/p");
+    h.sup.markPong(h.key);
+    h.state.clock += 80_000;
+    h.sup.markPong(h.key);
+    await h.sup.sweep();
+    h.state.owedAt = h.state.clock;
+    h.state.tx = h.state.clock;
+    await h.sup.sweep();
+    expect(h.sup.isSafetyRefusalHeld(h.key)).toBe(false);
+    expect(h.statuses.filter((t) => t.includes("safety refusal"))).toHaveLength(1);
+    h.state.clock += 80_000;
+    h.sup.markPong(h.key);
+    await h.sup.sweep();
+    expect(h.statuses.filter((t) => t.includes("safety refusal"))).toHaveLength(1);
+    const refusal = h.state.pane;
+    h.state.pane = `${refusal}\n⏺ Completed the next request successfully.\n❯ `;
+    h.state.tx = h.state.clock;
+    await h.sup.sweep();
+    const newRefusal = `${h.state.pane}\n${refusal}`;
+    h.state.pane = newRefusal;
+    await h.sup.sweep();
+    expect(h.statuses.filter((t) => t.includes("safety refusal"))).toHaveLength(2);
+    expect(h.state.quarantines).toBe(0);
+    expect(h.state.owedAt).not.toBeNull();
+    await h.sup.shutdown();
+  });
+
+  for (const newTurn of ["different-prompt", "same-prompt", "same-prompt-two-errors"] as const) {
+    test(`durable safety hold recognizes a new identical refusal between sweeps (${newTurn})`, async () => {
+      const h = safetyHarness();
+      const refusal = h.state.pane;
+      h.state.pane = `❯ first request\n${refusal}`;
+      await h.sup.ensureSession(h.key, "/tmp/p");
+      h.sup.markPong(h.key);
+      h.state.clock += 80_000;
+      h.sup.markPong(h.key);
+      await h.sup.sweep();
+      expect(h.sup.isSafetyRefusalHeld(h.key, 1)).toBe(true);
+      const before = h.calls.length;
+      h.state.owedAt = h.state.clock;
+      const prompt =
+        newTurn === "different-prompt"
+          ? "❯ second request\n"
+          : newTurn === "same-prompt"
+            ? "❯ first request\n"
+            : "";
+      h.state.pane += `\n${prompt}${refusal}`;
+      h.state.clock += 80_000;
+      h.sup.markPong(h.key);
+      await h.sup.sweep();
+      expect(h.sup.isSafetyRefusalHeld(h.key, h.state.owedAt)).toBe(true);
+      expect(h.statuses.filter((t) => t.includes("safety refusal"))).toHaveLength(2);
+      expect(
+        h.calls.slice(before).filter((c) => ["kill-session", "new-session"].includes(c.args[0]))
+      ).toEqual([]);
+      expect(h.sent).toEqual([]);
+      expect(h.state.quarantines + h.state.canaries).toBe(0);
+      await h.sup.shutdown();
+    });
+  }
+
+  test("durable safety hold invalidates an in-flight recovery canary before quarantine", async () => {
+    let release!: (value: "ok") => void;
+    let started!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const h = safetyHarness({
+      canaryProbe: () => {
+        started();
+        return new Promise<"ok">((resolve) => {
+          release = resolve;
+        });
+      },
+    });
+    const refusal = h.state.pane;
+    h.state.pane = "❯ ";
+    await h.sup.ensureSession(h.key, "/tmp/p");
+    h.sup.markPong(h.key);
+    const entry = h.sup.get(h.key)!;
+    entry.slaOwedAt = 1;
+    entry.slaRecycles = 1;
+    entry.ladder = { owedAt: 1, step: "reset" };
+    h.state.clock += 80_000;
+    h.sup.markPong(h.key);
+    const before = h.calls.length;
+    const sweep = h.sup.sweep();
+    await probeStarted;
+    h.state.pane = refusal;
+    release("ok");
+    await sweep;
+    expect(h.state.quarantines).toBe(0);
+    expect(h.state.owedAt).toBe(1);
+    expect(h.sup.isSafetyRefusalHeld(h.key)).toBe(true);
+    expect(h.calls.slice(before).filter((c) => ["kill-session", "new-session"].includes(c.args[0]))).toEqual(
+      []
+    );
+    await h.sup.shutdown();
+  });
+
+  test("durable safety hold validates persisted metadata and drops unknown fields", async () => {
+    const line = "API Error: 400 This content was flagged for possible cybersecurity";
+    const valid = { owedAt: 1, line, lastRefusal: "a".repeat(64) };
+    writeFileSync(
+      registryPath,
+      JSON.stringify({
+        safetyHolds: {
+          valid: { ...valid, privateSuffix: "private-value" },
+          wrongTime: { ...valid, owedAt: "1" },
+          negativeTime: { ...valid, owedAt: -1 },
+          wrongLine: { ...valid, line: "untrusted text" },
+          wrongHash: { ...valid, lastRefusal: "raw-error-suffix" },
+          missingTime: { line, lastRefusal: null },
+          nullValue: null,
+          arrayValue: [valid],
+        },
+      })
+    );
+    const h = makeSup({ oldestUnansweredAt: () => 1 });
+    expect(h.sup.isSafetyRefusalHeld("valid", 1)).toBe(true);
+    for (const key of [
+      "wrongTime",
+      "negativeTime",
+      "wrongLine",
+      "wrongHash",
+      "missingTime",
+      "nullValue",
+      "arrayValue",
+    ]) {
+      expect(h.sup.isSafetyRefusalHeld(key)).toBe(false);
+    }
+    await h.sup.shutdown();
+    const saved = JSON.parse(readFileSync(registryPath, "utf8"));
+    expect(saved.safetyHolds).toEqual({ valid });
+    expect(JSON.stringify(saved.safetyHolds)).not.toContain("private-value");
+  });
+
+  test("reply-SLA emitted retry prompt cannot become another unknown error when wrapped", async () => {
+    let clock = 9_000_000;
+    const txFrozen = clock;
+    const sent: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      upstreamHoldRetryMs: 60_000,
+      transcriptMtimeMs: () => txFrozen,
+      oldestUnansweredAt: () => 1,
+      capturePaneText: () => "API Error: 503 gateway unavailable\n❯ ",
+      sendKeys: (_name, keys) => {
+        sent.push(keys);
+      },
+    });
+    const key = "workspace:retry-prose";
+    await sup.ensureSession(key, "/tmp/p");
+    for (let i = 0; i < 3; i++) {
+      clock += 80_000;
+      sup.markPong(key);
+      await sup.sweep();
+    }
+    const retry = sent.find((text) => text.startsWith("[hermes broker]"));
+    expect(retry).toBeDefined();
+    for (let width = 20; width <= 100; width++) {
+      const chars = [...retry!];
+      const lines: string[] = [];
+      for (let offset = 0; offset < chars.length; offset += width) {
+        lines.push(chars.slice(offset, offset + width).join(""));
+      }
+      expect(paneUpstreamBlock(lines.join("\n"))).toBeNull();
+    }
+    expect(paneUpstreamBlock(retry!.split(/(?=error,)/).join("\n"))).toBeNull();
     await sup.shutdown();
   });
 

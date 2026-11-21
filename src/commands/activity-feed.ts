@@ -17,6 +17,7 @@ export function activityFeedText(pane: string, waitingForUser = false, afterRepl
       "no-auth": "服務憑證不可用 / credentials unavailable",
       overload: "服務繁忙 / service overloaded",
       "stream-drop": "上游連線中斷，自動重試中 / connection dropped, retrying",
+      "safety-refusal": "安全檢查拒絕，唔會自動重試 / safety refusal, no automatic retry",
       protocol: "連線協定出錯 / protocol error",
       unknown: "服務或工具出錯 / service or tool error",
     }[block.kind];

@@ -13,7 +13,14 @@ import { connect, type Socket } from "node:net";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openInbox, getRowByMsgId, markAnsweredThrough, type InboxMeta } from "./inbox";
+import {
+  openInbox,
+  getRow,
+  getRowByMsgId,
+  markAnsweredThrough,
+  recordInbound,
+  type InboxMeta,
+} from "./inbox";
 import { createSchedule, listSchedules } from "./schedules";
 import { startBrokerIpc, NOT_ALLOWLISTED_ACK, frame, createFrameDecoder, type BrokerIpc } from "./ipc";
 import type { Database } from "bun:sqlite";
@@ -172,6 +179,135 @@ describe("broker ipc (fake shim)", () => {
     shim.send({ type: "inbound_ack", sessionKey: "s1", seq: inbound.seq });
     await delivered; // must resolve (no 30s hang)
     shim.close();
+  });
+
+  for (const relayArmed of [false, true]) {
+    test(`safety hold gates hello replay and recovery drain before delivery or relay (relay: ${relayArmed})`, async () => {
+      await ipc.close();
+      const key = "safety-held";
+      let heldAt: number | null = Date.now() - 1_000;
+      let relays = 0;
+      ipc = await startBrokerIpc({
+        sockPath,
+        inboxDb: db,
+        onReply: async () => {},
+        ensureSession: async () => {},
+        recycleSession: async () => {},
+        verifyToken: () => true,
+        isSafetyRefusalHeld: (sk, rowCreatedAt) =>
+          sk === key && heldAt !== null && (rowCreatedAt === undefined || rowCreatedAt === heldAt),
+        tryRelayInbound: () => {
+          relays += 1;
+          return relayArmed;
+        },
+      });
+      const seed = (id: string, raw?: string) =>
+        recordInbound(db, {
+          sessionKey: key,
+          discordMsgId: id,
+          chatId: "chan-A",
+          threadId: null,
+          content: id,
+          meta: { ...metaFor(key, id), ...(raw ? { raw } : {}) },
+        });
+      const held = seed("held-row", "refused request");
+      db.run("UPDATE inbox SET created_at=? WHERE seq=?", [heldAt, held.seq]);
+      const next = seed("eligible-row");
+      const shim = new FakeShim(sockPath);
+      try {
+        await shim.hello(key, token, 1);
+        await shim.waitFor((m) => m.type === "inbound" && m.seq === next.seq);
+        expect(shim.frames.filter((m) => m.type === "inbound" && m.seq === held.seq)).toEqual([]);
+        expect(getRowByMsgId(db, "held-row")?.state).toBe("pending");
+        expect(getRow(db, held.seq)?.deliveredAt).toBeNull();
+        expect(relays).toBe(0);
+        shim.send({ type: "inbound_ack", sessionKey: key, seq: next.seq });
+        shim.send({
+          type: "reply",
+          rpcId: "close-eligible",
+          chat_id: "chan-A",
+          text: "done",
+          final: true,
+          completed_seqs: [next.seq],
+        });
+        await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "close-eligible");
+        expect(getRowByMsgId(db, "eligible-row")?.state).toBe("answered");
+        expect(getRowByMsgId(db, "held-row")?.state).toBe("pending");
+        expect(getRow(db, held.seq)?.deliveredAt).toBeNull();
+        const followup = await ipc.sendInbound(key, "a new follow-up", metaFor(key, "followup-row"));
+        const frame = await shim.waitFor((m) => m.type === "inbound" && m.seq === followup.seq);
+        expect(frame.content).toBe("a new follow-up");
+        expect(relays).toBe(0);
+        shim.send({ type: "inbound_ack", sessionKey: key, seq: followup.seq });
+        shim.send({
+          type: "reply",
+          rpcId: "close-followup",
+          chat_id: "chan-A",
+          text: "done",
+          final: true,
+          completed_seqs: [followup.seq],
+        });
+        const ack = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "close-followup");
+        expect(ack.ok).toBe(true);
+        expect(getRow(db, held.seq)?.state).toBe("pending");
+        if (relayArmed) {
+          const relayed = await ipc.sendInbound(key, "independent answer", {
+            ...metaFor(key, "relay-row"),
+            raw: "independent answer",
+          });
+          expect(getRow(db, relayed.seq)?.state).toBe("answered");
+          expect(getRow(db, held.seq)?.state).toBe("pending");
+        }
+        heldAt = null;
+        shim.close();
+        const recovered = new FakeShim(sockPath);
+        try {
+          await recovered.hello(key, token, 2);
+          await recovered.waitFor((m) => m.type === "hello_ack");
+          if (relayArmed) expect(getRow(db, held.seq)?.state).toBe("answered");
+          else await recovered.waitFor((m) => m.type === "inbound" && m.seq === held.seq);
+          expect(relays).toBe(relayArmed ? 2 : 1);
+        } finally {
+          recovered.close();
+        }
+      } finally {
+        shim.close();
+      }
+    });
+  }
+
+  test("safety hold gates live push even when ensure throws, without consuming delivery identity", async () => {
+    await ipc.close();
+    let heldAt: number | null = null;
+    ipc = await startBrokerIpc({
+      sockPath,
+      inboxDb: db,
+      onReply: async () => {},
+      ensureSession: async () => {
+        heldAt = getRowByMsgId(db, "push-held")?.createdAt ?? null;
+        throw new Error("synthetic spawn unavailable");
+      },
+      recycleSession: async () => {},
+      verifyToken: () => true,
+      isSafetyRefusalHeld: (sk, rowCreatedAt) => sk === "held" && heldAt !== null && rowCreatedAt === heldAt,
+    });
+    const shim = new FakeShim(sockPath);
+    const peer = new FakeShim(sockPath);
+    try {
+      await shim.hello("held", token, 1);
+      await shim.waitFor((m) => m.type === "hello_ack");
+      const held = await ipc.sendInbound("held", "refused request", metaFor("held", "push-held"));
+      await peer.hello("peer", token, 2);
+      await peer.waitFor((m) => m.type === "hello_ack");
+      const other = await ipc.sendInbound("peer", "independent request", metaFor("peer", "peer-row"));
+      await peer.waitFor((m) => m.type === "inbound" && m.seq === other.seq);
+      expect(shim.frames.filter((m) => m.type === "inbound")).toEqual([]);
+      expect(getRowByMsgId(db, "push-held")?.state).toBe("pending");
+      expect(getRow(db, held.seq)?.deliveredAt).toBeNull();
+    } finally {
+      shim.close();
+      peer.close();
+    }
   });
 
   test("socket close notifies the supervisor via markDisconnect (conn-count watchdog)", async () => {
