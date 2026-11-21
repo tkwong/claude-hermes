@@ -1,6 +1,7 @@
 import { mkdir, unlink, writeFile } from "fs/promises";
 import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "url";
 import { matchesBetween, nextCronMatch } from "../cron";
 import { claudeDir, gatewayLockFile, projectClaudeSettingsFile, restartGuardFile, statuslineFile } from "../paths";
@@ -885,7 +886,7 @@ export async function start(args: string[] = []) {
       if (discordToken) stopGateway();
       startGateway(debugFlag);
       discordStopGateway = stopGateway;
-      discordSendToChannel = (channelId, text) => sendMessage(token, channelId, text);
+      discordSendToChannel = async (channelId, text) => { await sendMessage(token, channelId, text); };
       discordSendToUser = (userId, text) => sendMessageToUser(token, userId, text);
       discordPostButtons = (channelId, sessionKey, text, options, armedAt) =>
         postSelectorButtons(token, channelId, text, sessionKey, options, armedAt);
@@ -932,7 +933,8 @@ export async function start(args: string[] = []) {
       latestChatFor,
       getRow,
     } = await import("../broker/inbox");
-    const { createSessionSupervisor, installChannelShim } = await import("../broker/sessions");
+    const { createSessionSupervisor, installChannelShim, transcriptPathFor, sessionUuidFor } = await import("../broker/sessions");
+    const { createTaskStopRuntime } = await import("../broker/task-stop-runtime");
     const { makeCanaryProbe } = await import("../broker/canary-probe");
     const { watchTranscriptActivity, parsePaneStatus } = await import("../broker/transcript-activity");
     const { startBrokerIpc, brokerSockPath } = await import("../broker/ipc");
@@ -1045,6 +1047,15 @@ export async function start(args: string[] = []) {
     );
 
     const inboxDb = openInbox(inboxDbFile());
+    const taskStop = createTaskStopRuntime(
+      inboxDb,
+      join(process.env.HOME ?? homedir(), ".claude", "hermes-task-stop", "profile.json"),
+      (task) => {
+        const entry = supervisor.get(task.sessionKey);
+        return transcriptPathFor(task.cwd, entry?.freshSessionId ?? sessionUuidFor(task.sessionKey));
+      },
+    );
+    taskStop.controller.recover();
     // Retention sweep (#13): the inbox is append-only and downloaded attachments
     // accumulate forever on a long-lived daemon. Every 6h, drop answered inbox
     // rows + downloaded attachments older than 14 days. Unref'd so it never holds
@@ -1281,6 +1292,8 @@ export async function start(args: string[] = []) {
       // Reply-SLA: resolve the oldest open inbox row for a session so the supervisor
       // can detect a lane that is live but has gone silent (Task 8 wiring).
       oldestUnansweredAt: (sk) => unansweredSince(inboxDb, sk)?.createdAt ?? null,
+      owedSeq: (sk) => unansweredSince(inboxDb, sk)?.seq,
+      taskRecoveryContext: (sk, seq) => taskStop.controller.recoveryContext(sk, seq),
       // Reply-egress nudge: the owed row's chat_id, named in the nudge text so a
       // compacted lane still knows where to send the recovered answer.
       owedChatId: (sk) => unansweredSince(inboxDb, sk)?.chatId ?? null,
@@ -1505,6 +1518,8 @@ export async function start(args: string[] = []) {
 
     const ipc = await startBrokerIpc({
       inboxDb,
+      taskController: taskStop.controller,
+      taskJudgeProfile: taskStop.judgeProfile,
       onReply: async ({ sessionKey, chatId, text, replyTo, files, final, silent }) => {
         // Egress = the lane is mid-turn, not idle — keep the idle-reap away (#1).
         // Bump activity for BOTH platforms BEFORE routing so a Telegram turn is
@@ -1532,6 +1547,7 @@ export async function start(args: string[] = []) {
             })
           : null;
         const send = plan.send && dup === null;
+        let receipt: import("../broker/inbox").DeliveryReceipt | void = undefined;
         // Attribution (spec step 3): an outbound close behind a nudge is the
         // nudge's doing — tag it either way so the log says how often the nudge
         // saves an answer vs how often it only produces a duplicate.
@@ -1565,7 +1581,7 @@ export async function start(args: string[] = []) {
             void statusPoster.clearFor(chatId).catch(() => {});
           }
           try {
-            if (send) await brokerReply(sessionKey, chatId, text, replyTo, files);
+            if (send) receipt = await brokerReply(sessionKey, chatId, text, replyTo, files);
           } finally {
             if (plan.teardown) {
               stopTyping(chatId);
@@ -1584,7 +1600,7 @@ export async function start(args: string[] = []) {
           console.log(
             `[${ts()}] [broker] [dedupe]${afterNudge ? " [nudge_duplicated]" : ""} ${sessionKey} chat=${chatId} suppressed a repost identical to one ${Math.round(dup.ageMs / 1000)}s ago (sha ${dup.sha.slice(0, 12)})`,
           );
-          return;
+          return { kind: "suppressed" as const };
         }
         if (afterNudge && plan.send) {
           console.log(
@@ -1598,7 +1614,7 @@ export async function start(args: string[] = []) {
           console.log(
             `[${ts()}] [broker] [silent-ack] ${sessionKey} chat=${chatId} ${text.slice(0, 120)}`,
           );
-          return;
+          return { kind: "silent" as const };
         }
         // Outbound side of the recall log (mirrors the inbound logMessage). Only
         // reached after a SUCCESSFUL send — a throw above skips it so the log
@@ -1632,6 +1648,7 @@ export async function start(args: string[] = []) {
         } catch (err) {
           console.error(`[${ts()}] [broker] out-log failed for ${sessionKey}: ${String(err)}`);
         }
+        return receipt;
       },
       onInbound: ({ sessionKey, chatId }) => {
         // A NEW turn is starting: delete any status message stranded by a prior

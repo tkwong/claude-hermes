@@ -173,7 +173,12 @@ describe("buildChannelOnlyMcpConfig (the escape hatch --strict-mcp-config needs)
   test("installs all shim modules byte-identically and preserves the vendor backup", () => {
     const [home, dir] = fakeHome("0.0.4", null);
     const shimPath = join(import.meta.dir, "..", "shim", "channel-shim.ts");
-    const moduleNames = ["channel-shim.ts", "completion-verifier.ts", "transcript-evidence.ts"];
+    const moduleNames = [
+      "channel-shim.ts",
+      "completion-verifier.ts",
+      "transcript-evidence.ts",
+      "task-stop-policy.ts",
+    ];
 
     expect(installChannelShim(shimPath, "discord@claude-plugins-official", home)).toBe(
       join(dir, "server.ts")
@@ -5543,6 +5548,51 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.sweep(); // past cooldown → nudge #2
     expect(statuses.filter((t) => t.includes("💬")).length).toBe(2);
     await sup.shutdown();
+  });
+
+  test("active task recovery requests execution rather than resending an unfinished answer", async () => {
+    let clock = 9_000_000;
+    const sent: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      sweepIntervalMs: 30_000,
+      replySlaMs: 60_000,
+      transcriptMtimeMs: () => 9_030_000,
+      transcriptAssistantTextMs: () => 9_030_000,
+      oldestUnansweredAt: () => 9_000_000,
+      owedSeq: () => 7,
+      taskRecoveryContext: (_sk, seq) =>
+        seq === 7
+          ? {
+              taskId: "task",
+              revision: 1,
+              status: "active",
+              nextStep: "run the approved check",
+              continuationCount: 1,
+            }
+          : undefined,
+      capturePaneText: () => "",
+      sendKeys: (_n, keys) => {
+        sent.push(keys);
+      },
+    });
+    try {
+      await sup.ensureSession("workspace:task", "/tmp/p");
+      sup.markPong("workspace:task");
+      await sup.sweep();
+      clock += 80_000;
+      sup.markPong("workspace:task");
+      await sup.sweep();
+      clock += 80_000;
+      sup.markPong("workspace:task");
+      await sup.sweep();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("繼續執行");
+      expect(sent[0]).toContain("run the approved check");
+      expect(sent[0]).not.toContain("send 返");
+    } finally {
+      await sup.shutdown();
+    }
   });
 
   test("reply-egress nudge: answered-but-no-egress → typed nudge (not recycle), cooldown holds, budget exhausted → recycle", async () => {

@@ -53,7 +53,14 @@ export interface InboxRow {
 
 export type MessageSource = "discord" | "telegram" | "mattermost";
 
+export type DeliveryReceipt =
+  | { kind: "posted"; messageIds: string[] }
+  | { kind: "silent" }
+  | { kind: "suppressed" };
+
 export interface InboxMeta {
+  discordAuthenticated?: boolean;
+  replyReferenceId?: string;
   chat_id: string;
   message_id: string;
   user: string;

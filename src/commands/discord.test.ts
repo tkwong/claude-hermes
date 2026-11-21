@@ -9,6 +9,7 @@ import * as discord from "./discord";
 import { createActivityFeed, createProgressRouting } from "./activity-feed";
 import {
   addressesAnotherBot,
+  authenticatedReplyReference,
   allInboundAttachments,
   egressDecision,
   brokerCreateThread,
@@ -386,7 +387,7 @@ describe("brokerReply — DM egress", () => {
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       auth.push(new Headers(init?.headers).get("Authorization") ?? "");
       return new Response(JSON.stringify({ id: "rotation-id" }), { status: 200 });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const path = join(tempDir, ".claude", "hermes", "settings.json");
     const original = await Bun.file(path).text();
     try {
@@ -430,6 +431,68 @@ describe("brokerReply — DM egress", () => {
     // Second call: should use the negative cache, not hit GET again.
     await expect(brokerReply(sessionKey, "910001", "nope2")).rejects.toThrow(/not allowlisted/);
     expect(getCount).toBe(1); // still 1
+  });
+});
+
+test("task anchor uses authenticated Discord metadata, never quoted prose", () => {
+  const ref = {
+    channel_id: "channel",
+    message_reference: { message_id: "1500000000000000001", channel_id: "channel" },
+    referenced_message: { id: "1500000000000000001", author: { id: "self", bot: true } },
+  };
+  expect(authenticatedReplyReference(ref, "self")).toBe("1500000000000000001");
+  expect(
+    authenticatedReplyReference(
+      { ...ref, content: "reply to 1500000000000000002", message_reference: undefined },
+      "self"
+    )
+  ).toBeUndefined();
+  expect(authenticatedReplyReference(ref, "another")).toBeUndefined();
+  expect(
+    authenticatedReplyReference(
+      { ...ref, message_reference: { ...ref.message_reference, channel_id: "other" } },
+      "self"
+    )
+  ).toBeUndefined();
+  expect(
+    authenticatedReplyReference({ ...ref, message_reference: { ...ref.message_reference, type: 1 } }, "self")
+  ).toBeUndefined();
+});
+
+describe("task delivery anchors", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("multi-chunk send returns every successful message id", async () => {
+    let n = 0;
+    globalThis.fetch = (async () =>
+      Response.json({ id: String(1500000000000000000n + BigInt(++n)) })) as unknown as typeof fetch;
+    expect(await sendMessage("fake", "channel", "a".repeat(2500))).toEqual([
+      "1500000000000000001",
+      "1500000000000000002",
+    ]);
+  });
+
+  test("partial delivery cannot return a success receipt", async () => {
+    let n = 0;
+    globalThis.fetch = (async () => {
+      if (++n === 1) return Response.json({ id: "1500000000000000001" });
+      return Response.json({ message: "forbidden" }, { status: 403 });
+    }) as unknown as typeof fetch;
+    await expect(sendMessage("fake", "channel", "a".repeat(2500))).rejects.toThrow();
+  });
+
+  test("missing final-chunk ID does not leave a misleading partial receipt", async () => {
+    let n = 0;
+    globalThis.fetch = (async () =>
+      Response.json(++n === 1 ? { id: "1500000000000000001" } : {})) as unknown as typeof fetch;
+    expect(await sendMessage("fake", "channel", "a".repeat(2500))).toEqual([]);
+  });
+
+  test("reaction-only text has no posted anchor", async () => {
+    expect(await sendMessage("fake", "channel", "")).toEqual([]);
   });
 });
 
