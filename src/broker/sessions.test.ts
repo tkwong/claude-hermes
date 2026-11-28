@@ -801,6 +801,30 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("a missing cached settings file is recreated beside the durable registry", async () => {
+    const { sup, calls } = makeSup({ sockPath: join(dir, "transient", "broker.sock") });
+    await sup.ensureSession("workspace:argfiles", "/tmp/p");
+    const args = (calls.find((c) => c.args[0] === "new-session")?.args ?? []).join(" ");
+    const settings = args.match(/--settings ([^ ]+)/)?.[1] ?? "";
+    const prompt = args.match(/--append-system-prompt-file ([^ ]+)/)?.[1] ?? "";
+    expect(dirname(settings)).toBe(dir);
+    expect(dirname(settings)).not.toBe(dirname(join(dir, "transient", "broker.sock")));
+    const expected = JSON.parse(readFileSync(settings, "utf8"));
+    rmSync(settings);
+    rmSync(prompt);
+    await sup.recycleSession("workspace:argfiles", "test cached file cleanup", true);
+    const after =
+      calls
+        .filter((c) => c.args[0] === "new-session")
+        .at(-1)
+        ?.args.join(" ") ?? "";
+    const recreated = after.match(/--settings ([^ ]+)/)?.[1] ?? "";
+    expect(dirname(recreated)).toBe(dir);
+    expect(JSON.parse(readFileSync(recreated, "utf8"))).toEqual(expected);
+    expect(existsSync(prompt)).toBe(true);
+    await sup.shutdown();
+  });
+
   test("a decoy never shadows the lane's own /model override", async () => {
     // laneOverrides is read at spawn time, so the decoy choice must be made
     // AFTER it resolves — otherwise a lane /model'd onto the first-choice decoy
