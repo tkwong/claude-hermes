@@ -2070,9 +2070,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   const laneArgFiles = new Map<string, { settings: string; prompt: string } | null>();
   function ensureLaneArgFiles(settingsJson: string, promptText: string): { settings: string; prompt: string } | null {
     const cached = laneArgFiles.get(settingsJson);
-    if (cached !== undefined) return cached;
+    if (cached && existsSync(cached.settings) && existsSync(cached.prompt)) return cached;
     try {
-      const dir = dirname(sockPath);
+      const dir = dirname(registryPath);
       mkdirSync(dir, { recursive: true });
       const name = laneArgFiles.size === 0
         ? "lane-settings.json"
@@ -2080,7 +2080,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       const settings = join(dir, name);
       const prompt = join(dir, "lane-append-prompt.txt");
       writeFileSync(settings, settingsJson, "utf8");
-      if (laneArgFiles.size === 0) writeFileSync(prompt, promptText, "utf8");
+      if (laneArgFiles.size === 0 || !existsSync(prompt)) writeFileSync(prompt, promptText, "utf8");
       const files = { settings, prompt };
       laneArgFiles.set(settingsJson, files);
       return files;
