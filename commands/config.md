@@ -282,6 +282,8 @@ are spawned with permissions bypassed and never consult these keys. If you are
 running `useBrokerSessions: true`, treat a lane as full shell access on the
 host and control it with `allowedUserIds` / `listenChannels` instead.
 
-The daemon hot-reloads this file every 30 seconds — but hot-reload covers
-values, not structure. Turning broker lanes on or off, or changing which
-channels get a lane, takes effect on the next daemon restart.
+The daemon hot-reloads settings every 30 seconds, including
+`discord.listenChannels` and `discord.channelDirectories`; adding or remapping
+a channel does not require a restart. Enabling broker lanes with
+`discord.useBrokerSessions` also hot-reloads; disabling them requires a daemon
+restart so existing lanes are not torn down mid-task.
