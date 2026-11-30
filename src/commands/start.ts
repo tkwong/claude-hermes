@@ -13,6 +13,7 @@ import {
 } from "../broker/degraded-alert";
 import { claimGatewayLock, releaseGatewayLock } from "../broker/gateway-lock";
 import { readLaneOverride } from "../broker/lane-overrides";
+import { mockAcpThreadId } from "../broker/mock-acp-config";
 import { executeLaneModelCommand } from "./lane-model-command";
 import { createForwardGate, type ForwardGate } from "./forward-cooldown";
 import {
@@ -1538,7 +1539,7 @@ export async function start(args: string[] = []) {
         // identical inside the window → skip the POST only. The teardown below
         // still runs and ipc's handleReply still marks the seq completed after
         // this returns, so a swallowed duplicate closes the row like any reply.
-        const dup = plan.send
+        const dup = plan.send && chatId !== mockAcpThreadId
           ? duplicateOutbound({
               text,
               files,

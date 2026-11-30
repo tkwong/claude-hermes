@@ -58,6 +58,8 @@ import {
 } from "./transcript-activity";
 import { laneProtocolError } from "./lane-protocol-error";
 import { cleanupStaleLaneEnvs, createLaneEnvHandoff, LANE_ENV_NAMES, type LaneEnvHandoff } from "./lane-env";
+import { mockAcpPilot, mockAcpThreadId } from "./mock-acp-config";
+import { threadKey } from "../router/session-key";
 
 /**
  * How far before the owed row to look for a client-side rejection. The reject
@@ -2127,6 +2129,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
    * success (best-effort), or undefined.
    */
   function tmuxSpawnLane(entry: SessionEntry): { ok: boolean; pid?: number; stderr: string } {
+    if (mockAcpThreadId && entry.sessionKey === threadKey("discord", mockAcpThreadId)) {
+      if (!mockAcpPilot) return { ok: false, stderr: "Mock ACP is disabled for the reserved thread" };
+      if (entry.cwd !== mockAcpPilot.cwd) return { ok: false, stderr: "Mock ACP workspace mismatch" };
+      const command = [process.execPath, join(import.meta.dir, "mock-acp-pilot.ts"), mockAcpThreadId, mockAcpPilot.ownerId]
+        .map(shellQuote).join(" ");
+      return startLanePane(entry, command, {}, { HERMES_TOKEN: entry.token });
+    }
     const override = laneOverrideFor(entry.cwd);
     const spawnModel = override?.model ? normalizeModel(override.model) : laneModel;
     const spawnEffort = override?.effort?.trim() || laneEffort;
@@ -2379,6 +2388,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       if (typeof childEnv[name] === "string" && (name === "HERMES_TOKEN" || !stripAmbientProviderEnv)) privateEnv[name] = childEnv[name];
       delete childEnv[name];
     }
+    return startLanePane(entry, claudeCmd, childEnv, privateEnv, transcriptPath);
+  }
+
+  function startLanePane(
+    entry: SessionEntry,
+    command: string,
+    childEnv: Record<string, string>,
+    privateEnv: Record<string, string>,
+    transcriptPath?: string,
+  ): { ok: boolean; pid?: number; stderr: string } {
     if (!releaseLaneEnv(entry.tmuxName)) {
       return { ok: false, stderr: "pending lane environment cleanup failed; refusing a new handoff" };
     }
@@ -2393,7 +2412,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     } catch {
       return { ok: false, stderr: "lane environment handoff unavailable; refusing inline fallback" };
     }
-    const launcher = ["exec", "/bin/sh", shellQuote(join(import.meta.dir, "lane-env.sh")), shellQuote(handoff.path), claudeCmd].join(" ");
+    const launcher = ["exec", "/bin/sh", shellQuote(join(import.meta.dir, "lane-env.sh")), shellQuote(handoff.path), command].join(" ");
     let r: TmuxResult;
     try {
       r = tmux(
@@ -2408,8 +2427,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
           `HERMES_BROKER_SOCK=${sockPath}`,
           "-e",
           `HERMES_SESSION_KEY=${entry.sessionKey}`,
-          "-e",
-          `HERMES_TRANSCRIPT_PATH=${transcriptPath}`,
+          ...(transcriptPath ? ["-e", `HERMES_TRANSCRIPT_PATH=${transcriptPath}`] : []),
           "-e",
           "DISABLE_AUTOUPDATER=1",
           launcher,
