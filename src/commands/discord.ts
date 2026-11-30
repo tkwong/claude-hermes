@@ -1,4 +1,5 @@
-import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession, type DiscordRunContext } from "../runner";
+import { ensureProjectClaudeMd, run, runUserMessage, compactCurrentSession, getBrokerIpc, type DiscordRunContext } from "../runner";
+import { mockAcpPilot, mockAcpThreadId, MOCK_ACP_FAULT, MOCK_ACP_READ } from "../broker/mock-acp-config";
 import { getSettings, loadSettings, type Settings } from "../config";
 import { resetSession, peekSession } from "../sessions";
 import { listThreadSessions, removeThreadSession, peekThreadSession } from "../sessionManager";
@@ -276,6 +277,7 @@ export function noteChannelTurn(channelId: string, messageId: string): void {
  * Returns true iff a redirect was installed.
  */
 export function maybeRedirectThreadedTurn(parentId: string, threadId: string): boolean {
+  if (threadId === mockAcpThreadId) return false;
   const turn = channelTurn.get(parentId);
   if (turn?.msgId !== threadId) return false;
   // Clear the stray PARENT-channel status FIRST (before the redirect is installed,
@@ -1429,6 +1431,11 @@ async function assertBrokerEgressAllowed(
   chatId: string,
   config: { token: string; channelDirectories?: Record<string, string>; listenChannels: string[]; allowedUserIds: string[] },
 ): Promise<void> {
+  if (mockAcpThreadId && (chatId === mockAcpThreadId || sessionKey === threadKey("discord", mockAcpThreadId))) {
+    if (!mockAcpPilot || chatId !== mockAcpThreadId || sessionKey !== threadKey("discord", mockAcpThreadId) || !(await verifyMockAcpThread(config.token, mockAcpPilot))) {
+      throw new Error(`${caller}: mock ACP destination not allowlisted`);
+    }
+  }
   const mapped = new Set<string>(Object.keys(config.channelDirectories ?? {}));
   for (const ch of config.listenChannels) mapped.add(ch);
   const { allowedNonDm, ownerKeys } = egressDecision({
@@ -1463,6 +1470,25 @@ export async function brokerReply(
     throw new Error("brokerReply: Discord token not configured");
   }
   await assertBrokerEgressAllowed("brokerReply", sessionKey, chatId, config);
+  if (mockAcpThreadId === chatId) {
+    if (!isSnowflake(replyTo) || files?.length || !text.trim() || text.length > 2000) {
+      throw new Error("Mock ACP requires one native text reply");
+    }
+    const posted = await discordApi<{
+      id?: string;
+      channel_id?: string;
+      content?: string;
+      message_reference?: { message_id?: string };
+    }>(config.token, "POST", `/channels/${chatId}/messages`, {
+      content: text,
+      message_reference: { message_id: replyTo, fail_if_not_exists: true },
+    }, { maxRetries: 0 });
+    if (!isSnowflake(posted?.id) || posted.channel_id !== chatId || posted.content !== text ||
+      posted.message_reference?.message_id !== replyTo) {
+      throw new Error("Mock ACP reply requires Discord read-back");
+    }
+    return { kind: "posted", messageIds: [posted.id] };
+  }
   // A `[react:emoji]` directive in the reply text → add a reaction. It targets the
   // message Claude is replying to (reply_to). Without a target we can't react, so
   // we skip it (the text/files still go out). This mirrors the metered path, which
@@ -1814,6 +1840,7 @@ function extractReactionDirective(text: string): { cleanedText: string; reaction
  */
 async function joinThreadForGateway(token: string, threadId: string): Promise<void> {
   if (joinedThreads.has(threadId)) return;
+  if (mockAcpThreadId === threadId && (!mockAcpPilot || !(await verifyMockAcpThread(token, mockAcpPilot)))) return;
   try {
     // maxRetries:0 — the /thread-members route is tightly rate-limited; a workspace
     // with dozens of threads will 429 some joins. Retrying amplifies the storm
@@ -2220,6 +2247,26 @@ async function noteDiscordAccessRequest(
  * transient channel lookup failure lands there too. Every other path (handled,
  * or deliberately ignored) returns true.
  */
+async function verifyMockAcpThread(token: string, pilot: NonNullable<typeof mockAcpPilot>): Promise<boolean> {
+  if (!botUserId) return false;
+  const endpoint = `/channels/${pilot.threadId}`;
+  try {
+    const channel = await discordApi<{
+      id: string; type: number; guild_id: string; parent_id: string; name: string;
+      thread_metadata?: { archived: boolean; locked: boolean; invitable: boolean };
+    }>(token, "GET", endpoint, undefined, { maxRetries: 0 });
+    const meta = channel.thread_metadata;
+    if (channel.id !== pilot.threadId || channel.type !== 12 || channel.guild_id !== pilot.guildId || channel.parent_id !== pilot.parentId ||
+      meta?.archived !== false || meta.locked !== false || meta.invitable !== false) return false;
+    await Promise.all([botUserId, pilot.ownerId].map((id) =>
+      discordApi(token, "GET", `${endpoint}/thread-members/${id}`, undefined, { maxRetries: 0 })));
+    trackKnownThread(pilot.threadId, pilot.parentId, channel.name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function handleMessageCreate(token: string, message: DiscordMessage): Promise<boolean> {
   const config = getSettings().discord;
 
@@ -2244,6 +2291,23 @@ async function handleMessageCreate(token: string, message: DiscordMessage): Prom
   const isDM = !message.guild_id;
   const isGuild = !!message.guild_id;
   const content = message.content;
+  if (mockAcpThreadId === channelId) {
+    const pilot = mockAcpPilot;
+    if (!pilot || message.guild_id !== pilot.guildId || userId !== pilot.ownerId || !config.allowedUserIds.includes(userId) ||
+      !config.channelDirectories?.[pilot.parentId] || !isLaneAllowedForUser(userId, pilot.cwd, config.userLanes)) return true;
+    const ipc = getBrokerIpc();
+    if (!config.useBrokerSessions || !ipc || !botUserId || !message.mentions.some((mention) => mention.id === botUserId)) return false;
+    const mention = [`<@${botUserId}> `, `<@!${botUserId}> `].find((prefix) => content.startsWith(prefix));
+    const raw = mention && content.slice(mention.length).trim();
+    if (raw !== MOCK_ACP_READ && raw !== MOCK_ACP_FAULT) return true;
+    if (!(await verifyMockAcpThread(token, pilot))) return false;
+    registerTriggeredChannel(channelId);
+    await ipc.sendInbound(threadKey("discord", channelId), raw, {
+      chat_id: channelId, message_id: message.id, user: message.author.username, user_id: userId,
+      ts: new Date().toISOString(), thread_id: channelId, cwd: pilot.cwd, source: "discord", raw,
+    });
+    return true;
+  }
 
   // Group DMs (channel type 3) must be silently ignored: the bot is not DM-only
   // with the user, 'Unauthorized.' in a group chat is a bad UX leak, and the
@@ -2854,6 +2918,13 @@ export function formatBrokerLaneStatus(
 }
 
 async function handleInteractionCreate(token: string, interaction: DiscordInteraction): Promise<void> {
+  if (mockAcpThreadId && interaction.channel_id === mockAcpThreadId) {
+    const actor = interaction.member?.user?.id ?? interaction.user?.id;
+    if (mockAcpPilot?.ownerId === actor && actor) {
+      await respondToInteraction(interaction, { content: "Use the mock ACP test prompts in this thread.", flags: 64 });
+    }
+    return;
+  }
   const config = getSettings().discord;
   const actorId = interaction.member?.user?.id ?? interaction.user?.id;
 
