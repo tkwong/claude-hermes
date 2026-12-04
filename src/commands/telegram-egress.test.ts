@@ -10,6 +10,7 @@ import {
   brokerTelegramProgress,
   brokerTelegramReply,
   chunkTelegramText,
+  clearTelegramStatus,
   resolveEgressBot,
   resolveGroupCwd,
   telegramFeedTransport,
@@ -536,12 +537,19 @@ describe("brokerTelegramReply/Progress — legacy token routing", () => {
     expect(sent[0].url).toContain("/botmain-token/");
   });
 
-  test("legacy lane progress edits ride the LEGACY token", async () => {
+  test("legacy lane progress edits and clearTelegramStatus deleteMessage ride the LEGACY token", async () => {
     const sends = captureSends();
-    await brokerTelegramProgress(legacySessionKey, LEGACY_GROUP, "working…");
+    await brokerTelegramProgress(legacySessionKey, LEGACY_GROUP, "💭 thinking…");
     const sent = sends.filter((s) => s.url.includes("/sendMessage"));
     expect(sent.length).toBe(1);
     expect(sent[0].url).toContain("/botlegacy-token-a/");
+
+    clearTelegramStatus(LEGACY_GROUP, legacySessionKey);
+    await Bun.sleep(20);
+    const deleted = sends.filter((s) => s.url.includes("/deleteMessage"));
+    expect(deleted.length).toBe(1);
+    expect(deleted[0].url).toContain("/botlegacy-token-a/");
+    expect(deleted[0].body).toEqual({ chat_id: LEGACY_GROUP, message_id: 1 });
   });
 
   test("file attachments (sendDocument) use the resolved token, not getSettings().telegram.token", async () => {

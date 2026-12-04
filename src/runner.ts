@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "fs/promises";
 import { join } from "path";
 import { existsSync } from "fs";
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { getSession, createSession, incrementTurn, markCompactWarned, resetSession } from "./sessions";
 import {
   createThreadSession,
@@ -43,7 +44,8 @@ import {
   extractSessionAndResultFromText,
 } from "./runtime/claude-output";
 import type { BrokerIpc } from "./broker/ipc";
-import { modelSpawnArgs, resolveMappedModel } from "./broker/lane-fallback";
+import { modelSpawnArgs } from "./broker/lane-fallback";
+import { resolveLaneRoute, type AcpRouteSpec, type LaneProviderMap } from "./broker/lane-providers";
 
 // These are anchored to the hermes installation (via import.meta.dir), not the
 // project's cwd, so they are safe to freeze at module load.
@@ -226,8 +228,30 @@ export function extractRateLimitMessage(stdout: string, stderr: string): string 
   return null;
 }
 
+function safeSettings(): Partial<Settings> {
+  try {
+    return getSettings();
+  } catch {
+    return {};
+  }
+}
+
 function sameModelConfig(a: ModelConfig, b: ModelConfig): boolean {
-  return a.model.trim().toLowerCase() === b.model.trim().toLowerCase() && a.api.trim() === b.api.trim();
+  const settings = safeSettings();
+  try {
+    const left = resolveLaneRoute(a.model, settings);
+    const right = resolveLaneRoute(b.model, settings);
+    return (
+      left.explicit === right.explicit &&
+      left.wireModel.toLowerCase() === right.wireModel.toLowerCase() &&
+      left.acp?.cli === right.acp?.cli &&
+      left.api?.baseUrl === right.api?.baseUrl &&
+      left.api?.keychainService === right.api?.keychainService &&
+      a.api.trim() === b.api.trim()
+    );
+  } catch {
+    return a.model.trim().toLowerCase() === b.model.trim().toLowerCase() && a.api.trim() === b.api.trim();
+  }
 }
 
 function hasModelConfig(value: ModelConfig): boolean {
@@ -265,6 +289,7 @@ export type ChildEnvDeps = {
   /** Omit to read from settings; pass null to force the no-proxy path. */
   laneApi?: Settings["laneApi"] | null;
   readSecret?: (service: string) => string | null;
+  laneProviders?: LaneProviderMap;
 };
 
 /**
@@ -293,6 +318,24 @@ export function buildChildEnv(
   deps: ChildEnvDeps = {},
 ): Record<string, string> {
   const childEnv: Record<string, string> = { ...baseEnv };
+  if (model.includes(":")) {
+    const route = resolveLaneRoute(model, {
+      laneProviders:
+        deps.laneProviders ??
+        (model.trim().toLowerCase().startsWith("claude:") ? undefined : safeSettings().laneProviders),
+    });
+    delete childEnv.ANTHROPIC_BASE_URL;
+    delete childEnv.ANTHROPIC_AUTH_TOKEN;
+    delete childEnv.ANTHROPIC_API_KEY;
+    if (route.api) {
+      const token = (deps.readSecret ?? readKeychainSecret)(route.api.keychainService);
+      if (!token) throw new Error(`lane provider ${route.provider} credential unavailable`);
+      childEnv.ANTHROPIC_BASE_URL = route.api.baseUrl;
+      childEnv.ANTHROPIC_AUTH_TOKEN = token;
+      childEnv.ANTHROPIC_API_KEY = token;
+    }
+    return childEnv;
+  }
   const normalizedModel = model.trim().toLowerCase();
   const isGlm = normalizedModel === "glm";
 
@@ -328,6 +371,182 @@ export function buildChildEnv(
 /** Default timeout for a single Claude Code invocation (5 minutes). */
 const CLAUDE_TIMEOUT_MS = 5 * 60 * 1000;
 
+function extractClaudeBaseArgFlag(args: readonly string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+}
+
+export function parseAcpPrintJsonOutput(rawOut: string): { sessionId: string; resultText: string } {
+  const trimmed = rawOut.trim();
+  const candidates = [trimmed, ...trimmed.split("\n").map((l) => l.trim()).reverse()].filter(Boolean);
+  for (const candidate of candidates) {
+    if (!candidate.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      const sessionId =
+        typeof parsed.conversation_id === "string" && parsed.conversation_id.trim()
+          ? parsed.conversation_id.trim()
+          : typeof parsed.session_id === "string" && parsed.session_id.trim()
+            ? parsed.session_id.trim()
+            : randomUUID();
+      const resultText =
+        typeof parsed.response === "string"
+          ? parsed.response.trim()
+          : typeof parsed.result === "string"
+            ? parsed.result.trim()
+            : trimmed;
+      return { sessionId, resultText };
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return { sessionId: randomUUID(), resultText: trimmed };
+}
+
+async function runAcpOneShot(
+  acp: AcpRouteSpec,
+  baseArgs: string[],
+  baseEnv: Record<string, string>,
+  timeoutMs: number,
+  cwd: string,
+): Promise<{
+  rawStdout: string;
+  stderr: string;
+  exitCode: number;
+  sessionId: string;
+  finalResult: string;
+}> {
+  const promptArg = extractClaudeBaseArgFlag(baseArgs, "-p") ?? "";
+  const appendSys = extractClaudeBaseArgFlag(baseArgs, "--append-system-prompt") ?? "";
+  const outputFormat = extractClaudeBaseArgFlag(baseArgs, "--output-format");
+  const effort = extractClaudeBaseArgFlag(baseArgs, "--effort");
+  const wantsJson = outputFormat === "json";
+
+  if (promptArg.trim() === "/compact") {
+    const sid = randomUUID();
+    const msg = "ACP session context is managed automatically.";
+    return {
+      rawStdout: wantsJson ? JSON.stringify({ session_id: sid, result: msg }) : msg,
+      stderr: "",
+      exitCode: 0,
+      sessionId: sid,
+      finalResult: msg,
+    };
+  }
+
+  const combinedPrompt = appendSys.trim() ? `${appendSys.trim()}\n\n${promptArg}` : promptArg;
+  const childEnv: Record<string, string> = { ...baseEnv };
+  delete childEnv.ANTHROPIC_BASE_URL;
+  delete childEnv.ANTHROPIC_AUTH_TOKEN;
+  delete childEnv.ANTHROPIC_API_KEY;
+  const extraPaths = [
+    join(homedir(), ".local", "bin"),
+    join(homedir(), ".bun", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ];
+  childEnv.PATH = Array.from(new Set([...extraPaths, ...(childEnv.PATH ?? "").split(":").filter(Boolean)])).join(":");
+
+  const acpSettings = safeSettings().acp;
+  let cmd: string[];
+  if (acp.cli === "agy") {
+    const agyBin =
+      acpSettings?.agyBin?.trim() ||
+      Bun.which("agy") ||
+      [join(homedir(), ".local", "bin", "agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy"].find((p) =>
+        existsSync(p),
+      ) ||
+      "agy";
+    cmd = [
+      agyBin,
+      "-p",
+      combinedPrompt,
+      "--dangerously-skip-permissions",
+      "--model",
+      acp.model,
+      ...(effort ? ["--effort", effort] : []),
+      "--output-format",
+      "json",
+    ];
+  } else {
+    const codexBin =
+      acpSettings?.codexBin?.trim() ||
+      Bun.which("codex") ||
+      [join(homedir(), ".local", "bin", "codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex"].find((p) =>
+        existsSync(p),
+      ) ||
+      "codex";
+    cmd = [
+      codexBin,
+      "exec",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "-m",
+      acp.model,
+      "--skip-git-repo-check",
+      "-C",
+      cwd,
+      combinedPrompt,
+    ];
+  }
+
+  const proc = Bun.spawn(cmd, {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: childEnv,
+  });
+
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutHandle = setTimeout(
+      () => reject(new Error(`ACP ${acp.cli} one-shot timed out after ${timeoutMs / 1000}s`)),
+      timeoutMs,
+    );
+  });
+
+  try {
+    const [stdoutText, stderr] = (await Promise.race([
+      Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]),
+      timeoutPromise,
+    ])) as [string, string];
+    await proc.exited;
+    const exitCode = proc.exitCode ?? 1;
+    if (exitCode !== 0) {
+      return { rawStdout: stdoutText, stderr, exitCode, sessionId: "unknown", finalResult: "" };
+    }
+    const parsed =
+      acp.cli === "agy"
+        ? parseAcpPrintJsonOutput(stdoutText)
+        : { sessionId: randomUUID(), resultText: stdoutText.trim() };
+    return {
+      rawStdout: wantsJson
+        ? JSON.stringify({ session_id: parsed.sessionId, result: parsed.resultText })
+        : parsed.resultText,
+      stderr,
+      exitCode: 0,
+      sessionId: parsed.sessionId,
+      finalResult: parsed.resultText,
+    };
+  } catch (err) {
+    try {
+      proc.kill("SIGTERM");
+    } catch {}
+    const killTimer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }, 5000);
+    killTimer.unref?.();
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[${new Date().toLocaleTimeString()}] ${message}`);
+    return { rawStdout: "", stderr: message, exitCode: 124, sessionId: "unknown", finalResult: "" };
+  } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+  }
+}
+
 async function runClaudeOnce(
   baseArgs: string[],
   model: string,
@@ -337,15 +556,20 @@ async function runClaudeOnce(
   cwd: string = process.cwd(),
 ): Promise<{ rawStdout: string; stderr: string; exitCode: number }> {
   const args = [...baseArgs];
-  const normalizedModel = model.trim().toLowerCase();
+  const route = resolveLaneRoute(model, safeSettings());
+  if (route.acp) {
+    const acpRes = await runAcpOneShot(route.acp, baseArgs, baseEnv, timeoutMs, cwd);
+    return { rawStdout: acpRes.rawStdout, stderr: acpRes.stderr, exitCode: acpRes.exitCode };
+  }
+  const normalizedModel = route.wireModel.toLowerCase();
   // "glm" is a provider alias buildChildEnv resolves via env, not a model id.
-  if (normalizedModel !== "glm") args.push(...modelSpawnArgs(model));
+  if (normalizedModel !== "glm") args.push(...modelSpawnArgs(route.wireModel));
 
   const proc = Bun.spawn(args, {
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: buildChildEnv(baseEnv, model, api),
+    env: buildChildEnv(baseEnv, route.explicit ? model : route.wireModel, api),
   });
 
   // The timeout timer must be cleared on success — otherwise it keeps the
@@ -422,9 +646,31 @@ async function runClaudeOnceStreaming(
   toolCalls?: TrajectoryToolCall[];
 }> {
   const args = [...baseArgs, "--output-format", "stream-json", "--verbose"];
-  const normalizedModel = model.trim().toLowerCase();
+  const route = resolveLaneRoute(model, safeSettings());
+  if (route.acp) {
+    await sink.open(taskId, taskLabel);
+    const acpRes = await runAcpOneShot(route.acp, baseArgs, baseEnv, timeoutMs, cwd);
+    try {
+      await sink.close({
+        ok: acpRes.exitCode === 0,
+        finalText: acpRes.finalResult || undefined,
+        errorShort: acpRes.exitCode !== 0 ? acpRes.stderr.trim().slice(-200) : undefined,
+      });
+    } catch {
+      /* ignore sink close error */
+    }
+    return {
+      rawStdout: acpRes.rawStdout,
+      stderr: acpRes.stderr,
+      exitCode: acpRes.exitCode,
+      sessionId: acpRes.sessionId !== "unknown" ? acpRes.sessionId : undefined,
+      finalResult: acpRes.finalResult,
+      toolCalls: [],
+    };
+  }
+  const normalizedModel = route.wireModel.toLowerCase();
   // "glm" is a provider alias buildChildEnv resolves via env, not a model id.
-  if (normalizedModel !== "glm") args.push(...modelSpawnArgs(model));
+  if (normalizedModel !== "glm") args.push(...modelSpawnArgs(route.wireModel));
 
   await sink.open(taskId, taskLabel);
 
@@ -432,7 +678,7 @@ async function runClaudeOnceStreaming(
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: buildChildEnv(baseEnv, model, api),
+    env: buildChildEnv(baseEnv, route.explicit ? model : route.wireModel, api),
   });
 
   const collector = createToolCollector();
@@ -813,7 +1059,7 @@ export async function compactCurrentSession(
 
   const ok = await runCompact(
     existing.sessionId,
-    resolveMappedModel(settings.model, settings.modelMapping),
+    settings.model,
     settings.api,
     baseEnv,
     securityArgs,
@@ -988,10 +1234,9 @@ async function execClaude(
   }
 
   const requestedPrimary = primaryConfig.model;
-  primaryConfig = { ...primaryConfig, model: resolveMappedModel(requestedPrimary, settings.modelMapping) };
   const requestedFallback = fallback?.model ?? "";
   const fallbackConfig: ModelConfig = {
-    model: resolveMappedModel(requestedFallback, settings.modelMapping),
+    model: requestedFallback,
     api: fallback?.api ?? "",
   };
   const securityArgs = buildSecurityArgs(security);
@@ -1237,7 +1482,7 @@ async function execClaude(
     `Model config: ${usedFallback ? "fallback" : "primary"}`,
     ...(settings.modelMapping ? [
       `Requested model: ${usedFallback ? requestedFallback : requestedPrimary}`,
-      `Backend model: ${usedFallback ? fallbackConfig.model : primaryConfig.model}`,
+      `Backend model: ${resolveLaneRoute(usedFallback ? fallbackConfig.model : primaryConfig.model, settings).wireModel}`,
     ] : []),
     ...(agentic.enabled ? [`Task type: ${taskType}`, `Routing: ${routingReasoning}`] : []),
     `Exit code: ${result.exitCode}`,
