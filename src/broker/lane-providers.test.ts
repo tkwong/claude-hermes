@@ -66,23 +66,38 @@ describe("parseLaneProviders", () => {
     ).toThrow(/at least one model/);
   });
 
-  test("rejects more than 8 named-provider aliases so built-in ACP routes stay under 24", () => {
-    const models = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`m${i}`, `wire-${i}`]));
-    expect(() => parseLaneProviders({ kimi: { ...kimiProfile(), models } })).toThrow(/8/);
+  test("rejects more than 16 named-provider aliases so built-in ACP routes stay under 24", () => {
+    const models = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`m${i}`, `wire-${i}`]));
+    expect(() => parseLaneProviders({ kimi: { ...kimiProfile(), models } })).toThrow(/16/);
   });
 });
 
 describe("laneModelChoices", () => {
-  test("keeps legacy values and adds direct-Claude and named routes", () => {
+  test("leads with Gemini/ChatGPT ACP choices and appends named routes without non-ACP Claude entries", () => {
     const providers = parseLaneProviders({ kimi: kimiProfile() });
     const choices = laneModelChoices(providers);
-    expect(choices.slice(0, 4).map((choice) => choice.value)).toEqual(["opus", "sonnet", "haiku", "fable"]);
-    expect(choices.slice(4, 8).map((choice) => choice.value)).toEqual([
+    expect(choices.slice(0, 8).map((choice) => choice.value)).toEqual([
+      "gemini:neon",
+      "gemini:carbon",
+      "gemini:hydrogen",
+      "gemini:orchestrator",
+      "chatgpt:sol",
+      "chatgpt:astra",
+      "chatgpt:terra",
+      "chatgpt:luna",
+    ]);
+    for (const removed of [
+      "opus",
+      "sonnet",
+      "haiku",
+      "fable",
       "claude:opus",
       "claude:sonnet",
       "claude:haiku",
       "claude:fable",
-    ]);
+    ]) {
+      expect(choices.some((choice) => choice.value === removed)).toBe(false);
+    }
     expect(choices).toContainEqual({
       name: "kimi: Kimi 3.1 Pro (kimi-k3.1-pro)",
       value: "kimi:k3.1-pro",
@@ -91,7 +106,7 @@ describe("laneModelChoices", () => {
   });
 
   test("enforces 24 settable choices even for a hand-built map", () => {
-    const models = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`m${i}`, `wire-${i}`]));
+    const models = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`m${i}`, `wire-${i}`]));
     const providers = {
       kimi: { baseUrl: "https://kimi.test", keychainService: "svc", models },
     } as LaneProviderMap;
@@ -103,7 +118,17 @@ describe("laneModelChoices", () => {
     for (const choice of laneModelChoices(providers)) {
       expect(isLaneModelChoice(choice.value, providers)).toBe(true);
     }
-    for (const value of ["default", "kimi:missing", "openai:gpt", "gpt", "", null, 3]) {
+    for (const value of [
+      "default",
+      "opus",
+      "claude:opus",
+      "kimi:missing",
+      "openai:gpt",
+      "gpt",
+      "",
+      null,
+      3,
+    ]) {
       expect(isLaneModelChoice(value, providers)).toBe(false);
     }
   });

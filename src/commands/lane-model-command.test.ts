@@ -123,6 +123,7 @@ describe("lane model reports", () => {
 describe("lane model changes", () => {
   for (const [arg, route] of [
     ["11", "openai:luna"],
+    ["2", "gemini:carbon"],
     ["Kimi 3.1 Pro", "kimi:k3.1-pro"],
     ["openai:astra", "openai:astra"],
     ["gemini", "gemini:carbon"],

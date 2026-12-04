@@ -13,7 +13,8 @@
  * The hardcoded commands always win collisions, and when two skills slug to
  * the same value we keep the first one seen (stable order from discovery).
  */
-import { CLEAR_VALUE, EFFORT_LEVELS, MODEL_CHOICES } from "../broker/lane-overrides";
+import { CLEAR_VALUE, EFFORT_LEVELS } from "../broker/lane-overrides";
+import { ACP_MODEL_CHOICES } from "../broker/lane-providers";
 import type { SkillInfo } from "../skills/discovery";
 
 export interface SlashCommandOptionChoice {
@@ -56,7 +57,7 @@ const MODEL_OPTION: SlashCommandOption = {
   description: "Model for this channel's lane; omit to show the current one",
   required: false,
   choices: [
-    ...MODEL_CHOICES.map((c) => ({ name: c.name, value: c.value })),
+    ...ACP_MODEL_CHOICES.map((c) => ({ name: c.name, value: c.value })),
     { name: "Default — clear the override (use the daemon setting)", value: CLEAR_VALUE },
   ],
 };
@@ -115,7 +116,7 @@ export const HARDCODED_COMMANDS: SlashCommandSpec[] = [
   },
   {
     name: "model",
-    description: "Show or set the Claude model for this channel's lane (recycles it)",
+    description: "Show or set the model for this channel's lane (recycles it)",
     type: 1,
     options: [MODEL_OPTION],
   },
@@ -146,7 +147,7 @@ function normalizeDescription(raw: string, fallbackName: string): string {
 
 export function buildSlashCommandList(
   skills: SkillInfo[],
-  modelChoices: readonly SlashCommandOptionChoice[] = MODEL_CHOICES,
+  modelChoices: readonly SlashCommandOptionChoice[] = ACP_MODEL_CHOICES,
 ): SlashCommandSpec[] {
   const out: SlashCommandSpec[] = HARDCODED_COMMANDS.map((command) =>
     command.name === "model"
