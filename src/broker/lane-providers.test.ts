@@ -53,7 +53,7 @@ describe("parseLaneProviders", () => {
   });
 
   test("rejects reserved and duplicate normalized provider ids", () => {
-    for (const id of ["claude", "default", "laneApi"]) {
+    for (const id of ["claude", "default", "laneApi", "gemini", "chatgpt", "agy", "codex"]) {
       expect(() => parseLaneProviders({ [id]: kimiProfile() })).toThrow(/reserved/i);
     }
     expect(() => parseLaneProviders({ kimi: kimiProfile(), " Kimi ": kimiProfile() })).toThrow(/duplicate/i);
@@ -66,9 +66,9 @@ describe("parseLaneProviders", () => {
     ).toThrow(/at least one model/);
   });
 
-  test("rejects more than 16 named-provider aliases", () => {
-    const models = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`m${i}`, `wire-${i}`]));
-    expect(() => parseLaneProviders({ kimi: { ...kimiProfile(), models } })).toThrow(/16/);
+  test("rejects more than 8 named-provider aliases so built-in ACP routes stay under 24", () => {
+    const models = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`m${i}`, `wire-${i}`]));
+    expect(() => parseLaneProviders({ kimi: { ...kimiProfile(), models } })).toThrow(/8/);
   });
 });
 
@@ -91,7 +91,7 @@ describe("laneModelChoices", () => {
   });
 
   test("enforces 24 settable choices even for a hand-built map", () => {
-    const models = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`m${i}`, `wire-${i}`]));
+    const models = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`m${i}`, `wire-${i}`]));
     const providers = {
       kimi: { baseUrl: "https://kimi.test", keychainService: "svc", models },
     } as LaneProviderMap;
@@ -152,11 +152,51 @@ describe("resolveLaneRoute", () => {
     });
   });
 
+  test("resolves Gemini routes to agy ACP and ChatGPT routes to codex ACP", () => {
+    const laneProviders = parseLaneProviders({ kimi: kimiProfile() });
+    expect(resolveLaneRoute("gemini:carbon", { laneApi, laneProviders, modelMapping })).toEqual({
+      value: "gemini:carbon",
+      provider: "agy",
+      model: "gemini:carbon",
+      wireModel: "gemini-4-carbon",
+      explicit: true,
+      acp: { cli: "agy", model: "gemini-4-carbon" },
+    });
+    expect(resolveLaneRoute("agy:gemini-4-neon", { laneApi, laneProviders, modelMapping })).toEqual({
+      value: "gemini:neon",
+      provider: "agy",
+      model: "gemini:neon",
+      wireModel: "gemini-4-neon",
+      explicit: true,
+      acp: { cli: "agy", model: "gemini-4-neon" },
+    });
+    expect(resolveLaneRoute("chatgpt:sol", { laneApi, laneProviders, modelMapping })).toEqual({
+      value: "chatgpt:sol",
+      provider: "codex",
+      model: "chatgpt:sol",
+      wireModel: "gpt-6.2-sol",
+      explicit: true,
+      acp: { cli: "codex", model: "gpt-6.2-sol" },
+    });
+    expect(resolveLaneRoute("codex:gpt-6.2-astra", { laneApi, laneProviders, modelMapping })).toEqual({
+      value: "chatgpt:astra",
+      provider: "codex",
+      model: "chatgpt:astra",
+      wireModel: "gpt-6.2-astra",
+      explicit: true,
+      acp: { cli: "codex", model: "gpt-6.2-astra" },
+    });
+  });
+
   test("unknown and malformed explicit routes throw", () => {
     const laneProviders = parseLaneProviders({ kimi: kimiProfile() });
     for (const value of [
       "openai:gpt",
       "kimi:missing",
+      "gemini:missing",
+      "chatgpt:missing",
+      "agy:unknown",
+      "codex:unknown",
       ":opus",
       "kimi:",
       "kimi:k3.1-pro:extra",

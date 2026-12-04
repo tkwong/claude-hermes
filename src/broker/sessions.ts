@@ -70,6 +70,7 @@ import { threadKey } from "../router/session-key";
 const PROTOCOL_LOOKBACK_MS = 60_000;
 import { isNativeModelId, type LaneFallbackPlan, planLaneFallback, resolveMappedModel, resolvePlanModel } from "./lane-fallback";
 import { modelDisplayName, resolveLaneRoute, type LaneProviderMap, type LaneRoute } from "./lane-providers";
+import type { AcpRuntimeSettings } from "../config";
 
 export type SessionState = "spawning" | "live" | "backoff" | "breaker-open" | "dead";
 
@@ -169,6 +170,8 @@ export interface SessionEntry {
   requestedModel?: string;
   requestedProvider?: string;
   launchProvider?: string;
+  launchRuntime?: "claude" | "acp";
+  acpTranscriptPath?: string;
   /**
    * model_cooldown hop (2026-09-23), and the auth_unavailable hop off Claude
    * (2026-09-26). Keyed by the owed row, like `upstreamHold`.
@@ -494,6 +497,7 @@ export interface SessionSupervisorOptions {
   /** 每次 spawn 讀 keychain，經短命 private handoff 交畀 pane；讀唔到仍沿用 OAuth fallback。 */
   laneApi?: { baseUrl: string; keychainService: string };
   laneProviders?: LaneProviderMap | (() => LaneProviderMap | undefined);
+  acpSettings?: AcpRuntimeSettings | (() => AcpRuntimeSettings | undefined);
   /** Injectable keychain reader (tests). Default shells out to
    *  `security find-generic-password -w`. Null/empty = read failed. */
   readKeychainSecret?: (service: string) => string | null;
@@ -2157,6 +2161,64 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         stderr: `lane provider route rejected: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
+    if (route.acp) {
+      const acpCfg = currentAcpSettings();
+      const sessionId = entry.freshSessionId ?? sessionUuidFor(entry.sessionKey);
+      const acpDir = join(dirname(registryPath), "acp-sessions");
+      try {
+        mkdirSync(acpDir, { recursive: true });
+      } catch {
+        /* worker also creates parent dir on write */
+      }
+      const stateFile = join(acpDir, `${sessionId}-${route.acp.cli}.json`);
+      const transcriptFile = join(acpDir, `${sessionId}-${route.acp.cli}.jsonl`);
+      const cliBin = route.acp.cli === "agy" ? acpCfg?.agyBin : acpCfg?.codexBin;
+      const mode =
+        route.acp.cli === "agy"
+          ? (acpCfg?.agyMode ?? "auto")
+          : (acpCfg?.codexSandboxMode ?? "agent-full-access");
+
+      entry.fallbackPlan = { skipped: [] };
+      entry.modelHop = undefined;
+      entry.launchModel = route.acp.model;
+      entry.launchProvider = route.acp.cli;
+      entry.launchRuntime = "acp";
+      entry.acpTranscriptPath = transcriptFile;
+      log(`lane ${entry.sessionKey} ACP runtime ${route.acp.cli} model: ${route.value} → ${route.acp.model}`);
+
+      const acpChildEnv: Record<string, string> = {
+        ...process.env,
+        HERMES_BROKER_SOCK: sockPath,
+        HERMES_SESSION_KEY: entry.sessionKey,
+        DISABLE_AUTOUPDATER: "1",
+      } as Record<string, string>;
+      for (const name of LANE_ENV_NAMES) {
+        delete acpChildEnv[name];
+      }
+      const acpCmd = [
+        process.execPath,
+        join(import.meta.dir, "acp-lane-worker.ts"),
+        "--cli",
+        route.acp.cli,
+        "--model",
+        route.acp.model,
+        ...(spawnEffort ? ["--effort", spawnEffort] : []),
+        "--mode",
+        mode,
+        ...(cliBin ? ["--cli-bin", cliBin] : []),
+        "--session-slot",
+        sessionId,
+        "--state-file",
+        stateFile,
+        "--transcript-file",
+        transcriptFile,
+      ]
+        .map(shellQuote)
+        .join(" ");
+      return startLanePane(entry, acpCmd, acpChildEnv, { HERMES_TOKEN: entry.token }, transcriptFile);
+    }
+    entry.launchRuntime = "claude";
+    entry.acpTranscriptPath = undefined;
     let apiEnv: Record<string, string> | null = null;
     if (route.api) {
       const apiTok = readKeychainSecret(route.api.keychainService);
@@ -2959,12 +3021,22 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   /** Returns the lane's current transcript mtime (epoch-ms) or null. */
   function laneTranscriptMtime(entry: SessionEntry): number | null {
+    if (entry.launchRuntime === "acp" && entry.acpTranscriptPath) {
+      try {
+        return statSync(entry.acpTranscriptPath).mtimeMs;
+      } catch {
+        return null;
+      }
+    }
     return transcriptMtimeFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
   }
 
   /** 延遲寫入嘅 Agent row，仍然可以證明 child counter 開咗新 epoch。 */
   function observeActualWork(entry: SessionEntry, pane: string): void {
-    const tx = transcriptWorkFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
+    const tx =
+      entry.launchRuntime === "acp" && entry.acpTranscriptPath
+        ? fileTailTimestamp(entry.acpTranscriptPath, lastActualWorkMs)
+        : transcriptWorkFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
     if (tx !== null && Number.isFinite(tx) && tx <= now() && tx > (entry.lastTranscriptWorkAt ?? -Infinity)) {
       entry.lastTranscriptWorkAt = tx;
       entry.lastWorkAt = Math.max(entry.lastWorkAt ?? tx, tx);
@@ -3005,6 +3077,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   /** Returns when the lane last wrote assistant PROSE (epoch-ms) or null. */
   function laneAssistantTextMs(entry: SessionEntry): number | null {
+    if (entry.launchRuntime === "acp" && entry.acpTranscriptPath) {
+      return fileTailTimestamp(entry.acpTranscriptPath, lastAssistantTextMs);
+    }
     return transcriptAssistantTextFn(
       entry.cwd,
       entry.freshSessionId ?? sessionUuidFor(entry.sessionKey),
@@ -3140,6 +3215,10 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     return typeof opts.laneProviders === "function" ? opts.laneProviders() : opts.laneProviders;
   }
 
+  function currentAcpSettings(): AcpRuntimeSettings | undefined {
+    return typeof opts.acpSettings === "function" ? opts.acpSettings() : opts.acpSettings;
+  }
+
   function laneOverrideFor(cwd: string): { model?: string; effort?: string } | undefined {
     try {
       return laneOverridesFor?.(cwd);
@@ -3224,6 +3303,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   function sweepContextRelief(entry: SessionEntry, pending: Promise<void>[], cachedPane?: string): void {
     if (!reliefEnabled) return;
+    if (entry.launchRuntime === "acp") return;
     // Fail-safe: without all three seams the cycle can neither verify nor act.
     if (!injectRelief || !reliefRowAnswered || !oldestUnansweredAt) return;
 
@@ -4731,13 +4811,19 @@ function transcriptTailTimestamp(
   home: string,
   parse: (jsonl: string) => number | null,
 ): number | null {
+  return fileTailTimestamp(transcriptPathFor(cwd, uuid, home), parse);
+}
+
+function fileTailTimestamp(
+  filePath: string,
+  parse: (jsonl: string) => number | null,
+): number | null {
   let fd: number | null = null;
   try {
-    const p = transcriptPathFor(cwd, uuid, home);
-    const size = statSync(p).size;
+    const size = statSync(filePath).size;
     const len = Math.min(size, TRANSCRIPT_TAIL_BYTES);
     if (len <= 0) return null;
-    fd = openSync(p, "r");
+    fd = openSync(filePath, "r");
     const buf = Buffer.allocUnsafe(len);
     // Starting mid-file can split a UTF-8 sequence; that only mangles the head
     // fragment, which is not a whole JSON row and is skipped either way.
