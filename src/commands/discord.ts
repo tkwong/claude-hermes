@@ -2131,13 +2131,21 @@ async function registerSlashCommands(token: string): Promise<void> {
   const skills = await discoverSkills().catch(() => [] as never[]);
   const commands = buildSlashCommandList(skills, getModelChoices(getSettings().modelMapping, getSettings().laneProviders, getSettings().laneApi));
 
-  await discordApi(
-    token,
-    "PUT",
-    `/applications/${applicationId}/commands`,
-    commands,
-  );
-  debugLog(`Slash commands registered (${commands.length} total)`);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await discordApi(
+        token,
+        "PUT",
+        `/applications/${applicationId}/commands`,
+        commands,
+      );
+      debugLog(`Slash commands registered (${commands.length} total)`);
+      return;
+    } catch (err) {
+      if (attempt === 3) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+    }
+  }
 }
 
 // --- Interaction response helper ---

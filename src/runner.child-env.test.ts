@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { buildChildEnv, parseAcpPrintJsonOutput, resetLaneApiAlertForTest } from "./runner";
+import {
+  buildAcpOneShotCommand,
+  buildChildEnv,
+  parseAcpPrintJsonOutput,
+  resetLaneApiAlertForTest,
+} from "./runner";
 
 // Heartbeat / scheduled / compact runs are spawned by runner.ts, NOT by the
 // broker supervisor — so until 2026-08-20 they were the only thing on the box
@@ -120,5 +125,43 @@ describe("buildChildEnv — unchanged legacy behaviour", () => {
       '{"conversation_id":"conv-99","status":"SUCCESS","response":"HEARTBEAT_OK\\n"}'
     );
     expect(parsed).toEqual({ sessionId: "conv-99", resultText: "HEARTBEAT_OK" });
+  });
+
+  test("buildAcpOneShotCommand never passes --effort to agy and puts flags before -p", () => {
+    const agyCmd = buildAcpOneShotCommand(
+      { cli: "agy", model: "gemini-pro-orchestrator-neon" },
+      "Check heartbeat",
+      "/tmp/work",
+      { agyBin: "/usr/local/bin/agy" }
+    );
+    expect(agyCmd).toEqual([
+      "/usr/local/bin/agy",
+      "--output-format",
+      "json",
+      "--dangerously-skip-permissions",
+      "--model",
+      "gemini-pro-orchestrator-neon",
+      "-p",
+      "Check heartbeat",
+    ]);
+    expect(agyCmd).not.toContain("--effort");
+
+    const codexCmd = buildAcpOneShotCommand(
+      { cli: "codex", model: "gpt-6.2-sol" },
+      "Check heartbeat",
+      "/tmp/work",
+      { codexBin: "/usr/local/bin/codex" }
+    );
+    expect(codexCmd).toEqual([
+      "/usr/local/bin/codex",
+      "exec",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "-m",
+      "gpt-6.2-sol",
+      "--skip-git-repo-check",
+      "-C",
+      "/tmp/work",
+      "Check heartbeat",
+    ]);
   });
 });
