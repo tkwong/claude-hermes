@@ -3,9 +3,17 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startAcpLaneWorker, type AcpLaneWorkerHandle } from "./acp-lane-worker";
+import {
+  formatAcpSpinnerLine,
+  formatAcpThinkingCard,
+  safeAcpToolLabel,
+  sanitizeThoughtStep,
+  startAcpLaneWorker,
+  type AcpLaneWorkerHandle,
+} from "./acp-lane-worker";
 import { getRowByMsgId, openInbox } from "./inbox";
 import { startBrokerIpc, type BrokerIpc } from "./ipc";
+import { parsePaneStatus, parsePaneTokenCounters } from "./transcript-activity";
 
 const FAKE_ACP_AGENT_SRC = `
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -196,6 +204,83 @@ async function handleLine(line: string) {
       return;
     }
 
+    if (promptText.includes("STREAM_THINKING_STEPS")) {
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "plan",
+            entries: [
+              { content: "Inspect lane configuration", status: "completed" },
+              { content: "Run diagnostics", status: "in_progress" },
+            ],
+          },
+        },
+      });
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            messageId: "rs-1",
+            content: { type: "text", text: "**Checking memory-system setup** and verifying route secret_tok_abcdefghijklmnopqrstuvwxyz1234567890" },
+          },
+        },
+      });
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "exec-1",
+            name: "exec_command",
+            kind: "execute",
+            title: "cat /etc/passwd && echo secret",
+            status: "in_progress",
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "exec-1",
+            status: "completed",
+          },
+        },
+      });
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            messageId: "rs-2",
+            content: { type: "text", text: "Diagnostics finished cleanly; preparing concise answer." },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "All checks green!" },
+          },
+        },
+      });
+      send({ id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     send({
       method: "session/update",
       params: {
@@ -203,6 +288,8 @@ async function handleLine(line: string) {
         update: {
           sessionUpdate: "tool_call",
           toolCallId: "tc-1",
+          name: "read_file",
+          kind: "read",
           title: "Read notes",
           status: "completed",
         },
@@ -341,8 +428,103 @@ describe("ACP lane worker + Hermes MCP bridge", () => {
     ]);
 
     const txContent = readFileSync(transcriptFile, "utf8");
-    expect(txContent).toContain("Read notes");
+    expect(txContent).toContain("Read");
     expect(txContent).toContain("Auto-delivered ACP prose answer");
+  });
+
+  test("streams thinking steps, plan items, and safe tool names to Discord progress without leaking raw commands or trailing after reply", async () => {
+    process.env.FAKE_ACP_LOG = fakeLogPath;
+    const events: string[] = [];
+    await ipc.close();
+    ipc = await startBrokerIpc({
+      sockPath,
+      inboxDb: db,
+      onReply: async (r) => {
+        events.push(`reply:${r.text}`);
+        replies.push({ chatId: r.chatId, text: r.text, replyTo: r.replyTo });
+      },
+      onProgress: async (p) => {
+        events.push(`progress:${p.text}`);
+        progresses.push({ chatId: p.chatId, text: p.text });
+      },
+      ensureSession: async () => {},
+      recycleSession: async () => {},
+      verifyToken: (sk, t) => sk === sessionKey && t === token,
+      pingIntervalMs: 500,
+    });
+
+    worker = await startAcpLaneWorker({
+      cli: "codex",
+      model: "gpt-6.2-sol",
+      cliBin: process.execPath,
+      cliArgs: [fakeAgentPath],
+      cwd: dir,
+      sessionKey,
+      brokerSock: sockPath,
+      token,
+      sessionSlot: "slot-thinking",
+      stateFile,
+      transcriptFile,
+      quiet: true,
+      progressInitialDelayMs: 15,
+      progressMinIntervalMs: 25,
+      onFatal: (r) => fatals.push(r),
+    });
+
+    await ipc.sendInbound(sessionKey, "STREAM_THINKING_STEPS", {
+      chat_id: "chan-acp",
+      message_id: "1005",
+      user: "benjamin",
+      user_id: "u1",
+      ts: new Date().toISOString(),
+      cwd: dir,
+      source: "discord",
+    });
+
+    await waitFor(() => replies.length === 1);
+    await Bun.sleep(80);
+
+    expect(progresses.length).toBeGreaterThanOrEqual(1);
+    const combinedProgress = progresses.map((p) => p.text).join("\n---\n");
+    expect(combinedProgress).toContain("✓ Inspect lane configuration");
+    expect(combinedProgress).toContain("▸ Run diagnostics");
+    expect(combinedProgress).toContain("💭 Checking memory-system setup and verifying route …");
+    expect(combinedProgress).toContain("💭 Diagnostics finished cleanly; preparing concise answer.");
+    expect(combinedProgress).toContain("Bash");
+    // Privacy boundary: raw shell command and long secret-like token must NEVER appear in Discord progress.
+    expect(combinedProgress).not.toContain("/etc/passwd");
+    expect(combinedProgress).not.toContain("secret_tok_");
+    // Race-free teardown: the final event MUST be `reply:...`, never a trailing `progress:...` after reply.
+    expect(events.at(-1)).toBe("reply:All checks green!");
+    expect(fatals).toEqual([]);
+  });
+
+  test("pure helpers format spinner + safe tool labels + thought sanitization compatible with parsePaneStatus", () => {
+    const spinner = formatAcpSpinnerLine(15_200, 19_480);
+    expect(spinner).toBe("✶ Thinking… (15s · ↓ 19.5k tokens)");
+    expect(parsePaneStatus(spinner)).toBe("✶ Thinking… (15s · ↓ 19.5k tokens)");
+    expect(parsePaneTokenCounters(parsePaneStatus(spinner))).toEqual({ parent: 19500 });
+
+    expect(safeAcpToolLabel("mcp_hermes_reply", "other")).toBeNull();
+    expect(safeAcpToolLabel("mcp_hermes_progress", "other")).toBeNull();
+    expect(safeAcpToolLabel("mcp_hermes_recall_memory", "other")).toBe("hermes:recall_memory");
+    expect(safeAcpToolLabel("run_command", "execute")).toBe("Bash");
+    expect(safeAcpToolLabel("exec_command", "execute")).toBe("Bash");
+    expect(safeAcpToolLabel("read_file", "read")).toBe("Read");
+
+    expect(
+      sanitizeThoughtStep("### **Step 1**\nCheck token sk_live_1234567890abcdefghijklmnopqrstuvwx")
+    ).toBe("Step 1 Check token …");
+    expect(
+      formatAcpThinkingCard({
+        explicitProgress: "🔍 Checking memory",
+        planSteps: [{ content: "Read config", status: "in_progress" }],
+        timeline: [
+          { kind: "thought", raw: "Inspecting ACP routes" },
+          { kind: "tool", id: "t1", label: "Read", status: "done" },
+        ],
+      })
+    ).toBe("🔍 Checking memory\n▸ Read config\n💭 Inspecting ACP routes\n⎿ Called Read");
   });
 
   test("exposes Hermes MCP tools to ACP child and avoids duplicate reply when reply(final:true) is called", async () => {

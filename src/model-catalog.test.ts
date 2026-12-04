@@ -32,22 +32,9 @@ function providers() {
 }
 
 describe("unified model catalog", () => {
-  test("offers named coding routes, built-in Gemini/ChatGPT ACP routes, legacy/direct choices, and default", () => {
+  test("offers built-in Gemini/ChatGPT ACP routes first, followed by named coding routes and default (no non-ACP Claude choices)", () => {
     const choices = getModelChoices(undefined, providers());
     expect(choices.map((choice) => choice.value)).toEqual([
-      "opus",
-      "sonnet",
-      "haiku",
-      "fable",
-      "claude:opus",
-      "claude:sonnet",
-      "claude:haiku",
-      "claude:fable",
-      "openai:sol",
-      "openai:astra",
-      "openai:luna",
-      "kimi:k3.1-pro",
-      "kimi:k3.1-pro-highspeed",
       "gemini:neon",
       "gemini:carbon",
       "gemini:hydrogen",
@@ -56,8 +43,13 @@ describe("unified model catalog", () => {
       "chatgpt:astra",
       "chatgpt:terra",
       "chatgpt:luna",
+      "openai:sol",
+      "openai:astra",
+      "openai:luna",
+      "kimi:k3.1-pro",
+      "kimi:k3.1-pro-highspeed",
     ]);
-    expect([...choices, { name: "Default", value: CLEAR_VALUE }]).toHaveLength(22);
+    expect([...choices, { name: "Default", value: CLEAR_VALUE }]).toHaveLength(14);
     expect(choices.find((choice) => choice.value === "openai:sol")).toEqual({
       name: "openai: GPT 6.1 Sol (gpt-6.1-sol)",
       value: "openai:sol",
@@ -74,12 +66,13 @@ describe("unified model catalog", () => {
       name: "kimi: Kimi 3.1 Pro Highspeed (kimi-k3.1-pro-highspeed)",
       value: "kimi:k3.1-pro-highspeed",
     });
-    expect(choices[0]?.name).toBe("Claude Opus (latest alias)");
-    expect(choices[4]?.name).toBe("Claude direct: Claude Opus (latest alias)");
+    expect(choices[0]?.name).toBe("Gemini (agy): Gemini 4 Neon (gemini-4-neon)");
+    expect(choices[4]?.name).toBe("ChatGPT (codex): GPT 6.2 Sol (gpt-6.2-sol)");
   });
 
-  test("resolves numbers, friendly labels, ACP shorthands, and full routes to canonical full routes", () => {
+  test("resolves numbers, friendly labels, ACP shorthands, and full routes while rejecting removed Claude choices", () => {
     expect(resolveModelChoice("9", undefined, providers())).toBe("openai:sol");
+    expect(resolveModelChoice("2", undefined, providers())).toBe("gemini:carbon");
     expect(resolveModelChoice("Kimi 3.1 Pro", undefined, providers())).toBe("kimi:k3.1-pro");
     expect(resolveModelChoice("openai:luna", undefined, providers())).toBe("openai:luna");
     expect(resolveModelChoice("gemini", undefined, providers())).toBe("gemini:carbon");
@@ -89,6 +82,8 @@ describe("unified model catalog", () => {
     expect(resolveModelChoice("chatgpt", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("codex", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("codex:gpt-6.2-astra", undefined, providers())).toBe("chatgpt:astra");
+    expect(resolveModelChoice("opus", undefined, providers())).toBeUndefined();
+    expect(resolveModelChoice("claude:opus", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("gpt-9", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("0", undefined, providers())).toBeUndefined();
   });
@@ -130,16 +125,15 @@ describe("unified model catalog", () => {
     expect(presentLaunchedModel(undefined)).toBeUndefined();
   });
 
-  test("uses laneApi for mapped legacy choices and the native default provider", () => {
+  test("presents legacy configured routes and native default provider cleanly", () => {
     const laneApi = { baseUrl: "https://cp.test", keychainService: "svc-cp" };
     const mapping = { opus: "gpt-6.1-sol" };
-    expect(getModelChoices(mapping, providers(), laneApi)[0]).toEqual({
-      name: "laneApi: GPT 6.1 Sol (gpt-6.1-sol)",
-      value: "opus",
+    expect(presentConfiguredModel("opus", mapping, { laneApi, laneProviders: providers() })).toEqual({
+      requestedId: "opus",
+      backendId: "gpt-6.1-sol",
+      name: "GPT 6.1 Sol",
+      provider: "laneApi",
     });
-    expect(resolveModelChoice("laneApi: GPT 6.1 Sol (gpt-6.1-sol)", mapping, providers(), laneApi)).toBe(
-      "opus"
-    );
     expect(presentConfiguredModel("", undefined, { laneApi })).toEqual({
       requestedId: "default",
       backendId: "default",

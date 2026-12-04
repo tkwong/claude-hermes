@@ -42,6 +42,8 @@ export interface AcpLaneWorkerOptions {
   stateFile: string;
   transcriptFile: string;
   quiet?: boolean;
+  progressInitialDelayMs?: number;
+  progressMinIntervalMs?: number;
   onFatal?: (reason: string) => void;
 }
 
@@ -79,6 +81,147 @@ const ACP_SETUP_TIMEOUT_MS = 45_000;
 const ACP_TURN_TIMEOUT_MS = 25 * 60_000;
 const BACKOFF_BASE_MS = 500;
 const BACKOFF_MAX_MS = 10_000;
+const DEFAULT_PROGRESS_INITIAL_DELAY_MS = 250;
+const DEFAULT_PROGRESS_MIN_INTERVAL_MS = 1_500;
+
+export interface AcpPlanStep {
+  content: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export type AcpTimelineEntry =
+  | { kind: "thought"; raw: string }
+  | { kind: "tool"; id: string; label: string; status: "running" | "done" | "error" };
+
+export interface AcpTurnProgressState {
+  explicitProgress?: string;
+  planSteps: AcpPlanStep[];
+  timeline: AcpTimelineEntry[];
+}
+
+export function sanitizeThoughtStep(raw: string, maxLen = 180): string {
+  const cleaned = raw
+    .replace(/^\s*#{1,6}\s+/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`{3}[\s\S]*?`{3}/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "…")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+  let cut = maxLen - 1;
+  const lastCode = cleaned.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) cut -= 1;
+  const spaceIdx = cleaned.lastIndexOf(" ", cut);
+  if (spaceIdx >= Math.floor(maxLen * 0.6)) cut = spaceIdx;
+  return `${cleaned.slice(0, cut).trimEnd()}…`;
+}
+
+export function safeAcpToolLabel(rawName?: unknown, rawKind?: unknown): string | null {
+  const name = typeof rawName === "string" ? rawName.trim().replace(/^functions\./, "") : "";
+  const kind = typeof rawKind === "string" ? rawKind.trim().toLowerCase() : "";
+  const lower = name.toLowerCase();
+
+  if (
+    lower === "reply" ||
+    lower === "progress" ||
+    lower === "workflow_watch" ||
+    /^mcp_{1,2}(?:plugin_discord_discord|hermes)_{1,2}(?:reply|progress|workflow_watch)$/.test(lower)
+  ) {
+    return null;
+  }
+
+  const hermesMatch = /^mcp_{1,2}hermes_{1,2}([a-z0-9_]+)$/i.exec(name);
+  if (hermesMatch) return `hermes:${hermesMatch[1]}`;
+
+  if (lower === "run_command" || lower === "exec_command" || lower === "bash" || lower === "shell" || kind === "execute") {
+    return "Bash";
+  }
+  if (lower === "read_file" || lower === "view_file" || kind === "read") {
+    return "Read";
+  }
+  if (lower === "edit_file" || lower === "apply_patch" || kind === "edit") {
+    return "Edit";
+  }
+  if (lower === "write_file") {
+    return "Write";
+  }
+  if (lower === "search_web" || lower === "web_search") {
+    return "WebSearch";
+  }
+  if (
+    lower === "grep" ||
+    lower === "rg" ||
+    lower === "glob" ||
+    lower === "grep_search" ||
+    lower === "find_by_name" ||
+    kind === "search"
+  ) {
+    return "Search";
+  }
+  if (name && /^[a-zA-Z0-9_.:-]{1,48}$/.test(name)) {
+    return name;
+  }
+  return "Tool";
+}
+
+export function formatAcpSpinnerLine(elapsedMs: number, usedTokens?: number): string {
+  const totalSec = Math.max(1, Math.round(elapsedMs / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const elapsed =
+    hours > 0
+      ? mins > 0
+        ? `${hours}h ${mins}m`
+        : `${hours}h`
+      : mins > 0
+        ? secs > 0
+          ? `${mins}m ${secs}s`
+          : `${mins}m`
+        : `${secs}s`;
+  let tokenPart = "";
+  if (typeof usedTokens === "number" && Number.isFinite(usedTokens) && usedTokens > 0) {
+    if (usedTokens >= 1_000_000) {
+      tokenPart = ` · ↓ ${(usedTokens / 1_000_000).toFixed(1)}M tokens`;
+    } else if (usedTokens >= 1_000) {
+      tokenPart = ` · ↓ ${(usedTokens / 1_000).toFixed(1)}k tokens`;
+    } else {
+      tokenPart = ` · ↓ ${Math.round(usedTokens)} tokens`;
+    }
+  }
+  return `✶ Thinking… (${elapsed}${tokenPart})`;
+}
+
+export function formatAcpThinkingCard(state: AcpTurnProgressState): string {
+  const lines: string[] = [];
+  if (state.explicitProgress?.trim()) {
+    lines.push(state.explicitProgress.trim());
+  }
+  if (state.planSteps.length > 0) {
+    for (const step of state.planSteps.slice(0, 6)) {
+      const text = sanitizeThoughtStep(step.content, 100);
+      if (!text) continue;
+      const glyph = step.status === "completed" ? "✓" : step.status === "in_progress" ? "▸" : "·";
+      lines.push(`${glyph} ${text}`);
+    }
+  }
+  const renderedTimeline: string[] = [];
+  for (const item of state.timeline) {
+    if (item.kind === "thought") {
+      const clean = sanitizeThoughtStep(item.raw, 180);
+      if (clean) renderedTimeline.push(`💭 ${clean}`);
+    } else {
+      const verb = item.status === "done" ? "Called" : item.status === "error" ? "Failed" : "Calling";
+      renderedTimeline.push(`⎿ ${verb} ${item.label}`);
+    }
+  }
+  for (const row of renderedTimeline.slice(-6)) {
+    lines.push(row);
+  }
+  return lines.join("\n").slice(0, 1150).trim();
+}
 
 const STRIPPED_CHILD_ENV_KEYS = [
   "HERMES_TOKEN",
@@ -152,12 +295,21 @@ function appendTranscriptRow(transcriptFile: string, row: Record<string, unknown
   }
 }
 
-function readPersistedSessionId(stateFile: string, cli: AcpCliKind, sessionSlot: string): string | undefined {
+function readPersistedSessionState(
+  stateFile: string,
+  cli: AcpCliKind,
+  sessionSlot: string,
+): { sessionId: string; model?: string } | undefined {
   try {
     if (!existsSync(stateFile)) return undefined;
     const parsed = JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, unknown>;
     if (parsed.cli === cli && parsed.sessionSlot === sessionSlot && typeof parsed.sessionId === "string") {
-      return parsed.sessionId.trim() || undefined;
+      const sid = parsed.sessionId.trim();
+      if (!sid) return undefined;
+      return {
+        sessionId: sid,
+        model: typeof parsed.model === "string" ? parsed.model.trim() || undefined : undefined,
+      };
     }
   } catch {
     /* ignore corrupt state file */
@@ -213,36 +365,80 @@ function pickPermissionOptionId(params: Record<string, unknown>): string | undef
   return first ? (first.optionId as string) : undefined;
 }
 
-function formatInboundPrompt(inbound: QueuedInbound, includeBootstrapInstructions: boolean): string {
+function formatInboundPrompt(
+  inbound: QueuedInbound,
+  opts: {
+    includeBootstrapInstructions: boolean;
+    modelChangedNotice?: boolean;
+    cli: AcpCliKind;
+    model: string;
+    effort?: string;
+  },
+): string {
   const meta = inbound.meta;
   const source = typeof meta.source === "string" ? meta.source : "discord";
   const chatId = typeof meta.chat_id === "string" ? meta.chat_id : "";
   const msgId = typeof meta.message_id === "string" ? meta.message_id : "";
   const user = typeof meta.user === "string" ? meta.user : "user";
   const header = `<channel source="${source}" chat_id="${chatId}" message_id="${msgId}" inbound_seq="${inbound.seq}" user="${user}">`;
-  const instructions = includeBootstrapInstructions
+  const runtimeSpec = `ACP CLI \`${opts.cli}\`, model \`${opts.model}\`${opts.effort ? `, effort \`${opts.effort}\`` : ""}`;
+  const instructions = opts.includeBootstrapInstructions
     ? [
         "[Hermes ACP Headless Lane Instructions]",
+        `- Active lane runtime: ${runtimeSpec}.`,
         "- You are running inside a headless Hermes chat lane (no human at a local TUI).",
         "- Never block waiting for interactive TUI confirmation; ask any clarifying question in your chat response.",
         "- You have `hermes` MCP tools (`progress`, `recall_memory`, `fetch_history`, `schedule_task`, `list_schedules`, `cancel_schedule`, `watch_task`, `list_watches`, `cancel_watch`, `create_thread`, `list_lanes`, `reply`).",
-        "- For multi-step work taking several seconds, call `progress` with `chat_id` so the user sees live status.",
+        "- Hermes automatically streams your thinking steps and tool calls to the chat status card; you may also call `progress` with `chat_id` for custom milestone notes.",
         "- You may either write your final response directly as normal assistant text (Hermes automatically delivers it when your turn ends) OR call `reply` explicitly (for example to attach `files` or send `silent:true`). Do NOT send the same final answer twice.",
         "",
       ].join("\n")
-    : "";
+    : opts.modelChangedNotice
+      ? `[System note: active lane runtime switched to ${runtimeSpec}]\n`
+      : "";
   return `${instructions}${header}\n${inbound.content}\n</channel>`;
 }
 
 export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<AcpLaneWorkerHandle> {
   const cwd = opts.cwd ?? process.cwd();
+  const progressInitialDelayMs = opts.progressInitialDelayMs ?? DEFAULT_PROGRESS_INITIAL_DELAY_MS;
+  const progressMinIntervalMs = opts.progressMinIntervalMs ?? DEFAULT_PROGRESS_MIN_INTERVAL_MS;
+  let liveSpinnerLine: string | null = null;
+
+  const setLiveSpinner = (next: string | null) => {
+    if (opts.quiet) return;
+    if (next === null) {
+      if (liveSpinnerLine !== null) {
+        liveSpinnerLine = null;
+        process.stdout.write("\r\x1b[2K");
+      }
+      return;
+    }
+    const clipped = next.slice(0, 72);
+    liveSpinnerLine = clipped;
+    process.stdout.write(`\r\x1b[2K${clipped}`);
+  };
+
   const log = (msg: string) => {
-    if (!opts.quiet) process.stdout.write(`[acp:${opts.cli}] ${msg}\n`);
+    if (opts.quiet) return;
+    if (liveSpinnerLine !== null) {
+      process.stdout.write(`\r\x1b[2K[acp:${opts.cli}] ${msg}\n${liveSpinnerLine}`);
+    } else {
+      process.stdout.write(`[acp:${opts.cli}] ${msg}\n`);
+    }
   };
   const logErr = (msg: string) => {
-    if (!opts.quiet) process.stderr.write(`[acp:${opts.cli}] ${msg}\n`);
+    if (opts.quiet) return;
+    if (liveSpinnerLine !== null) {
+      process.stdout.write("\r\x1b[2K");
+      process.stderr.write(`[acp:${opts.cli}] ${msg}\n`);
+      process.stdout.write(liveSpinnerLine);
+    } else {
+      process.stderr.write(`[acp:${opts.cli}] ${msg}\n`);
+    }
   };
   const fatal = (reason: string) => {
+    setLiveSpinner(null);
     logErr(`fatal: ${reason}`);
     if (opts.onFatal) {
       opts.onFatal(reason);
@@ -334,6 +530,12 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
         const chatId = String(a.chat_id ?? "").trim();
         const text = String(a.text ?? "").trim();
         if (!chatId || !text) return { id: req.id, isError: true, text: "chat_id and text are required" };
+        if (activeTurnCollector && activeTurnCollector.chatId === chatId && !activeTurnCollector.progressClosed) {
+          const ack = await activeTurnCollector.setExplicitProgress(text);
+          return ack.ok === true
+            ? { id: req.id, text: "status updated" }
+            : { id: req.id, isError: true, text: String(ack.error ?? "progress failed") };
+        }
         const ack = await callBrokerRpc("progress", { chat_id: chatId, text });
         return ack.ok === true
           ? { id: req.id, text: "status updated" }
@@ -519,6 +721,9 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
         if (silent && (!completedSeqs || completedSeqs.length === 0)) {
           return { id: req.id, isError: true, text: "silent reply requires an active inbound seq" };
         }
+        if (isFinal && activeTurnCollector && activeTurnCollector.chatId === chatId) {
+          await activeTurnCollector.closeProgress();
+        }
         const ack = (await callBrokerRpc("reply", {
           chat_id: chatId,
           text,
@@ -606,7 +811,15 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
         while ((idx = errBuf.indexOf("\n")) >= 0) {
           const line = errBuf.slice(0, idx).trim();
           errBuf = errBuf.slice(idx + 1);
-          if (line && !opts.quiet) process.stderr.write(`[${opts.cli}-stderr] ${line}\n`);
+          if (line && !opts.quiet) {
+            if (liveSpinnerLine !== null) {
+              process.stdout.write("\r\x1b[2K");
+              process.stderr.write(`[${opts.cli}-stderr] ${line}\n`);
+              process.stdout.write(liveSpinnerLine);
+            } else {
+              process.stderr.write(`[${opts.cli}-stderr] ${line}\n`);
+            }
+          }
         }
       }
     } catch {
@@ -624,14 +837,26 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
     }
   >();
 
+  interface TurnCollector {
+    sessionId: string;
+    chatId: string;
+    startedAt: number;
+    text: string;
+    lastWorkLoggedAt: number;
+    usedTokens?: number;
+    progressState: AcpTurnProgressState;
+    thoughtOpen: boolean;
+    currentThoughtMessageId?: string;
+    progressClosed: boolean;
+    appendThoughtChunk: (chunk: string, messageId?: string) => void;
+    recordPlan: (entries: unknown[]) => void;
+    recordToolUpdate: (update: Record<string, unknown>) => string | null;
+    setExplicitProgress: (text: string) => Promise<Record<string, unknown>>;
+    closeProgress: () => Promise<void>;
+  }
+
   let activeSessionId: string | undefined;
-  let activeTurnCollector:
-    | {
-        sessionId: string;
-        text: string;
-        lastWorkLoggedAt: number;
-      }
-    | undefined;
+  let activeTurnCollector: TurnCollector | undefined;
 
   function writeAcpJson(payload: Record<string, unknown>): void {
     acpChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`);
@@ -720,22 +945,45 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
               }
             }
           } else if (kind === "agent_thought_chunk") {
+            const content = update.content as Record<string, unknown> | undefined;
+            const thoughtText = content?.type === "text" && typeof content.text === "string" ? content.text : "";
+            const messageId = typeof update.messageId === "string" ? update.messageId : undefined;
+            if (thoughtText) {
+              activeTurnCollector.appendThoughtChunk(thoughtText, messageId);
+            }
             if (now - activeTurnCollector.lastWorkLoggedAt >= 2000) {
               activeTurnCollector.lastWorkLoggedAt = now;
               appendTranscriptRow(opts.transcriptFile, {
                 type: "assistant",
-                message: { model: opts.model, content: [{ type: "thinking", thinking: "reasoning" }] },
+                message: {
+                  model: opts.model,
+                  content: [{ type: "thinking", thinking: sanitizeThoughtStep(thoughtText, 160) || "reasoning" }],
+                },
               });
             }
+          } else if (kind === "plan") {
+            if (Array.isArray(update.entries)) {
+              activeTurnCollector.recordPlan(update.entries);
+            }
           } else if (kind === "tool_call" || kind === "tool_call_update") {
-            const title = typeof update.title === "string" ? update.title : String(update.toolCallId ?? "tool");
+            const safeLabel = activeTurnCollector.recordToolUpdate(update);
             const status = typeof update.status === "string" ? update.status : kind;
-            log(`tool: ${title} (${status})`);
+            if (safeLabel) {
+              log(`tool: ${safeLabel} (${status})`);
+            }
             activeTurnCollector.lastWorkLoggedAt = now;
             appendTranscriptRow(opts.transcriptFile, {
               type: "assistant",
-              message: { model: opts.model, content: [{ type: "tool_use", name: title }] },
+              message: {
+                model: opts.model,
+                content: [{ type: "tool_use", name: safeLabel ?? "hermes_internal" }],
+              },
             });
+          } else if (kind === "usage_update") {
+            if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+              activeTurnCollector.usedTokens = update.used;
+              setLiveSpinner(formatAcpSpinnerLine(now - activeTurnCollector.startedAt, activeTurnCollector.usedTokens));
+            }
           }
         }
       }
@@ -793,6 +1041,161 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
   // ---- Serial Turn Runner ----
   let turnChain: Promise<void> = Promise.resolve();
   let bootstrapPromptSent = false;
+  let resumedModelChanged = false;
+
+  function createTurnCollector(sessionId: string, chatId: string, startedAt: number): TurnCollector {
+    const progressState: AcpTurnProgressState = {
+      planSteps: [],
+      timeline: [],
+    };
+    let lastSentCard = "";
+    let lastFlushAt = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let inFlightFlush: Promise<Record<string, unknown>> | null = null;
+    let dirtyWhileInFlight = false;
+
+    const sendProgressNow = async (force = false): Promise<Record<string, unknown>> => {
+      if (collector.progressClosed || stopping || !chatId) {
+        return { ok: true };
+      }
+      const nextCard = formatAcpThinkingCard(progressState);
+      if (!nextCard) return { ok: true };
+      if (!force && nextCard === lastSentCard) return { ok: true };
+
+      if (inFlightFlush) {
+        dirtyWhileInFlight = true;
+        return inFlightFlush;
+      }
+
+      lastSentCard = nextCard;
+      lastFlushAt = Date.now();
+      const p = callBrokerRpc("progress", { chat_id: chatId, text: nextCard }).finally(() => {
+        inFlightFlush = null;
+        if (dirtyWhileInFlight && !collector.progressClosed && !stopping) {
+          dirtyWhileInFlight = false;
+          scheduleFlush();
+        }
+      });
+      inFlightFlush = p;
+      return p;
+    };
+
+    const scheduleFlush = () => {
+      if (collector.progressClosed || stopping || !chatId) return;
+      if (flushTimer) return;
+      const delay =
+        lastFlushAt === 0
+          ? progressInitialDelayMs
+          : Math.max(25, progressMinIntervalMs - (Date.now() - lastFlushAt));
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        void sendProgressNow();
+      }, delay);
+      flushTimer.unref?.();
+    };
+
+    const collector: TurnCollector = {
+      sessionId,
+      chatId,
+      startedAt,
+      text: "",
+      lastWorkLoggedAt: startedAt,
+      progressState,
+      thoughtOpen: false,
+      progressClosed: false,
+      appendThoughtChunk(chunk: string, messageId?: string) {
+        if (messageId && messageId !== collector.currentThoughtMessageId) {
+          collector.thoughtOpen = false;
+          collector.currentThoughtMessageId = messageId;
+        }
+        const paragraphs = chunk.split(/\n{2,}/);
+        for (let i = 0; i < paragraphs.length; i++) {
+          const part = paragraphs[i] ?? "";
+          if (i > 0) {
+            const last = progressState.timeline.at(-1);
+            if (last?.kind === "thought" && sanitizeThoughtStep(last.raw).length > 0) {
+              collector.thoughtOpen = false;
+            }
+          }
+          if (!part) continue;
+          const last = progressState.timeline.at(-1);
+          if (collector.thoughtOpen && last?.kind === "thought") {
+            last.raw += part;
+          } else {
+            if (!part.trim()) continue;
+            progressState.timeline.push({ kind: "thought", raw: part });
+            collector.thoughtOpen = true;
+          }
+        }
+        scheduleFlush();
+      },
+      recordPlan(entries: unknown[]) {
+        const parsed: AcpPlanStep[] = [];
+        for (const raw of entries) {
+          if (!raw || typeof raw !== "object") continue;
+          const obj = raw as Record<string, unknown>;
+          const content = typeof obj.content === "string" ? obj.content.trim() : "";
+          if (!content) continue;
+          const rawStatus = typeof obj.status === "string" ? obj.status : "pending";
+          const status: AcpPlanStep["status"] =
+            rawStatus === "completed" ? "completed" : rawStatus === "in_progress" ? "in_progress" : "pending";
+          parsed.push({ content, status });
+        }
+        progressState.planSteps = parsed;
+        scheduleFlush();
+      },
+      recordToolUpdate(update: Record<string, unknown>): string | null {
+        collector.thoughtOpen = false;
+        const toolId = typeof update.toolCallId === "string" && update.toolCallId ? update.toolCallId : `tool-${Date.now()}`;
+        const rawStatus = typeof update.status === "string" ? update.status.toLowerCase() : "in_progress";
+        const mappedStatus: "running" | "done" | "error" =
+          rawStatus === "completed"
+            ? "done"
+            : rawStatus === "failed" || rawStatus === "error"
+              ? "error"
+              : "running";
+
+        const existing = progressState.timeline.find(
+          (entry): entry is Extract<AcpTimelineEntry, { kind: "tool" }> => entry.kind === "tool" && entry.id === toolId,
+        );
+        if (existing) {
+          existing.status = mappedStatus;
+          if (typeof update.name === "string" || typeof update.kind === "string") {
+            const nextLabel = safeAcpToolLabel(update.name, update.kind);
+            if (nextLabel) existing.label = nextLabel;
+          }
+          scheduleFlush();
+          return existing.label;
+        }
+
+        const label = safeAcpToolLabel(update.name, update.kind);
+        if (!label) return null;
+        progressState.timeline.push({ kind: "tool", id: toolId, label, status: mappedStatus });
+        scheduleFlush();
+        return label;
+      },
+      async setExplicitProgress(text: string): Promise<Record<string, unknown>> {
+        progressState.explicitProgress = text;
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        return sendProgressNow(true);
+      },
+      async closeProgress(): Promise<void> {
+        collector.progressClosed = true;
+        dirtyWhileInFlight = false;
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (inFlightFlush) {
+          await inFlightFlush.catch(() => {});
+        }
+      },
+    };
+    return collector;
+  }
 
   function enqueueInboundTurn(inbound: QueuedInbound): void {
     const chatId = typeof inbound.meta.chat_id === "string" ? inbound.meta.chat_id : "";
@@ -809,23 +1212,24 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
           message: { content: [{ type: "tool_result", content: inbound.content.slice(0, 500) }] },
         });
 
-        const spinnerTimer = setInterval(() => {
-          const elapsedS = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-          if (!opts.quiet) {
-            process.stdout.write(`✶ Thinking… (${elapsedS}s)\n`);
-          }
-        }, 5000);
-        spinnerTimer.unref?.();
-
-        const collector = {
-          sessionId: activeSessionId,
-          text: "",
-          lastWorkLoggedAt: startedAt,
-        };
+        const collector = createTurnCollector(activeSessionId, chatId, startedAt);
         activeTurnCollector = collector;
 
-        const promptText = formatInboundPrompt(inbound, !bootstrapPromptSent);
+        setLiveSpinner(formatAcpSpinnerLine(1000));
+        const spinnerTimer = setInterval(() => {
+          setLiveSpinner(formatAcpSpinnerLine(Date.now() - startedAt, collector.usedTokens));
+        }, 2000);
+        spinnerTimer.unref?.();
+
+        const promptText = formatInboundPrompt(inbound, {
+          includeBootstrapInstructions: !bootstrapPromptSent,
+          modelChangedNotice: bootstrapPromptSent && resumedModelChanged,
+          cli: opts.cli,
+          model: opts.model,
+          effort: opts.effort,
+        });
         bootstrapPromptSent = true;
+        resumedModelChanged = false;
 
         try {
           const res = await callAcpRpc(
@@ -837,6 +1241,8 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
             ACP_TURN_TIMEOUT_MS,
           );
           clearInterval(spinnerTimer);
+          setLiveSpinner(null);
+          await collector.closeProgress();
           activeTurnCollector = undefined;
 
           if (res.stopReason !== "end_turn") {
@@ -873,6 +1279,8 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
           log(`turn seq=${inbound.seq} completed (${Math.round((Date.now() - startedAt) / 1000)}s)`);
         } catch (err) {
           clearInterval(spinnerTimer);
+          setLiveSpinner(null);
+          await collector.closeProgress();
           activeTurnCollector = undefined;
           if (!stopping) {
             fatal(`ACP prompt turn failed for seq ${inbound.seq}: ${err instanceof Error ? err.message : String(err)}`);
@@ -880,6 +1288,7 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
         }
       })
       .catch((err) => {
+        setLiveSpinner(null);
         if (!stopping) fatal(`unexpected turn queue error: ${err instanceof Error ? err.message : String(err)}`);
       });
   }
@@ -995,20 +1404,21 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
       },
     ];
 
-    const savedSessionId = readPersistedSessionId(opts.stateFile, opts.cli, opts.sessionSlot);
+    const savedState = readPersistedSessionState(opts.stateFile, opts.cli, opts.sessionSlot);
     let sessionRes: Record<string, unknown> | undefined;
-    if (savedSessionId) {
+    if (savedState?.sessionId) {
       try {
         sessionRes = await callAcpRpc("session/resume", {
-          sessionId: savedSessionId,
+          sessionId: savedState.sessionId,
           cwd,
           mcpServers,
         });
-        activeSessionId = typeof sessionRes.sessionId === "string" ? sessionRes.sessionId : savedSessionId;
+        activeSessionId = typeof sessionRes.sessionId === "string" ? sessionRes.sessionId : savedState.sessionId;
         bootstrapPromptSent = true;
+        resumedModelChanged = Boolean(savedState.model && savedState.model !== opts.model);
         log(`resumed ACP session ${activeSessionId}`);
       } catch (resumeErr) {
-        log(`resume ${savedSessionId} unavailable (${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}); creating new session`);
+        log(`resume ${savedState.sessionId} unavailable (${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}); creating new session`);
         sessionRes = undefined;
       }
     }
@@ -1084,6 +1494,7 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
   async function stop(): Promise<void> {
     if (stopping) return;
     stopping = true;
+    setLiveSpinner(null);
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

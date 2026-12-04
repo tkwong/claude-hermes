@@ -8,7 +8,8 @@
 import { describe, expect, test } from "bun:test";
 
 import { buildSlashCommandList, DISCORD_CHOICE_LIMIT, HARDCODED_COMMANDS } from "./slash-commands";
-import { CLEAR_VALUE, EFFORT_LEVELS, isModelChoice, MODEL_CHOICES } from "../broker/lane-overrides";
+import { CLEAR_VALUE, EFFORT_LEVELS } from "../broker/lane-overrides";
+import { ACP_MODEL_CHOICES, isLaneModelChoice } from "../broker/lane-providers";
 import type { SkillInfo } from "../skills/discovery";
 
 const HARDCODED_NAMES = [
@@ -242,23 +243,20 @@ describe("tier commands — /model and /effort", () => {
     expect(values).toEqual([...EFFORT_LEVELS, CLEAR_VALUE]);
   });
 
-  test("/model offers the settable models plus the clear sentinel, and every settable one validates", () => {
+  test("/model offers the settable ACP models plus the clear sentinel, and every settable one validates", () => {
     const values = tier()
       .find((c) => c.name === "model")!
       .options![0]!.choices!.map((c) => c.value);
-    expect(values).toEqual([...MODEL_CHOICES.map((c) => c.value), CLEAR_VALUE]);
-    // The handler validates the submitted value against isModelChoice; a choice
-    // the dropdown offers but the handler rejects would be a dead entry.
-    for (const v of MODEL_CHOICES.map((c) => c.value)) {
-      expect(isModelChoice(v)).toBe(true);
+    expect(values).toEqual([...ACP_MODEL_CHOICES.map((c) => c.value), CLEAR_VALUE]);
+    for (const v of ACP_MODEL_CHOICES.map((c) => c.value)) {
+      expect(isLaneModelChoice(v)).toBe(true);
     }
-    expect(isModelChoice(CLEAR_VALUE)).toBe(false); // handled by the sentinel path, not as a model
+    expect(isLaneModelChoice(CLEAR_VALUE)).toBe(false); // handled by the sentinel path, not as a model
   });
 
   test("dynamic provider choices reach /model without changing /effort or the shared defaults", () => {
     const providerChoices = [
-      ...MODEL_CHOICES.map((choice) => ({ name: choice.name, value: choice.value })),
-      { name: "Claude direct: Opus", value: "claude:opus" },
+      ...ACP_MODEL_CHOICES.map((choice) => ({ name: choice.name, value: choice.value })),
       { name: "kimi: k3.1-pro → kimi-k3.1-pro", value: "kimi:k3.1-pro" },
     ];
     const dynamic = buildSlashCommandList([], providerChoices);
@@ -266,8 +264,7 @@ describe("tier commands — /model and /effort", () => {
       .find((cmd) => cmd.name === "model")!
       .options![0]!.choices!.map((choice) => choice.value);
     expect(modelValues).toEqual([
-      ...MODEL_CHOICES.map((choice) => choice.value),
-      "claude:opus",
+      ...ACP_MODEL_CHOICES.map((choice) => choice.value),
       "kimi:k3.1-pro",
       CLEAR_VALUE,
     ]);
@@ -280,7 +277,7 @@ describe("tier commands — /model and /effort", () => {
     const defaults = buildSlashCommandList([])
       .find((cmd) => cmd.name === "model")!
       .options![0]!.choices!.map((choice) => choice.value);
-    expect(defaults).toEqual([...MODEL_CHOICES.map((choice) => choice.value), CLEAR_VALUE]);
+    expect(defaults).toEqual([...ACP_MODEL_CHOICES.map((choice) => choice.value), CLEAR_VALUE]);
   });
 
   test("24 settable provider routes plus default fit Discord's choice limit", () => {

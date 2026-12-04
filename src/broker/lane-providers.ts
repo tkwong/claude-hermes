@@ -134,7 +134,7 @@ export interface LaneRoute {
 
 const RESERVED_PROVIDERS = new Set(["claude", "default", "laneapi", "gemini", "chatgpt", "agy", "codex"]);
 const PROFILE_FIELDS = new Set(["baseUrl", "keychainService", "models"]);
-const MAX_NAMED_MODELS = 8;
+const MAX_NAMED_MODELS = 16;
 const MAX_SETTABLE_CHOICES = 24;
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -210,17 +210,14 @@ export function parseLaneProviders(raw: unknown): LaneProviderMap | undefined {
 }
 
 export function laneModelChoices(providers?: LaneProviderMap): { name: string; value: string }[] {
-  const choices = [
-    ...MODEL_CHOICES.map((choice) => ({ name: choice.name, value: choice.value })),
-    ...MODEL_CHOICES.map((choice) => ({ name: `Claude direct: ${choice.name}`, value: `claude:${choice.value}` })),
-  ];
+  const choices: { name: string; value: string }[] = ACP_MODEL_CHOICES.map((acp) => ({
+    name: acp.name,
+    value: acp.value,
+  }));
   for (const [provider, profile] of Object.entries(providers ?? {})) {
     for (const [alias, wire] of Object.entries(profile.models)) {
       choices.push({ name: `${provider}: ${modelDisplayName(wire)} (${wire})`, value: `${provider}:${alias}` });
     }
-  }
-  for (const acp of ACP_MODEL_CHOICES) {
-    choices.push({ name: acp.name, value: acp.value });
   }
   if (choices.length > MAX_SETTABLE_CHOICES) throw new Error("lane model choices exceed the 24 settable-choice limit");
   if (choices.some((choice) => choice.name.length > 100 || choice.value.length > 100)) {
