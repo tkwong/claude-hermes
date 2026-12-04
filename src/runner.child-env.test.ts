@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { buildChildEnv, resetLaneApiAlertForTest } from "./runner";
+import { buildChildEnv, parseAcpPrintJsonOutput, resetLaneApiAlertForTest } from "./runner";
 
 // Heartbeat / scheduled / compact runs are spawned by runner.ts, NOT by the
 // broker supervisor — so until 2026-08-20 they were the only thing on the box
@@ -105,5 +105,20 @@ describe("buildChildEnv — unchanged legacy behaviour", () => {
   test("whitespace-only api is not a key", () => {
     const env = buildChildEnv({ HOME: "/h" }, "", "   ", { laneApi: null });
     expect(env).not.toHaveProperty("ANTHROPIC_AUTH_TOKEN");
+  });
+
+  test("ACP routes strip ANTHROPIC_* env vars cleanly and parseAcpPrintJsonOutput extracts conversation_id + response", () => {
+    const env = buildChildEnv(
+      { HOME: "/h", ANTHROPIC_BASE_URL: "https://old.test", ANTHROPIC_API_KEY: "old" },
+      "gemini:orchestrator",
+      "",
+      { laneApi: LANE_API }
+    );
+    expect(env).toEqual({ HOME: "/h" });
+
+    const parsed = parseAcpPrintJsonOutput(
+      '{"conversation_id":"conv-99","status":"SUCCESS","response":"HEARTBEAT_OK\\n"}'
+    );
+    expect(parsed).toEqual({ sessionId: "conv-99", resultText: "HEARTBEAT_OK" });
   });
 });

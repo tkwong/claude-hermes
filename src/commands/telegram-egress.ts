@@ -487,9 +487,22 @@ export async function brokerTelegramProgress(
   }
 }
 
-/** Forget the live status message for a chat (called on the turn-final reply). */
-export function clearTelegramStatus(chatId: string): void {
+/** Delete + forget the live status message for a chat (called on the turn-final reply). */
+export function clearTelegramStatus(chatId: string, sessionKey?: string): void {
+  const id = tgStatusMsg.get(chatId);
   tgStatusMsg.delete(chatId);
+  if (id === undefined) return;
+  try {
+    const tg = getSettings().telegram;
+    const token = sessionKey
+      ? resolveEgressBot(sessionKey, { token: tg.token, legacyBots: tg.legacyBots }).token
+      : tg.token;
+    if (token) {
+      void callApi(token, "deleteMessage", { chat_id: chatId, message_id: id }).catch(() => {});
+    }
+  } catch {
+    /* settings unavailable in unit tests — in-memory map cleared above */
+  }
 }
 
 /**

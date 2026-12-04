@@ -1155,6 +1155,7 @@ export async function start(args: string[] = []) {
         automaticProgress.arm(sessionKey, chatId);
         return;
       }
+      if (supervisor.get(sessionKey)?.launchRuntime === "acp") return;
       streamWatchers.set(chatId, watchTranscriptActivity({
         readActivity: () => {
           const pane = supervisor.capturePane(sessionKey);
@@ -1563,7 +1564,7 @@ export async function start(args: string[] = []) {
         if (plan.teardown) disarmFeed(chatId);
         const replyTarget = egressTarget(source);
         if (replyTarget === "telegram") {
-          if (plan.teardown) clearTelegramStatus(chatId);
+          if (plan.teardown) clearTelegramStatus(chatId, sessionKey);
           try {
             if (send) await brokerTelegramReply(sessionKey, chatId, text, replyTo, files);
           } finally {
@@ -1665,7 +1666,7 @@ export async function start(args: string[] = []) {
           return;
         }
         if (inTarget === "telegram") {
-          clearTelegramStatus(chatId);
+          clearTelegramStatus(chatId, sessionKey);
         } else if (inTarget === "mattermost") {
           clearMattermostStatus(chatId);
         } else {
