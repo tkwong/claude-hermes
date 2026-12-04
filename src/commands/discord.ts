@@ -35,7 +35,7 @@ import { classifyThreadIntent } from "./discord-intent";
 import { threadKey, workspaceKey } from "../router/session-key";
 import { resolveMappedModel } from "../broker/lane-fallback";
 import { isLaneModelChoice } from "../broker/lane-providers";
-import { getModelChoices, modelDisplayName, presentConfiguredModel, presentLaunchedModel } from "../model-catalog";
+import { getModelChoices, modelDisplayName, presentConfiguredModel, presentLaunchedModel, resolveModelChoice } from "../model-catalog";
 import type { SessionEntry, SessionSupervisor } from "../broker/sessions";
 
 // --- Discord API constants ---
@@ -3066,7 +3066,18 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
       // enforces choices client-side, but an interaction can be forged/replayed,
       // and a junk value here would spawn a lane `claude` rejects outright.
       const clearing = value === CLEAR_VALUE;
-      const valid = field === "model" ? isLaneModelChoice(value, globalSettings.laneProviders) : isEffortLevel(value);
+      const resolvedModel =
+        field === "model" && !clearing
+          ? (isLaneModelChoice(value, globalSettings.laneProviders)
+              ? value
+              : resolveModelChoice(
+                  value,
+                  globalSettings.modelMapping,
+                  globalSettings.laneProviders,
+                  globalSettings.laneApi,
+                ))
+          : undefined;
+      const valid = field === "model" ? resolvedModel !== undefined : isEffortLevel(value);
       if (!clearing && !valid) {
         await respondToInteraction(interaction, {
           content: COMMAND_NOTICES.laneTierBadValue(field, value),
@@ -3075,11 +3086,12 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
         return;
       }
 
+      const persistedModel = resolvedModel ?? value;
       try {
         setLaneOverride(
           tierCwd,
           field === "model"
-            ? { model: clearing ? null : value }
+            ? { model: clearing ? null : persistedModel }
             : { effort: clearing ? null : (value as LaneEffort) },
         );
       } catch (err) {
@@ -3112,8 +3124,8 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
                 (field === "model" && globalSettings.modelMapping ? ` → ${modelDisplayName(resolveMappedModel(globalSettings.model, globalSettings.modelMapping))}` : ""),
               recycled,
             )
-          : COMMAND_NOTICES.laneTierSet(field, value, recycled,
-              field === "model" ? presentConfiguredModel(value, globalSettings.modelMapping, globalSettings).name : undefined),
+          : COMMAND_NOTICES.laneTierSet(field, field === "model" ? persistedModel : value, recycled,
+              field === "model" ? presentConfiguredModel(persistedModel, globalSettings.modelMapping, globalSettings).name : undefined),
       });
       return;
     }

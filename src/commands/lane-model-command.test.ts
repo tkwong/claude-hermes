@@ -125,6 +125,10 @@ describe("lane model changes", () => {
     ["11", "openai:luna"],
     ["Kimi 3.1 Pro", "kimi:k3.1-pro"],
     ["openai:astra", "openai:astra"],
+    ["gemini", "gemini:carbon"],
+    ["chatgpt", "chatgpt:sol"],
+    ["agy:gemini-4-neon", "gemini:neon"],
+    ["codex:gpt-6.2-astra", "chatgpt:astra"],
   ] as const) {
     test(`${arg} stores the canonical full route, preserves effort, and recycles once`, async () => {
       setLaneOverride("/project", { model: "sonnet", effort: "xhigh" }, file);

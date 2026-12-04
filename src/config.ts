@@ -273,6 +273,13 @@ export interface SecurityConfig {
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 
+export interface AcpRuntimeSettings {
+  agyBin?: string;
+  codexBin?: string;
+  agyMode?: "default" | "accept-edits" | "auto" | "plan";
+  codexSandboxMode?: "read-only" | "workspace-write" | "agent" | "agent-full-access";
+}
+
 export interface Settings {
   model: string;
   api: string;
@@ -286,6 +293,7 @@ export interface Settings {
    */
   laneApi?: { baseUrl: string; keychainService: string };
   laneProviders?: LaneProviderMap;
+  acp?: AcpRuntimeSettings;
   /**
    * Email watcher (broker/email-watcher.ts): the mailboxes event-driven
    * `watch_task` email watches are matched against. Credential FILE PATHS only
@@ -691,6 +699,37 @@ function parseModelMapping(raw: unknown): Record<string, string> | undefined {
   return mapping;
 }
 
+const VALID_AGY_MODES = new Set<NonNullable<AcpRuntimeSettings["agyMode"]>>([
+  "default",
+  "accept-edits",
+  "auto",
+  "plan",
+]);
+const VALID_CODEX_MODES = new Set<NonNullable<AcpRuntimeSettings["codexSandboxMode"]>>([
+  "read-only",
+  "workspace-write",
+  "agent",
+  "agent-full-access",
+]);
+
+function parseAcpSettings(raw: unknown): AcpRuntimeSettings | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: AcpRuntimeSettings = {};
+  if (typeof obj.agyBin === "string" && obj.agyBin.trim()) out.agyBin = obj.agyBin.trim();
+  if (typeof obj.codexBin === "string" && obj.codexBin.trim()) out.codexBin = obj.codexBin.trim();
+  if (typeof obj.agyMode === "string" && VALID_AGY_MODES.has(obj.agyMode as NonNullable<AcpRuntimeSettings["agyMode"]>)) {
+    out.agyMode = obj.agyMode as NonNullable<AcpRuntimeSettings["agyMode"]>;
+  }
+  if (
+    typeof obj.codexSandboxMode === "string" &&
+    VALID_CODEX_MODES.has(obj.codexSandboxMode as NonNullable<AcpRuntimeSettings["codexSandboxMode"]>)
+  ) {
+    out.codexSandboxMode = obj.codexSandboxMode as NonNullable<AcpRuntimeSettings["codexSandboxMode"]>;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings {
   // Precision-safe id lists regex'd straight from the raw JSON text (see
   // extractRawIdLists / #81). Empty when parseSettings is called with an
@@ -722,6 +761,7 @@ function parseSettings(raw: Record<string, any>, rawIds?: RawIdLists): Settings 
           }
         : undefined,
     laneProviders: parseLaneProviders(raw.laneProviders),
+    acp: parseAcpSettings(raw.acp),
     emailWatcher: parseEmailWatcher(raw.emailWatcher),
     effort:
       raw.effort === "low" || raw.effort === "medium" || raw.effort === "high" || raw.effort === "xhigh" || raw.effort === "max"

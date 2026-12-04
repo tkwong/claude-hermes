@@ -2,6 +2,7 @@ import {
   isLaneModelChoice,
   laneModelChoices,
   modelDisplayName,
+  resolveCanonicalAcpChoice,
   resolveLaneRoute,
   type LaneApi,
   type LaneProviderMap,
@@ -23,6 +24,9 @@ export function getModelChoices(
   laneApi?: LaneApi,
 ): Array<{ name: string; value: string }> {
   return laneModelChoices(providers).map((choice) => {
+    if (choice.value.startsWith("gemini:") || choice.value.startsWith("chatgpt:")) {
+      return choice;
+    }
     const presentation = presentConfiguredModel(choice.value, mapping, { laneApi, laneProviders: providers });
     const canonical = choice.value.startsWith("claude:") ? `claude:${presentation.backendId}` : presentation.backendId;
     return canonical === choice.value
@@ -40,6 +44,8 @@ export function resolveModelChoice(
   const value = input.trim();
   const choices = getModelChoices(mapping, providers, laneApi);
   if (/^\d+$/.test(value)) return choices[Number(value) - 1]?.value;
+  const acpChoice = resolveCanonicalAcpChoice(value);
+  if (acpChoice && isLaneModelChoice(acpChoice.value, providers)) return acpChoice.value;
   const lower = value.toLowerCase();
   const matches = choices.filter((choice) => {
     if (choice.value.toLowerCase() === lower || choice.name.toLowerCase() === lower) return true;

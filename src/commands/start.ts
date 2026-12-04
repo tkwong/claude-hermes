@@ -1212,6 +1212,7 @@ export async function start(args: string[] = []) {
       // Spawn-time config — flipping needs a daemon restart, like model/effort.
       laneApi: currentSettings.laneApi,
       laneProviders: () => getSettings().laneProviders,
+      acpSettings: () => getSettings().acp,
       // Context-floor item 1: cwd -> "spawn this lane with --strict-mcp-config".
       // Opt-in one cwd at a time; default {} leaves every lane exactly as it is.
       strictMcpConfig: currentSettings.strictMcpConfig,
