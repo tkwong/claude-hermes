@@ -52,17 +52,19 @@ function input(overrides: Partial<LaneModelCommandInput> = {}): LaneModelCommand
 }
 
 describe("lane model reports", () => {
-  test("bare report lists all five approved routes with friendly labels", async () => {
+  test("bare report lists strictly Gemini (agy) and ChatGPT (codex) ACP routes with friendly labels", async () => {
     const result = await executeLaneModelCommand(input({ includeChoices: true }));
     for (const label of [
-      "openai: GPT 6.1 Sol (gpt-6.1-sol)",
-      "openai: GPT 6 Astra (gpt-6-astra)",
-      "openai: GPT 6 Luna (gpt-6-luna)",
-      "kimi: Kimi 3.1 Pro (kimi-k3.1-pro)",
-      "kimi: Kimi 3.1 Pro Highspeed (kimi-k3.1-pro-highspeed)",
+      "Gemini (agy): Gemini 4 Neon (gemini-4-neon)",
+      "Gemini (agy): Gemini 4 Carbon (gemini-4-carbon)",
+      "ChatGPT (codex): GPT 6.2 Sol (gpt-6.2-sol)",
+      "ChatGPT (codex): GPT 6.2 Astra (gpt-6.2-astra)",
     ]) {
       expect(result.message).toContain(label);
     }
+    expect(result.message).not.toContain("openai: GPT");
+    expect(result.message).not.toContain("kimi: Kimi");
+    expect(result.message).not.toContain("Claude Opus");
   });
 
   test("bare report separates configured and last-spawn providers and backends", async () => {
@@ -122,10 +124,10 @@ describe("lane model reports", () => {
 
 describe("lane model changes", () => {
   for (const [arg, route] of [
-    ["11", "openai:luna"],
     ["2", "gemini:carbon"],
-    ["Kimi 3.1 Pro", "kimi:k3.1-pro"],
-    ["openai:astra", "openai:astra"],
+    ["5", "chatgpt:sol"],
+    ["GPT 6.2 Sol", "chatgpt:sol"],
+    ["Gemini 4 Hydrogen", "gemini:hydrogen"],
     ["gemini", "gemini:carbon"],
     ["chatgpt", "chatgpt:sol"],
     ["agy:gemini-4-neon", "gemini:neon"],
@@ -179,7 +181,7 @@ describe("lane model changes", () => {
     let recycles = 0;
     const result = await executeLaneModelCommand(
       input({
-        arg: "kimi:k3.1-pro",
+        arg: "gemini:carbon",
         overrideFile: asDirectory,
         recycleLane: async () => {
           recycles++;
@@ -194,14 +196,14 @@ describe("lane model changes", () => {
   test("recycle failure is distinct and preserves the saved full route", async () => {
     const result = await executeLaneModelCommand(
       input({
-        arg: "openai:luna",
+        arg: "chatgpt:sol",
         recycleLane: async () => {
           throw new Error("tmux unavailable");
         },
       })
     );
     expect(result.kind).toBe("recycleFailed");
-    expect(readLaneOverride("/project", file)?.model).toBe("openai:luna");
+    expect(readLaneOverride("/project", file)?.model).toBe("chatgpt:sol");
     expect(result.message).toContain("saved");
     expect(result.message).toContain("next lane spawn");
     expect(result.message).toContain("tmux unavailable");

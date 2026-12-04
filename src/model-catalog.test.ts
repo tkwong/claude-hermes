@@ -32,7 +32,7 @@ function providers() {
 }
 
 describe("unified model catalog", () => {
-  test("offers built-in Gemini/ChatGPT ACP routes first, followed by named coding routes and default (no non-ACP Claude choices)", () => {
+  test("offers strictly built-in Gemini (agy) and ChatGPT (codex) ACP routes plus default", () => {
     const choices = getModelChoices(undefined, providers());
     expect(choices.map((choice) => choice.value)).toEqual([
       "gemini:neon",
@@ -43,17 +43,8 @@ describe("unified model catalog", () => {
       "chatgpt:astra",
       "chatgpt:terra",
       "chatgpt:luna",
-      "openai:sol",
-      "openai:astra",
-      "openai:luna",
-      "kimi:k3.1-pro",
-      "kimi:k3.1-pro-highspeed",
     ]);
-    expect([...choices, { name: "Default", value: CLEAR_VALUE }]).toHaveLength(14);
-    expect(choices.find((choice) => choice.value === "openai:sol")).toEqual({
-      name: "openai: GPT 6.1 Sol (gpt-6.1-sol)",
-      value: "openai:sol",
-    });
+    expect([...choices, { name: "Default", value: CLEAR_VALUE }]).toHaveLength(9);
     expect(choices.find((choice) => choice.value === "gemini:carbon")).toEqual({
       name: "Gemini (agy): Gemini 4 Carbon (gemini-4-carbon)",
       value: "gemini:carbon",
@@ -62,19 +53,13 @@ describe("unified model catalog", () => {
       name: "ChatGPT (codex): GPT 6.2 Sol (gpt-6.2-sol)",
       value: "chatgpt:sol",
     });
-    expect(choices.find((choice) => choice.value === "kimi:k3.1-pro-highspeed")).toEqual({
-      name: "kimi: Kimi 3.1 Pro Highspeed (kimi-k3.1-pro-highspeed)",
-      value: "kimi:k3.1-pro-highspeed",
-    });
     expect(choices[0]?.name).toBe("Gemini (agy): Gemini 4 Neon (gemini-4-neon)");
     expect(choices[4]?.name).toBe("ChatGPT (codex): GPT 6.2 Sol (gpt-6.2-sol)");
   });
 
-  test("resolves numbers, friendly labels, ACP shorthands, and full routes while rejecting removed Claude choices", () => {
-    expect(resolveModelChoice("9", undefined, providers())).toBe("openai:sol");
+  test("resolves numbers, friendly labels, ACP shorthands, and full ACP routes while rejecting non-ACP routes", () => {
     expect(resolveModelChoice("2", undefined, providers())).toBe("gemini:carbon");
-    expect(resolveModelChoice("Kimi 3.1 Pro", undefined, providers())).toBe("kimi:k3.1-pro");
-    expect(resolveModelChoice("openai:luna", undefined, providers())).toBe("openai:luna");
+    expect(resolveModelChoice("5", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("gemini", undefined, providers())).toBe("gemini:carbon");
     expect(resolveModelChoice("agy", undefined, providers())).toBe("gemini:carbon");
     expect(resolveModelChoice("agy:gemini-4-neon", undefined, providers())).toBe("gemini:neon");
@@ -82,8 +67,12 @@ describe("unified model catalog", () => {
     expect(resolveModelChoice("chatgpt", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("codex", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("codex:gpt-6.2-astra", undefined, providers())).toBe("chatgpt:astra");
+    expect(resolveModelChoice("GPT 6.2 Sol", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("opus", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("claude:opus", undefined, providers())).toBeUndefined();
+    expect(resolveModelChoice("openai:sol", undefined, providers())).toBeUndefined();
+    expect(resolveModelChoice("kimi:k3.1-pro", undefined, providers())).toBeUndefined();
+    expect(resolveModelChoice("9", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("gpt-9", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("0", undefined, providers())).toBeUndefined();
   });

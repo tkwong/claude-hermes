@@ -73,10 +73,10 @@ describe("parseLaneProviders", () => {
 });
 
 describe("laneModelChoices", () => {
-  test("leads with Gemini/ChatGPT ACP choices and appends named routes without non-ACP Claude entries", () => {
+  test("offers only native ACP CLI choices (Gemini agy + ChatGPT codex), excluding legacy Claude and proxy providers", () => {
     const providers = parseLaneProviders({ kimi: kimiProfile() });
     const choices = laneModelChoices(providers);
-    expect(choices.slice(0, 8).map((choice) => choice.value)).toEqual([
+    expect(choices.map((choice) => choice.value)).toEqual([
       "gemini:neon",
       "gemini:carbon",
       "gemini:hydrogen",
@@ -86,34 +86,21 @@ describe("laneModelChoices", () => {
       "chatgpt:terra",
       "chatgpt:luna",
     ]);
-    for (const removed of [
+    for (const excluded of [
       "opus",
       "sonnet",
       "haiku",
       "fable",
       "claude:opus",
-      "claude:sonnet",
-      "claude:haiku",
-      "claude:fable",
+      "kimi:k3.1-pro",
+      "openai:sol",
     ]) {
-      expect(choices.some((choice) => choice.value === removed)).toBe(false);
+      expect(choices.some((choice) => choice.value === excluded)).toBe(false);
     }
-    expect(choices).toContainEqual({
-      name: "kimi: Kimi 3.1 Pro (kimi-k3.1-pro)",
-      value: "kimi:k3.1-pro",
-    });
     expect(new Set(choices.map((choice) => choice.value)).size).toBe(choices.length);
   });
 
-  test("enforces 24 settable choices even for a hand-built map", () => {
-    const models = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`m${i}`, `wire-${i}`]));
-    const providers = {
-      kimi: { baseUrl: "https://kimi.test", keychainService: "svc", models },
-    } as LaneProviderMap;
-    expect(() => laneModelChoices(providers)).toThrow(/24/);
-  });
-
-  test("validator accepts exactly the generated values", () => {
+  test("validator accepts strictly the ACP model choices", () => {
     const providers = parseLaneProviders({ kimi: kimiProfile() });
     for (const choice of laneModelChoices(providers)) {
       expect(isLaneModelChoice(choice.value, providers)).toBe(true);
@@ -122,7 +109,9 @@ describe("laneModelChoices", () => {
       "default",
       "opus",
       "claude:opus",
+      "kimi:k3.1-pro",
       "kimi:missing",
+      "openai:sol",
       "openai:gpt",
       "gpt",
       "",
