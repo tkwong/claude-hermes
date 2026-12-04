@@ -209,16 +209,11 @@ export function parseLaneProviders(raw: unknown): LaneProviderMap | undefined {
   return out;
 }
 
-export function laneModelChoices(providers?: LaneProviderMap): { name: string; value: string }[] {
+export function laneModelChoices(_providers?: LaneProviderMap): { name: string; value: string }[] {
   const choices: { name: string; value: string }[] = ACP_MODEL_CHOICES.map((acp) => ({
     name: acp.name,
     value: acp.value,
   }));
-  for (const [provider, profile] of Object.entries(providers ?? {})) {
-    for (const [alias, wire] of Object.entries(profile.models)) {
-      choices.push({ name: `${provider}: ${modelDisplayName(wire)} (${wire})`, value: `${provider}:${alias}` });
-    }
-  }
   if (choices.length > MAX_SETTABLE_CHOICES) throw new Error("lane model choices exceed the 24 settable-choice limit");
   if (choices.some((choice) => choice.name.length > 100 || choice.value.length > 100)) {
     throw new Error("lane model choice labels and values must be at most 100 characters");

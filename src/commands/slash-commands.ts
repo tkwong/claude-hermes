@@ -116,7 +116,7 @@ export const HARDCODED_COMMANDS: SlashCommandSpec[] = [
   },
   {
     name: "model",
-    description: "Show or set the model for this channel's lane (recycles it)",
+    description: "Show or set the ACP model (agy / codex) for this channel's lane",
     type: 1,
     options: [MODEL_OPTION],
   },
