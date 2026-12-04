@@ -403,6 +403,56 @@ export function parseAcpPrintJsonOutput(rawOut: string): { sessionId: string; re
   return { sessionId: randomUUID(), resultText: trimmed };
 }
 
+export function buildAcpOneShotCommand(
+  acp: AcpRouteSpec,
+  combinedPrompt: string,
+  cwd: string,
+  bins?: { agyBin?: string; codexBin?: string },
+): string[] {
+  if (acp.cli === "agy") {
+    const agyBin =
+      bins?.agyBin?.trim() ||
+      Bun.which("agy") ||
+      [join(homedir(), ".local", "bin", "agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy"].find((p) =>
+        existsSync(p),
+      ) ||
+      "agy";
+    // Never pass --effort to `agy -p`: resolveAcpRoute already encodes the
+    // effort tier into `acp.model` (e.g. `gemini-4-neon-high`), and
+    // orchestrator models (`gemini-pro-orchestrator-neon`) reject `--effort`
+    // outright with exit code 1. Place flags before `-p <prompt>` as required
+    // by `agy`.
+    return [
+      agyBin,
+      "--output-format",
+      "json",
+      "--dangerously-skip-permissions",
+      "--model",
+      acp.model,
+      "-p",
+      combinedPrompt,
+    ];
+  }
+  const codexBin =
+    bins?.codexBin?.trim() ||
+    Bun.which("codex") ||
+    [join(homedir(), ".local", "bin", "codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex"].find((p) =>
+      existsSync(p),
+    ) ||
+    "codex";
+  return [
+    codexBin,
+    "exec",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-m",
+    acp.model,
+    "--skip-git-repo-check",
+    "-C",
+    cwd,
+    combinedPrompt,
+  ];
+}
+
 async function runAcpOneShot(
   acp: AcpRouteSpec,
   baseArgs: string[],
@@ -410,16 +460,15 @@ async function runAcpOneShot(
   timeoutMs: number,
   cwd: string,
 ): Promise<{
-  rawStdout: string;
-  stderr: string;
-  exitCode: number;
-  sessionId: string;
-  finalResult: string;
+  rawStdout: string,
+  stderr: string,
+  exitCode: number,
+  sessionId: string,
+  finalResult: string,
 }> {
   const promptArg = extractClaudeBaseArgFlag(baseArgs, "-p") ?? "";
   const appendSys = extractClaudeBaseArgFlag(baseArgs, "--append-system-prompt") ?? "";
   const outputFormat = extractClaudeBaseArgFlag(baseArgs, "--output-format");
-  const effort = extractClaudeBaseArgFlag(baseArgs, "--effort");
   const wantsJson = outputFormat === "json";
 
   if (promptArg.trim() === "/compact") {
@@ -449,47 +498,7 @@ async function runAcpOneShot(
   ];
   childEnv.PATH = Array.from(new Set([...extraPaths, ...(childEnv.PATH ?? "").split(":").filter(Boolean)])).join(":");
 
-  const acpSettings = safeSettings().acp;
-  let cmd: string[];
-  if (acp.cli === "agy") {
-    const agyBin =
-      acpSettings?.agyBin?.trim() ||
-      Bun.which("agy") ||
-      [join(homedir(), ".local", "bin", "agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy"].find((p) =>
-        existsSync(p),
-      ) ||
-      "agy";
-    cmd = [
-      agyBin,
-      "-p",
-      combinedPrompt,
-      "--dangerously-skip-permissions",
-      "--model",
-      acp.model,
-      ...(effort ? ["--effort", effort] : []),
-      "--output-format",
-      "json",
-    ];
-  } else {
-    const codexBin =
-      acpSettings?.codexBin?.trim() ||
-      Bun.which("codex") ||
-      [join(homedir(), ".local", "bin", "codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex"].find((p) =>
-        existsSync(p),
-      ) ||
-      "codex";
-    cmd = [
-      codexBin,
-      "exec",
-      "--dangerously-bypass-approvals-and-sandbox",
-      "-m",
-      acp.model,
-      "--skip-git-repo-check",
-      "-C",
-      cwd,
-      combinedPrompt,
-    ];
-  }
+  const cmd = buildAcpOneShotCommand(acp, combinedPrompt, cwd, safeSettings().acp);
 
   const proc = Bun.spawn(cmd, {
     cwd,
