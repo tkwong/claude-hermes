@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSessionSupervisor, sessionUuidFor, type TmuxResult } from "./sessions";
@@ -324,9 +324,17 @@ describe("session supervisor ACP runtime switching", () => {
     process.env.HERMES_LANE_RUN_USER = "huihui-lane";
     process.env.HERMES_LANE_HOME = "/home/huihui-lane";
 
+    // Simulate VM109 shared group-writable IPC socket directory (0770) vs private registry dir (0755)
+    const sharedSockDir = join(dir, "shared-ipc");
+    mkdirSync(sharedSockDir, { mode: 0o770 });
+    chmodSync(sharedSockDir, 0o770);
+    const privateRuntimeDir = join(dir, "private-runtime");
+    mkdirSync(privateRuntimeDir, { mode: 0o755 });
+    chmodSync(privateRuntimeDir, 0o755);
+
     const sup = createSessionSupervisor({
-      sockPath,
-      registryPath,
+      sockPath: join(sharedSockDir, "broker.sock"),
+      registryPath: join(privateRuntimeDir, "broker-sessions.json"),
       model: "opencode:glm-flash",
       acpSettings: () => ({
         opencodeBin: "/home/hermes/.npm-global/bin/opencode",
