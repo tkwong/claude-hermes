@@ -2146,11 +2146,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const modelMapping = currentModelMapping();
     let route: LaneRoute;
     entry.requestedModel = spawnModel;
+    const acpCfg = currentAcpSettings();
     try {
       route = resolveLaneRoute(spawnModel, {
         laneApi,
         laneProviders: currentLaneProviders(),
         modelMapping,
+        opencodeModels: acpCfg?.opencodeModels,
       });
       entry.requestedModel = route.model;
       entry.requestedProvider = route.provider;
@@ -2162,7 +2164,6 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       };
     }
     if (route.acp) {
-      const acpCfg = currentAcpSettings();
       const sessionId = entry.freshSessionId ?? sessionUuidFor(entry.sessionKey);
       const acpDir = join(dirname(registryPath), "acp-sessions");
       try {
@@ -2172,11 +2173,18 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       }
       const stateFile = join(acpDir, `${sessionId}-${route.acp.cli}.json`);
       const transcriptFile = join(acpDir, `${sessionId}-${route.acp.cli}.jsonl`);
-      const cliBin = route.acp.cli === "agy" ? acpCfg?.agyBin : acpCfg?.codexBin;
+      const cliBin =
+        route.acp.cli === "agy"
+          ? acpCfg?.agyBin
+          : route.acp.cli === "opencode"
+            ? acpCfg?.opencodeBin
+            : acpCfg?.codexBin;
       const mode =
         route.acp.cli === "agy"
           ? (acpCfg?.agyMode ?? "auto")
-          : (acpCfg?.codexSandboxMode ?? "agent-full-access");
+          : route.acp.cli === "opencode"
+            ? (acpCfg?.opencodeMode ?? "build")
+            : (acpCfg?.codexSandboxMode ?? "agent-full-access");
 
       entry.fallbackPlan = { skipped: [] };
       entry.modelHop = undefined;

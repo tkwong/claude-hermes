@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   formatAcpSpinnerLine,
   formatAcpThinkingCard,
+  resolveAcpCliCommand,
   safeAcpToolLabel,
   sanitizeThoughtStep,
   startAcpLaneWorker,
@@ -45,6 +46,7 @@ const configOptions = [
       { value: "gemini-4-neon", name: "Gemini 4 Neon" },
       { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
       { value: "gpt-6.2-sol", name: "GPT 6.2 Sol" },
+      { value: "cpa/huihui-qwen3.8-27b", name: "huihui Qwen3.8 27B" },
     ],
   },
   {
@@ -68,6 +70,7 @@ const configOptions = [
       { value: "default", name: "Default" },
       { value: "auto", name: "Auto" },
       { value: "agent-full-access", name: "Full access" },
+      { value: "build", name: "Build" },
     ],
   },
 ];
@@ -655,5 +658,64 @@ describe("ACP lane worker + Hermes MCP bridge", () => {
     await waitFor(() => fatals.length > 0);
     expect(replies).toEqual([]);
     expect(getRowByMsgId(db, "1004")?.state).toBe("delivered");
+  });
+
+  test("supports opencode ACP CLI with default build mode and auto-delivers prose at end_turn", async () => {
+    expect(resolveAcpCliCommand("opencode", "/custom/opencode")).toEqual({
+      bin: "/custom/opencode",
+      args: ["acp"],
+    });
+
+    process.env.FAKE_ACP_LOG = fakeLogPath;
+    worker = await startAcpLaneWorker({
+      cli: "opencode",
+      model: "cpa/huihui-qwen3.8-27b",
+      cliBin: process.execPath,
+      cliArgs: [fakeAgentPath],
+      cwd: dir,
+      sessionKey,
+      brokerSock: sockPath,
+      token,
+      sessionSlot: "slot-opencode",
+      stateFile,
+      transcriptFile,
+      quiet: true,
+      onFatal: (r) => fatals.push(r),
+    });
+
+    await ipc.sendInbound(sessionKey, "Hello opencode", {
+      chat_id: "chan-acp",
+      message_id: "1005",
+      user: "benjamin",
+      user_id: "u1",
+      ts: new Date().toISOString(),
+      cwd: dir,
+      source: "discord",
+    });
+
+    await waitFor(() => replies.length === 1);
+    expect(replies[0]?.text.length).toBeGreaterThan(0);
+    expect(getRowByMsgId(db, "1005")?.state).toBe("answered");
+
+    const logRows = readFileSync(fakeLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(
+      logRows.some(
+        (r) =>
+          r.method === "session/set_config_option" &&
+          r.params.configId === "model" &&
+          r.params.value === "cpa/huihui-qwen3.8-27b"
+      )
+    ).toBe(true);
+    expect(
+      logRows.some(
+        (r) =>
+          r.method === "session/set_config_option" &&
+          r.params.configId === "mode" &&
+          r.params.value === "build"
+      )
+    ).toBe(true);
   });
 });

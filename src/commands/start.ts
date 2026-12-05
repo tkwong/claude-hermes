@@ -1850,6 +1850,7 @@ export async function start(args: string[] = []) {
               modelMapping: settings.modelMapping,
               laneApi: settings.laneApi,
               laneProviders: settings.laneProviders,
+              opencodeModels: settings.acp?.opencodeModels,
               lane,
               effort: readLaneOverride(cwd)?.effort ?? settings.effort,
               includeChoices,

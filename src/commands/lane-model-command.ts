@@ -15,6 +15,7 @@ export interface LaneModelCommandInput {
   modelMapping?: ModelMapping;
   laneApi?: LaneApi;
   laneProviders?: LaneProviderMap;
+  opencodeModels?: Readonly<Record<string, string>>;
   lane?: {
     state: string;
     launchModel?: string;
@@ -39,7 +40,9 @@ export async function executeLaneModelCommand(
   if (!arg) return report(input);
 
   const clearing = arg.toLowerCase() === CLEAR_VALUE;
-  const value = clearing ? null : resolveModelChoice(arg, input.modelMapping, input.laneProviders, input.laneApi);
+  const value = clearing
+    ? null
+    : resolveModelChoice(arg, input.modelMapping, input.laneProviders, input.laneApi, input.opencodeModels);
   if (!clearing && !value) {
     return {
       kind: "invalid",
@@ -120,9 +123,11 @@ function report(input: LaneModelCommandInput): LaneModelCommandResult {
   if (input.effort) lines.push(`• effort: ${input.effort}`);
   if (input.includeChoices) {
     lines.push("", "Available models / 可用 model:");
-    getModelChoices(input.modelMapping, input.laneProviders, input.laneApi).forEach((choice, index) => {
-      lines.push(`${index + 1}. ${choice.name}`);
-    });
+    getModelChoices(input.modelMapping, input.laneProviders, input.laneApi, input.opencodeModels).forEach(
+      (choice, index) => {
+        lines.push(`${index + 1}. ${choice.name}`);
+      },
+    );
     lines.push("用 `/model <編號或名>` 轉，`/model default` 清除 override / use a number or name; default clears");
   } else {
     lines.push("用 `/model` 改,改完自動 recycle / set with /model (auto-recycles)");

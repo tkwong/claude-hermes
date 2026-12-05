@@ -78,8 +78,11 @@ describe("session supervisor ACP runtime switching", () => {
       acpSettings: () => ({
         agyBin: "/custom/bin/agy",
         codexBin: "/custom/bin/codex-acp",
+        opencodeBin: "/custom/bin/opencode",
         agyMode: "auto",
         codexSandboxMode: "workspace-write",
+        opencodeMode: "build",
+        opencodeModels: { huihui: "cpa/huihui-qwen3.8-27b" },
       }),
       spawn,
       sweepIntervalMs: 0,
@@ -143,6 +146,25 @@ describe("session supervisor ACP runtime switching", () => {
       const launchReset = calls.filter((c) => c.args[0] === "new-session").at(-1)!;
       const cmdReset = launchReset.args.at(-1)!;
       expect(cmdReset).not.toContain(`--session-slot ${defaultSlot}`);
+
+      // 4b. Switch /model -> opencode:huihui (opencode ACP)
+      currentOverride = { model: "opencode:huihui", effort: "high" };
+      await sup.recycleSession(sk, "operator /model", true);
+      sup.markPong(sk);
+      const launchOpencode = calls.filter((c) => c.args[0] === "new-session").at(-1)!;
+      const cmdOpencode = launchOpencode.args.at(-1)!;
+      expect(cmdOpencode).toContain("acp-lane-worker.ts");
+      expect(cmdOpencode).toContain("--cli opencode");
+      expect(cmdOpencode).toContain("--model cpa/huihui-qwen3.8-27b");
+      expect(cmdOpencode).toContain("--effort high");
+      expect(cmdOpencode).toContain("--mode build");
+      expect(cmdOpencode).toContain("--cli-bin /custom/bin/opencode");
+      expect(cmdOpencode).not.toContain("leak-check-secret");
+      expect(launchOpencode.env?.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(launchOpencode.env?.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(sup.get(sk)?.launchRuntime).toBe("acp");
+      expect(sup.get(sk)?.launchProvider).toBe("opencode");
+      expect(sup.get(sk)?.launchModel).toBe("cpa/huihui-qwen3.8-27b");
 
       // 5. Clear /model -> back to Claude CLI
       currentOverride = undefined;

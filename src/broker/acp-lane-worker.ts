@@ -3,7 +3,8 @@
  * Hermes ACP Lane Worker (`src/broker/acp-lane-worker.ts`).
  *
  * Runs as the foreground process inside a broker lane's tmux session whenever
- * `/model` selects an ACP-backed CLI (`gemini:*` -> `agy acp`, `chatgpt:*` -> `codex-acp`).
+ * `/model` selects an ACP-backed CLI (`gemini:*` -> `agy acp`, `chatgpt:*` -> `codex-acp`,
+ * `opencode:*` -> `opencode acp`).
  *
  * Responsibilities:
  *  1. Connect to `HERMES_BROKER_SOCK` as this lane's sole IPC client (`hello`, `ping`/`pong`,
@@ -249,6 +250,23 @@ export function resolveAcpCliCommand(
       args: cliArgs ?? ["acp", "--dangerously-skip-permissions"],
     };
   }
+  if (cli === "opencode") {
+    const bin =
+      cliBin?.trim() ||
+      Bun.which("opencode") ||
+      [
+        join(homedir(), ".opencode", "bin", "opencode"),
+        join(homedir(), ".npm-global", "bin", "opencode"),
+        join(homedir(), ".local", "bin", "opencode"),
+        "/opt/homebrew/bin/opencode",
+        "/usr/local/bin/opencode",
+      ].find((p) => existsSync(p)) ||
+      "opencode";
+    return {
+      bin,
+      args: cliArgs ?? ["acp"],
+    };
+  }
   const repoLocalCodexAcp = join(import.meta.dir, "..", "..", "node_modules", ".bin", "codex-acp");
   const bin =
     cliBin?.trim() ||
@@ -273,6 +291,8 @@ function buildSanitizedChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): Recor
     delete out[key];
   }
   const extraPaths = [
+    join(homedir(), ".opencode", "bin"),
+    join(homedir(), ".npm-global", "bin"),
     join(homedir(), ".local", "bin"),
     join(homedir(), ".bun", "bin"),
     "/opt/homebrew/bin",
@@ -1474,7 +1494,8 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
       }
     }
 
-    const desiredMode = opts.mode ?? (opts.cli === "agy" ? "auto" : "agent-full-access");
+    const desiredMode =
+      opts.mode ?? (opts.cli === "agy" ? "auto" : opts.cli === "opencode" ? "build" : "agent-full-access");
     await applyConfig((o) => o.category === "mode" || o.id === "mode", desiredMode);
 
     acpReady = true;
@@ -1552,7 +1573,7 @@ function parseCliFlags(argv: string[]): {
     switch (arg) {
       case "--cli": {
         const v = next();
-        if (v === "agy" || v === "codex") cli = v;
+        if (v === "agy" || v === "codex" || v === "opencode") cli = v;
         break;
       }
       case "--model":

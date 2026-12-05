@@ -7,7 +7,7 @@ export const MODEL_CHOICES = [
   { name: "Claude Fable (latest alias)", value: "fable" },
 ] as const;
 
-export type AcpCliKind = "agy" | "codex";
+export type AcpCliKind = "agy" | "codex" | "opencode";
 
 export interface AcpRouteSpec {
   cli: AcpCliKind;
@@ -132,20 +132,83 @@ export interface LaneRoute {
   acp?: AcpRouteSpec;
 }
 
-const RESERVED_PROVIDERS = new Set(["claude", "default", "laneapi", "gemini", "chatgpt", "agy", "codex"]);
+const RESERVED_PROVIDERS = new Set(["claude", "default", "laneapi", "gemini", "chatgpt", "agy", "codex", "opencode"]);
 const PROFILE_FIELDS = new Set(["baseUrl", "keychainService", "models"]);
 const MAX_NAMED_MODELS = 16;
+const MAX_OPENCODE_MODELS = 8;
 const MAX_SETTABLE_CHOICES = 24;
+const OPENCODE_ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
+const OPENCODE_WIRE_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,88}$/;
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function resolveCanonicalAcpChoice(rawValue: string): AcpModelChoice | undefined {
+export function isValidOpencodeWireModel(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= 96 && OPENCODE_WIRE_MODEL_RE.test(trimmed);
+}
+
+export function parseOpencodeModels(raw: unknown): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  if (!object(raw)) throw new Error("acp.opencodeModels must be an object");
+  const out: Record<string, string> = Object.create(null);
+  let count = 0;
+  for (const [rawAlias, rawWire] of Object.entries(raw)) {
+    const alias = rawAlias.trim().toLowerCase();
+    if (!OPENCODE_ALIAS_RE.test(alias)) {
+      throw new Error(`invalid opencode model alias: ${rawAlias}`);
+    }
+    if (Object.hasOwn(out, alias)) {
+      throw new Error(`duplicate opencode model alias: ${rawAlias}`);
+    }
+    const wire = typeof rawWire === "string" ? rawWire.trim() : "";
+    if (!isValidOpencodeWireModel(wire)) {
+      throw new Error(`invalid opencode wire model for ${alias} (expected provider/model): ${String(rawWire)}`);
+    }
+    count++;
+    out[alias] = wire;
+  }
+  if (count > MAX_OPENCODE_MODELS) {
+    throw new Error(`acp.opencodeModels allows at most ${MAX_OPENCODE_MODELS} model aliases`);
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function buildOpencodeAcpChoices(
+  opencodeModels?: Readonly<Record<string, string>>,
+): AcpModelChoice[] {
+  if (!opencodeModels) return [];
+  const out: AcpModelChoice[] = [];
+  for (const [rawAlias, rawWire] of Object.entries(opencodeModels)) {
+    const alias = rawAlias.trim().toLowerCase();
+    const wireModel = rawWire.trim();
+    if (!alias || !wireModel) continue;
+    const fullLabel = `OpenCode (opencode): ${alias} (${wireModel})`;
+    const name = fullLabel.length <= 100 ? fullLabel : `OpenCode: ${alias} (${wireModel})`.slice(0, 100);
+    out.push({
+      name,
+      value: `opencode:${alias}`,
+      cli: "opencode",
+      wireModel,
+    });
+  }
+  return out;
+}
+
+export function resolveCanonicalAcpChoice(
+  rawValue: string,
+  opencodeModels?: Readonly<Record<string, string>>,
+): AcpModelChoice | undefined {
   const trimmed = rawValue.trim().toLowerCase();
   if (!trimmed) return undefined;
+  const opencodeChoices = buildOpencodeAcpChoices(opencodeModels);
+  const allChoices = opencodeChoices.length > 0 ? [...ACP_MODEL_CHOICES, ...opencodeChoices] : ACP_MODEL_CHOICES;
+  if (trimmed === "opencode") {
+    return opencodeChoices[0];
+  }
   const shorthand = Object.hasOwn(ACP_SHORTHANDS, trimmed) ? ACP_SHORTHANDS[trimmed]! : trimmed;
-  const direct = ACP_MODEL_CHOICES.find((choice) => choice.value === shorthand);
+  const direct = allChoices.find((choice) => choice.value.toLowerCase() === shorthand);
   if (direct) return direct;
 
   const colon = shorthand.indexOf(":");
@@ -159,13 +222,15 @@ export function resolveCanonicalAcpChoice(rawValue: string): AcpModelChoice | un
       ? "agy"
       : prefix === "chatgpt" || prefix === "codex"
         ? "codex"
-        : undefined;
+        : prefix === "opencode"
+          ? "opencode"
+          : undefined;
   if (!cli) return undefined;
 
-  return ACP_MODEL_CHOICES.find((choice) => {
+  return allChoices.find((choice) => {
     if (choice.cli !== cli) return false;
-    const alias = choice.value.slice(choice.value.indexOf(":") + 1);
-    return alias === rest || choice.wireModel === rest;
+    const alias = choice.value.slice(choice.value.indexOf(":") + 1).toLowerCase();
+    return alias === rest || choice.wireModel.toLowerCase() === rest;
   });
 }
 
@@ -209,8 +274,12 @@ export function parseLaneProviders(raw: unknown): LaneProviderMap | undefined {
   return out;
 }
 
-export function laneModelChoices(_providers?: LaneProviderMap): { name: string; value: string }[] {
-  const choices: { name: string; value: string }[] = ACP_MODEL_CHOICES.map((acp) => ({
+export function laneModelChoices(
+  _providers?: LaneProviderMap,
+  opencodeModels?: Readonly<Record<string, string>>,
+): { name: string; value: string }[] {
+  const opencodeChoices = buildOpencodeAcpChoices(opencodeModels);
+  const choices: { name: string; value: string }[] = [...ACP_MODEL_CHOICES, ...opencodeChoices].map((acp) => ({
     name: acp.name,
     value: acp.value,
   }));
@@ -221,8 +290,12 @@ export function laneModelChoices(_providers?: LaneProviderMap): { name: string; 
   return choices;
 }
 
-export function isLaneModelChoice(value: unknown, providers?: LaneProviderMap): value is string {
-  return typeof value === "string" && laneModelChoices(providers).some((choice) => choice.value === value);
+export function isLaneModelChoice(
+  value: unknown,
+  providers?: LaneProviderMap,
+  opencodeModels?: Readonly<Record<string, string>>,
+): value is string {
+  return typeof value === "string" && laneModelChoices(providers, opencodeModels).some((choice) => choice.value === value);
 }
 
 export function resolveLaneRoute(
@@ -231,10 +304,13 @@ export function resolveLaneRoute(
     laneApi?: LaneApi;
     laneProviders?: LaneProviderMap;
     modelMapping?: Readonly<Record<string, string>>;
+    opencodeModels?: Readonly<Record<string, string>>;
+    acp?: { opencodeModels?: Readonly<Record<string, string>> };
   },
 ): LaneRoute {
   const value = rawValue.trim();
-  const acpChoice = resolveCanonicalAcpChoice(value);
+  const opencodeModels = options.opencodeModels ?? options.acp?.opencodeModels;
+  const acpChoice = resolveCanonicalAcpChoice(value, opencodeModels);
   if (acpChoice) {
     return {
       value: acpChoice.value,
@@ -262,6 +338,19 @@ export function resolveLaneRoute(
   if (provider === "claude") {
     if (!MODEL_CHOICES.some((choice) => choice.value === model)) throw new Error(`invalid direct Claude model: ${model}`);
     return { value: `claude:${model}`, provider, model, wireModel: model, explicit: true };
+  }
+  if (provider === "opencode") {
+    if (!isValidOpencodeWireModel(model)) {
+      throw new Error(`unknown model for ACP provider ${provider}: ${model}`);
+    }
+    return {
+      value: `opencode:${model}`,
+      provider: "opencode",
+      model: `opencode:${model}`,
+      wireModel: model,
+      explicit: true,
+      acp: { cli: "opencode", model },
+    };
   }
   if (provider === "gemini" || provider === "agy" || provider === "chatgpt" || provider === "codex") {
     throw new Error(`unknown model for ACP provider ${provider}: ${model}`);

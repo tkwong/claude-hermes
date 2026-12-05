@@ -2129,7 +2129,11 @@ async function registerSlashCommands(token: string): Promise<void> {
   // Discovery failures must never block boot — fall back to the hardcoded
   // baseline by passing an empty skill list.
   const skills = await discoverSkills().catch(() => [] as never[]);
-  const commands = buildSlashCommandList(skills, getModelChoices(getSettings().modelMapping, getSettings().laneProviders, getSettings().laneApi));
+  const s = getSettings();
+  const commands = buildSlashCommandList(
+    skills,
+    getModelChoices(s.modelMapping, s.laneProviders, s.laneApi, s.acp?.opencodeModels),
+  );
 
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -2901,7 +2905,7 @@ function describeLaneTier(override: string | undefined, global: string | undefin
 
 export function describeLaneModelRoute(
   value: string,
-  settings: Pick<Settings, "laneApi" | "laneProviders" | "modelMapping">,
+  settings: Pick<Settings, "laneApi" | "laneProviders" | "modelMapping"> & { acp?: Settings["acp"] },
 ): { provider?: string; backend: string } {
   try {
     const presentation = presentConfiguredModel(value, settings.modelMapping, settings);
@@ -3076,13 +3080,14 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
       const clearing = value === CLEAR_VALUE;
       const resolvedModel =
         field === "model" && !clearing
-          ? (isLaneModelChoice(value, globalSettings.laneProviders)
+          ? (isLaneModelChoice(value, globalSettings.laneProviders, globalSettings.acp?.opencodeModels)
               ? value
               : resolveModelChoice(
                   value,
                   globalSettings.modelMapping,
                   globalSettings.laneProviders,
                   globalSettings.laneApi,
+                  globalSettings.acp?.opencodeModels,
                 ))
           : undefined;
       const valid = field === "model" ? resolvedModel !== undefined : isEffortLevel(value);
