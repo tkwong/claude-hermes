@@ -3060,7 +3060,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   }
 
   function pendingActivityStatus(entry: SessionEntry, owedAt: number, activityAt: number): void {
-    if (!onWorking) return;
+    if (!onWorking || entry.launchRuntime === "acp") return;
     endWorkingBurst(entry, { stampGap: false });
     const since = entry.slaStatusAt ?? Math.max(entry.bootAt, owedAt);
     if (now() - since < 120_000) return;
@@ -3908,7 +3908,16 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         // unreachable forever — a healthy lane kept a stale armed relay that would
         // silently eat the user's next message (typed into the composer, closed,
         // never answered).
-        if (entry.relayPending && now() - entry.relayPending.since > relayBoundMs) {
+        if (entry.launchRuntime === "acp") {
+          // ACP lanes (`acp-lane-worker.ts`) speak JSON-RPC over stdio rather than an
+          // interactive Claude TUI: they stream live thinking/tool progress cards,
+          // auto-deliver final prose as `reply(final:true)` on `end_turn`, and enforce
+          // `ACP_TURN_TIMEOUT_MS` internally. Skip TUI pending notices, pane scraping,
+          // and `tmux send-keys` nudges while keeping the tmux/socket/pong watchdogs active.
+          entry.relayPending = undefined;
+          clearPendingActivityStatus(entry);
+        }
+        if (entry.launchRuntime !== "acp" && entry.relayPending && now() - entry.relayPending.since > relayBoundMs) {
           entry.relayPending = undefined;
           const boundOwedAt = oldestUnansweredAt?.(entry.sessionKey) ?? null;
           if (boundOwedAt !== null && now() - boundOwedAt > replySlaMs) {
@@ -3927,6 +3936,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         }
         // 只計真 activity；boot 同 oldest owed row 都有初始 grace，唔會一收新 prompt 就 kill。
         if (
+          entry.launchRuntime !== "acp" &&
           replySlaMs > 0 &&
           oldestUnansweredAt &&
           now() > suspendGraceUntil &&
@@ -4442,7 +4452,9 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         // indicator follows open inbounds, so this autonomous follow-up phase is
         // otherwise invisible from the channel (2026-07-19 "係唔係做緊野?").
         // Healthy lanes only: a wedged/disconnected lane's recycle clears instead.
-        if (onWorking && alive && now() > suspendGraceUntil) {
+        if (entry.launchRuntime === "acp") {
+          endWorkingBurst(entry, { stampGap: false });
+        } else if (onWorking && alive && now() > suspendGraceUntil) {
           const wOwedAt = oldestUnansweredAt?.(entry.sessionKey) ?? null;
           const wHealthy = entry.connected !== false && now() - entry.lastPongAt <= staleLanePongMs;
           if (wOwedAt !== null || entry.relayPending || !wHealthy) {
