@@ -23,8 +23,9 @@ export function getModelChoices(
   providers?: LaneProviderMap,
   laneApi?: LaneApi,
   opencodeModels?: Readonly<Record<string, string>>,
+  onlyOpencodeModels?: boolean,
 ): Array<{ name: string; value: string }> {
-  return laneModelChoices(providers, opencodeModels).map((choice) => {
+  return laneModelChoices(providers, opencodeModels, onlyOpencodeModels).map((choice) => {
     if (
       choice.value.startsWith("gemini:") ||
       choice.value.startsWith("chatgpt:") ||
@@ -46,19 +47,20 @@ export function resolveModelChoice(
   providers?: LaneProviderMap,
   laneApi?: LaneApi,
   opencodeModels?: Readonly<Record<string, string>>,
+  onlyOpencodeModels?: boolean,
 ): string | undefined {
   const value = input.trim();
-  const choices = getModelChoices(mapping, providers, laneApi, opencodeModels);
+  const choices = getModelChoices(mapping, providers, laneApi, opencodeModels, onlyOpencodeModels);
   if (/^\d+$/.test(value)) return choices[Number(value) - 1]?.value;
   const acpChoice = resolveCanonicalAcpChoice(value, opencodeModels);
-  if (acpChoice && isLaneModelChoice(acpChoice.value, providers, opencodeModels)) return acpChoice.value;
+  if (acpChoice && isLaneModelChoice(acpChoice.value, providers, opencodeModels, onlyOpencodeModels)) return acpChoice.value;
   const lower = value.toLowerCase();
   const matches = choices.filter((choice) => {
     if (choice.value.toLowerCase() === lower || choice.name.toLowerCase() === lower) return true;
     const presentation = presentConfiguredModel(choice.value, mapping, { laneApi, laneProviders: providers, opencodeModels });
     return presentation.name.toLowerCase() === lower;
   });
-  return matches.length === 1 && isLaneModelChoice(matches[0]!.value, providers, opencodeModels)
+  return matches.length === 1 && isLaneModelChoice(matches[0]!.value, providers, opencodeModels, onlyOpencodeModels)
     ? matches[0]!.value
     : undefined;
 }

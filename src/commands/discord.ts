@@ -2132,7 +2132,13 @@ async function registerSlashCommands(token: string): Promise<void> {
   const s = getSettings();
   const commands = buildSlashCommandList(
     skills,
-    getModelChoices(s.modelMapping, s.laneProviders, s.laneApi, s.acp?.opencodeModels),
+    getModelChoices(
+      s.modelMapping,
+      s.laneProviders,
+      s.laneApi,
+      s.acp?.opencodeModels,
+      s.acp?.onlyOpencodeModels,
+    ),
   );
 
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3080,7 +3086,12 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
       const clearing = value === CLEAR_VALUE;
       const resolvedModel =
         field === "model" && !clearing
-          ? (isLaneModelChoice(value, globalSettings.laneProviders, globalSettings.acp?.opencodeModels)
+          ? (isLaneModelChoice(
+              value,
+              globalSettings.laneProviders,
+              globalSettings.acp?.opencodeModels,
+              globalSettings.acp?.onlyOpencodeModels,
+            )
               ? value
               : resolveModelChoice(
                   value,
@@ -3088,6 +3099,7 @@ async function handleInteractionCreate(token: string, interaction: DiscordIntera
                   globalSettings.laneProviders,
                   globalSettings.laneApi,
                   globalSettings.acp?.opencodeModels,
+                  globalSettings.acp?.onlyOpencodeModels,
                 ))
           : undefined;
       const valid = field === "model" ? resolvedModel !== undefined : isEffortLevel(value);

@@ -277,9 +277,12 @@ export function parseLaneProviders(raw: unknown): LaneProviderMap | undefined {
 export function laneModelChoices(
   _providers?: LaneProviderMap,
   opencodeModels?: Readonly<Record<string, string>>,
+  onlyOpencodeModels?: boolean,
 ): { name: string; value: string }[] {
   const opencodeChoices = buildOpencodeAcpChoices(opencodeModels);
-  const choices: { name: string; value: string }[] = [...ACP_MODEL_CHOICES, ...opencodeChoices].map((acp) => ({
+  const sourceChoices =
+    onlyOpencodeModels && opencodeChoices.length > 0 ? opencodeChoices : [...ACP_MODEL_CHOICES, ...opencodeChoices];
+  const choices: { name: string; value: string }[] = sourceChoices.map((acp) => ({
     name: acp.name,
     value: acp.value,
   }));
@@ -294,8 +297,12 @@ export function isLaneModelChoice(
   value: unknown,
   providers?: LaneProviderMap,
   opencodeModels?: Readonly<Record<string, string>>,
+  onlyOpencodeModels?: boolean,
 ): value is string {
-  return typeof value === "string" && laneModelChoices(providers, opencodeModels).some((choice) => choice.value === value);
+  return (
+    typeof value === "string" &&
+    laneModelChoices(providers, opencodeModels, onlyOpencodeModels).some((choice) => choice.value === value)
+  );
 }
 
 export function resolveLaneRoute(

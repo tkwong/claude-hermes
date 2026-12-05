@@ -525,7 +525,20 @@ async function runAcpOneShot(
   ];
   childEnv.PATH = Array.from(new Set([...extraPaths, ...(childEnv.PATH ?? "").split(":").filter(Boolean)])).join(":");
 
-  const cmd = buildAcpOneShotCommand(acp, combinedPrompt, cwd, safeSettings().acp);
+  const rawCmd = buildAcpOneShotCommand(acp, combinedPrompt, cwd, safeSettings().acp);
+  const laneRunUser = process.env.HERMES_LANE_RUN_USER?.trim() ?? "";
+  const laneRunHome = process.env.HERMES_LANE_HOME?.trim() || (laneRunUser ? `/home/${laneRunUser}` : "");
+  const cmd = laneRunUser
+    ? [
+        "sudo",
+        "-u",
+        laneRunUser,
+        "env",
+        `HOME=${laneRunHome}`,
+        `PATH=${laneRunHome}/bin:${childEnv.PATH}`,
+        ...rawCmd,
+      ]
+    : rawCmd;
 
   const proc = Bun.spawn(cmd, {
     cwd,

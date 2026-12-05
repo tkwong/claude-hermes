@@ -130,6 +130,24 @@ describe("laneModelChoices", () => {
       name: "OpenCode (opencode): huihui (cpa/huihui-qwen3.8-27b)",
       value: "opencode:huihui",
     });
+
+    const dualOpencode = parseOpencodeModels({
+      "glm-flash": "cpa/huihui-flash-next-q4",
+      qwen4: "cpa/qwen4-35b-a3b-uncensored",
+    });
+    expect(laneModelChoices(providers, dualOpencode, true)).toEqual([
+      {
+        name: "OpenCode (opencode): glm-flash (cpa/huihui-flash-next-q4)",
+        value: "opencode:glm-flash",
+      },
+      {
+        name: "OpenCode (opencode): qwen4 (cpa/qwen4-35b-a3b-uncensored)",
+        value: "opencode:qwen4",
+      },
+    ]);
+    expect(isLaneModelChoice("opencode:glm-flash", providers, dualOpencode, true)).toBe(true);
+    expect(isLaneModelChoice("opencode:qwen4", providers, dualOpencode, true)).toBe(true);
+    expect(isLaneModelChoice("gemini:carbon", providers, dualOpencode, true)).toBe(false);
   });
 
   test("parseOpencodeModels rejects malformed aliases and non-provider/model wire ids", () => {

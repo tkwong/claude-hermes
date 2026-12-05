@@ -281,6 +281,7 @@ export interface AcpRuntimeSettings {
   codexSandboxMode?: "read-only" | "workspace-write" | "agent" | "agent-full-access";
   opencodeMode?: "build" | "plan";
   opencodeModels?: Record<string, string>;
+  onlyOpencodeModels?: boolean;
 }
 
 export interface Settings {
@@ -744,6 +745,9 @@ function parseAcpSettings(raw: unknown): AcpRuntimeSettings | undefined {
   if (obj.opencodeModels !== undefined) {
     const parsedModels = parseOpencodeModels(obj.opencodeModels);
     if (parsedModels) out.opencodeModels = parsedModels;
+  }
+  if (obj.onlyOpencodeModels === true) {
+    out.onlyOpencodeModels = true;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

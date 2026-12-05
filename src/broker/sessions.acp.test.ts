@@ -316,4 +316,49 @@ describe("session supervisor ACP runtime switching", () => {
       await sup.shutdown();
     }
   });
+
+  test("HERMES_LANE_RUN_USER isolates ACP worker and state/transcript files under laneRunHome", async () => {
+    const { spawn, calls } = makeFakeTmux();
+    const prevUser = process.env.HERMES_LANE_RUN_USER;
+    const prevLaneHome = process.env.HERMES_LANE_HOME;
+    process.env.HERMES_LANE_RUN_USER = "huihui-lane";
+    process.env.HERMES_LANE_HOME = "/home/huihui-lane";
+
+    const sup = createSessionSupervisor({
+      sockPath,
+      registryPath,
+      model: "opencode:glm-flash",
+      acpSettings: () => ({
+        opencodeBin: "/home/hermes/.npm-global/bin/opencode",
+        opencodeMode: "build",
+        onlyOpencodeModels: true,
+        opencodeModels: {
+          "glm-flash": "cpa/huihui-flash-next-q4",
+          qwen4: "cpa/qwen4-35b-a3b-uncensored",
+        },
+      }),
+      spawn,
+      sweepIntervalMs: 0,
+      listProcesses: () => [],
+    });
+
+    try {
+      const sk = "workspace:isolated-acp";
+      await sup.ensureSession(sk, join(dir, "huihui-proj"));
+      const launch = calls.filter((c) => c.args[0] === "new-session").at(-1)!;
+      const cmd = launch.args.at(-1)!;
+      expect(cmd).toContain("sudo -u huihui-lane");
+      expect(cmd).toContain("HOME=/home/huihui-lane");
+      expect(cmd).toContain("acp-lane-worker.ts");
+      expect(cmd).toContain("--cli opencode");
+      expect(cmd).toContain("--model cpa/huihui-flash-next-q4");
+      expect(cmd).toContain("/home/huihui-lane/.claude/hermes/acp-sessions/");
+    } finally {
+      await sup.shutdown();
+      if (prevUser === undefined) delete process.env.HERMES_LANE_RUN_USER;
+      else process.env.HERMES_LANE_RUN_USER = prevUser;
+      if (prevLaneHome === undefined) delete process.env.HERMES_LANE_HOME;
+      else process.env.HERMES_LANE_HOME = prevLaneHome;
+    }
+  });
 });

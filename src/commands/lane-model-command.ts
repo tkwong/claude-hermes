@@ -16,6 +16,7 @@ export interface LaneModelCommandInput {
   laneApi?: LaneApi;
   laneProviders?: LaneProviderMap;
   opencodeModels?: Readonly<Record<string, string>>;
+  onlyOpencodeModels?: boolean;
   lane?: {
     state: string;
     launchModel?: string;
@@ -42,7 +43,14 @@ export async function executeLaneModelCommand(
   const clearing = arg.toLowerCase() === CLEAR_VALUE;
   const value = clearing
     ? null
-    : resolveModelChoice(arg, input.modelMapping, input.laneProviders, input.laneApi, input.opencodeModels);
+    : resolveModelChoice(
+        arg,
+        input.modelMapping,
+        input.laneProviders,
+        input.laneApi,
+        input.opencodeModels,
+        input.onlyOpencodeModels,
+      );
   if (!clearing && !value) {
     return {
       kind: "invalid",
@@ -123,8 +131,13 @@ function report(input: LaneModelCommandInput): LaneModelCommandResult {
   if (input.effort) lines.push(`• effort: ${input.effort}`);
   if (input.includeChoices) {
     lines.push("", "Available models / 可用 model:");
-    getModelChoices(input.modelMapping, input.laneProviders, input.laneApi, input.opencodeModels).forEach(
-      (choice, index) => {
+    getModelChoices(
+      input.modelMapping,
+      input.laneProviders,
+      input.laneApi,
+      input.opencodeModels,
+      input.onlyOpencodeModels,
+    ).forEach((choice, index) => {
         lines.push(`${index + 1}. ${choice.name}`);
       },
     );
