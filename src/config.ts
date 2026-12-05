@@ -3,7 +3,7 @@ import {
   type EmailWatchAccount,
   type EmailWatcherConfig,
 } from "./broker/email-watcher";
-import { parseLaneProviders, type LaneProviderMap } from "./broker/lane-providers";
+import { parseLaneProviders, parseOpencodeModels, type LaneProviderMap } from "./broker/lane-providers";
 import { isAbsolute, relative, resolve } from "path";
 import { mkdir } from "fs/promises";
 import { existsSync } from "fs";
@@ -276,8 +276,12 @@ export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export interface AcpRuntimeSettings {
   agyBin?: string;
   codexBin?: string;
+  opencodeBin?: string;
   agyMode?: "default" | "accept-edits" | "auto" | "plan";
   codexSandboxMode?: "read-only" | "workspace-write" | "agent" | "agent-full-access";
+  opencodeMode?: "build" | "plan";
+  opencodeModels?: Record<string, string>;
+  onlyOpencodeModels?: boolean;
 }
 
 export interface Settings {
@@ -711,6 +715,10 @@ const VALID_CODEX_MODES = new Set<NonNullable<AcpRuntimeSettings["codexSandboxMo
   "agent",
   "agent-full-access",
 ]);
+const VALID_OPENCODE_MODES = new Set<NonNullable<AcpRuntimeSettings["opencodeMode"]>>([
+  "build",
+  "plan",
+]);
 
 function parseAcpSettings(raw: unknown): AcpRuntimeSettings | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -718,6 +726,7 @@ function parseAcpSettings(raw: unknown): AcpRuntimeSettings | undefined {
   const out: AcpRuntimeSettings = {};
   if (typeof obj.agyBin === "string" && obj.agyBin.trim()) out.agyBin = obj.agyBin.trim();
   if (typeof obj.codexBin === "string" && obj.codexBin.trim()) out.codexBin = obj.codexBin.trim();
+  if (typeof obj.opencodeBin === "string" && obj.opencodeBin.trim()) out.opencodeBin = obj.opencodeBin.trim();
   if (typeof obj.agyMode === "string" && VALID_AGY_MODES.has(obj.agyMode as NonNullable<AcpRuntimeSettings["agyMode"]>)) {
     out.agyMode = obj.agyMode as NonNullable<AcpRuntimeSettings["agyMode"]>;
   }
@@ -726,6 +735,19 @@ function parseAcpSettings(raw: unknown): AcpRuntimeSettings | undefined {
     VALID_CODEX_MODES.has(obj.codexSandboxMode as NonNullable<AcpRuntimeSettings["codexSandboxMode"]>)
   ) {
     out.codexSandboxMode = obj.codexSandboxMode as NonNullable<AcpRuntimeSettings["codexSandboxMode"]>;
+  }
+  if (
+    typeof obj.opencodeMode === "string" &&
+    VALID_OPENCODE_MODES.has(obj.opencodeMode as NonNullable<AcpRuntimeSettings["opencodeMode"]>)
+  ) {
+    out.opencodeMode = obj.opencodeMode as NonNullable<AcpRuntimeSettings["opencodeMode"]>;
+  }
+  if (obj.opencodeModels !== undefined) {
+    const parsedModels = parseOpencodeModels(obj.opencodeModels);
+    if (parsedModels) out.opencodeModels = parsedModels;
+  }
+  if (obj.onlyOpencodeModels === true) {
+    out.onlyOpencodeModels = true;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

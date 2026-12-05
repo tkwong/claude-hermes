@@ -323,6 +323,7 @@ export function buildChildEnv(
       laneProviders:
         deps.laneProviders ??
         (model.trim().toLowerCase().startsWith("claude:") ? undefined : safeSettings().laneProviders),
+      acp: safeSettings().acp,
     });
     delete childEnv.ANTHROPIC_BASE_URL;
     delete childEnv.ANTHROPIC_AUTH_TOKEN;
@@ -407,7 +408,7 @@ export function buildAcpOneShotCommand(
   acp: AcpRouteSpec,
   combinedPrompt: string,
   cwd: string,
-  bins?: { agyBin?: string; codexBin?: string },
+  bins?: { agyBin?: string; codexBin?: string; opencodeBin?: string },
 ): string[] {
   if (acp.cli === "agy") {
     const agyBin =
@@ -430,6 +431,30 @@ export function buildAcpOneShotCommand(
       "--model",
       acp.model,
       "-p",
+      combinedPrompt,
+    ];
+  }
+  if (acp.cli === "opencode") {
+    const opencodeBin =
+      bins?.opencodeBin?.trim() ||
+      Bun.which("opencode") ||
+      [
+        join(homedir(), ".opencode", "bin", "opencode"),
+        join(homedir(), ".npm-global", "bin", "opencode"),
+        join(homedir(), ".local", "bin", "opencode"),
+        "/opt/homebrew/bin/opencode",
+        "/usr/local/bin/opencode",
+      ].find((p) => existsSync(p)) ||
+      "opencode";
+    return [
+      opencodeBin,
+      "run",
+      "--auto",
+      "-m",
+      acp.model,
+      "--dir",
+      cwd,
+      "--",
       combinedPrompt,
     ];
   }
@@ -489,6 +514,8 @@ async function runAcpOneShot(
   delete childEnv.ANTHROPIC_AUTH_TOKEN;
   delete childEnv.ANTHROPIC_API_KEY;
   const extraPaths = [
+    join(homedir(), ".opencode", "bin"),
+    join(homedir(), ".npm-global", "bin"),
     join(homedir(), ".local", "bin"),
     join(homedir(), ".bun", "bin"),
     "/opt/homebrew/bin",
@@ -498,10 +525,24 @@ async function runAcpOneShot(
   ];
   childEnv.PATH = Array.from(new Set([...extraPaths, ...(childEnv.PATH ?? "").split(":").filter(Boolean)])).join(":");
 
-  const cmd = buildAcpOneShotCommand(acp, combinedPrompt, cwd, safeSettings().acp);
+  const rawCmd = buildAcpOneShotCommand(acp, combinedPrompt, cwd, safeSettings().acp);
+  const laneRunUser = process.env.HERMES_LANE_RUN_USER?.trim() ?? "";
+  const laneRunHome = process.env.HERMES_LANE_HOME?.trim() || (laneRunUser ? `/home/${laneRunUser}` : "");
+  const cmd = laneRunUser
+    ? [
+        "sudo",
+        "-u",
+        laneRunUser,
+        "env",
+        `HOME=${laneRunHome}`,
+        `PATH=${laneRunHome}/bin:${childEnv.PATH}`,
+        ...rawCmd,
+      ]
+    : rawCmd;
 
   const proc = Bun.spawn(cmd, {
     cwd,
+    stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
     env: childEnv,

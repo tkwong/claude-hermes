@@ -163,5 +163,31 @@ describe("buildChildEnv — unchanged legacy behaviour", () => {
       "/tmp/work",
       "Check heartbeat",
     ]);
+
+    const opencodeCmd = buildAcpOneShotCommand(
+      { cli: "opencode", model: "cpa/huihui-qwen3.8-27b" },
+      "-leading-dash prompt",
+      "/tmp/work",
+      { opencodeBin: "/home/hermes/.npm-global/bin/opencode" }
+    );
+    expect(opencodeCmd).toEqual([
+      "/home/hermes/.npm-global/bin/opencode",
+      "run",
+      "--auto",
+      "-m",
+      "cpa/huihui-qwen3.8-27b",
+      "--dir",
+      "/tmp/work",
+      "--",
+      "-leading-dash prompt",
+    ]);
+
+    const opencodeEnv = buildChildEnv(
+      { HOME: "/h", ANTHROPIC_BASE_URL: "http://127.0.0.1:18317", ANTHROPIC_AUTH_TOKEN: "old" },
+      "opencode:cpa/huihui-qwen3.8-27b",
+      "",
+      { laneApi: LANE_API }
+    );
+    expect(opencodeEnv).toEqual({ HOME: "/h" });
   });
 });

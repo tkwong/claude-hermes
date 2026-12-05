@@ -851,3 +851,29 @@ describe("fallback.chain (lane model fallback)", () => {
     expect((await config.reloadSettings()).fallback.chain).toBeUndefined();
   });
 });
+
+describe("acp runtime settings (opencode opt-in)", () => {
+  test("parses opencodeBin, opencodeMode, and opencodeModels without affecting unconfigured hosts", async () => {
+    await writeSettings(`{}`);
+    expect((await config.reloadSettings()).acp).toBeUndefined();
+
+    await writeSettings(
+      JSON.stringify({
+        acp: {
+          opencodeBin: " /home/hermes/.npm-global/bin/opencode ",
+          opencodeMode: "build",
+          opencodeModels: {
+            " Huihui ": " cpa/huihui-qwen3.8-27b ",
+          },
+        },
+      })
+    );
+    expect((await config.reloadSettings()).acp).toEqual({
+      opencodeBin: "/home/hermes/.npm-global/bin/opencode",
+      opencodeMode: "build",
+      opencodeModels: {
+        huihui: "cpa/huihui-qwen3.8-27b",
+      },
+    });
+  });
+});

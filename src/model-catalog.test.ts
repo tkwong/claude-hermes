@@ -73,8 +73,21 @@ describe("unified model catalog", () => {
     expect(resolveModelChoice("openai:sol", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("kimi:k3.1-pro", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("9", undefined, providers())).toBeUndefined();
+    expect(resolveModelChoice("opencode", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("gpt-9", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("0", undefined, providers())).toBeUndefined();
+
+    const opencodeModels = { huihui: "cpa/huihui-qwen3.8-27b" };
+    expect(getModelChoices(undefined, providers(), undefined, opencodeModels)).toHaveLength(9);
+    expect(resolveModelChoice("9", undefined, providers(), undefined, opencodeModels)).toBe(
+      "opencode:huihui"
+    );
+    expect(resolveModelChoice("opencode", undefined, providers(), undefined, opencodeModels)).toBe(
+      "opencode:huihui"
+    );
+    expect(
+      resolveModelChoice("opencode:cpa/huihui-qwen3.8-27b", undefined, providers(), undefined, opencodeModels)
+    ).toBe("opencode:huihui");
   });
 
   test("presents configured route, actual backend, and provider without decoys", () => {
@@ -95,6 +108,14 @@ describe("unified model catalog", () => {
       backendId: "gpt-6.2-sol",
       name: "GPT 6.2 Sol",
       provider: "codex",
+    });
+    expect(
+      presentConfiguredModel("opencode:cpa/huihui-qwen3.8-27b", undefined, { laneProviders: providers() })
+    ).toEqual({
+      requestedId: "opencode:cpa/huihui-qwen3.8-27b",
+      backendId: "cpa/huihui-qwen3.8-27b",
+      name: "cpa/huihui-qwen3.8-27b",
+      provider: "opencode",
     });
     expect(
       presentLaunchedModel(

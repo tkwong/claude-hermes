@@ -4,6 +4,7 @@ import {
   isLaneModelChoice,
   laneModelChoices,
   parseLaneProviders,
+  parseOpencodeModels,
   resolveLaneRoute,
   type LaneProviderMap,
 } from "./lane-providers";
@@ -53,7 +54,7 @@ describe("parseLaneProviders", () => {
   });
 
   test("rejects reserved and duplicate normalized provider ids", () => {
-    for (const id of ["claude", "default", "laneApi", "gemini", "chatgpt", "agy", "codex"]) {
+    for (const id of ["claude", "default", "laneApi", "gemini", "chatgpt", "agy", "codex", "opencode"]) {
       expect(() => parseLaneProviders({ [id]: kimiProfile() })).toThrow(/reserved/i);
     }
     expect(() => parseLaneProviders({ kimi: kimiProfile(), " Kimi ": kimiProfile() })).toThrow(/duplicate/i);
@@ -100,7 +101,7 @@ describe("laneModelChoices", () => {
     expect(new Set(choices.map((choice) => choice.value)).size).toBe(choices.length);
   });
 
-  test("validator accepts strictly the ACP model choices", () => {
+  test("validator accepts strictly the ACP model choices and includes opt-in opencodeModels only when configured", () => {
     const providers = parseLaneProviders({ kimi: kimiProfile() });
     for (const choice of laneModelChoices(providers)) {
       expect(isLaneModelChoice(choice.value, providers)).toBe(true);
@@ -113,6 +114,7 @@ describe("laneModelChoices", () => {
       "kimi:missing",
       "openai:sol",
       "openai:gpt",
+      "opencode:huihui",
       "gpt",
       "",
       null,
@@ -120,6 +122,50 @@ describe("laneModelChoices", () => {
     ]) {
       expect(isLaneModelChoice(value, providers)).toBe(false);
     }
+
+    const opencodeModels = parseOpencodeModels({ huihui: " cpa/huihui-qwen3.8-27b " });
+    expect(opencodeModels).toEqual({ huihui: "cpa/huihui-qwen3.8-27b" });
+    expect(isLaneModelChoice("opencode:huihui", providers, opencodeModels)).toBe(true);
+    expect(laneModelChoices(providers, opencodeModels).at(-1)).toEqual({
+      name: "OpenCode (opencode): huihui (cpa/huihui-qwen3.8-27b)",
+      value: "opencode:huihui",
+    });
+
+    const dualOpencode = parseOpencodeModels({
+      "glm-flash": "cpa/huihui-flash-next-q4",
+      qwen4: "cpa/qwen4-35b-a3b-uncensored",
+    });
+    expect(laneModelChoices(providers, dualOpencode, true)).toEqual([
+      {
+        name: "OpenCode (opencode): glm-flash (cpa/huihui-flash-next-q4)",
+        value: "opencode:glm-flash",
+      },
+      {
+        name: "OpenCode (opencode): qwen4 (cpa/qwen4-35b-a3b-uncensored)",
+        value: "opencode:qwen4",
+      },
+    ]);
+    expect(isLaneModelChoice("opencode:glm-flash", providers, dualOpencode, true)).toBe(true);
+    expect(isLaneModelChoice("opencode:qwen4", providers, dualOpencode, true)).toBe(true);
+    expect(isLaneModelChoice("gemini:carbon", providers, dualOpencode, true)).toBe(false);
+  });
+
+  test("parseOpencodeModels rejects malformed aliases and non-provider/model wire ids", () => {
+    for (const bad of [
+      null,
+      [],
+      "cpa/model",
+      { "bad alias": "cpa/m" },
+      { "bad:alias": "cpa/m" },
+      { huihui: "" },
+      { huihui: "missing-provider-slash" },
+      { huihui: "cpa/bad space" },
+      { huihui: "cpa/m", " HUIHUI ": "cpa/m2" },
+    ]) {
+      expect(() => parseOpencodeModels(bad)).toThrow();
+    }
+    expect(parseOpencodeModels({})).toBeUndefined();
+    expect(parseOpencodeModels(undefined)).toBeUndefined();
   });
 });
 
@@ -202,6 +248,32 @@ describe("resolveLaneRoute", () => {
     });
   });
 
+  test("resolves direct opencode:<provider>/<model> and opt-in acp.opencodeModels aliases to opencode ACP", () => {
+    const laneProviders = parseLaneProviders({ kimi: kimiProfile() });
+    expect(
+      resolveLaneRoute("opencode:cpa/huihui-qwen3.8-27b", { laneApi, laneProviders, modelMapping })
+    ).toEqual({
+      value: "opencode:cpa/huihui-qwen3.8-27b",
+      provider: "opencode",
+      model: "opencode:cpa/huihui-qwen3.8-27b",
+      wireModel: "cpa/huihui-qwen3.8-27b",
+      explicit: true,
+      acp: { cli: "opencode", model: "cpa/huihui-qwen3.8-27b" },
+    });
+
+    const acp = { opencodeModels: { huihui: "cpa/huihui-qwen3.8-27b" } };
+    for (const input of ["opencode", "opencode:huihui", "opencode:cpa/huihui-qwen3.8-27b"]) {
+      expect(resolveLaneRoute(input, { laneApi, laneProviders, modelMapping, acp })).toEqual({
+        value: "opencode:huihui",
+        provider: "opencode",
+        model: "opencode:huihui",
+        wireModel: "cpa/huihui-qwen3.8-27b",
+        explicit: true,
+        acp: { cli: "opencode", model: "cpa/huihui-qwen3.8-27b" },
+      });
+    }
+  });
+
   test("unknown and malformed explicit routes throw", () => {
     const laneProviders = parseLaneProviders({ kimi: kimiProfile() });
     for (const value of [
@@ -211,6 +283,9 @@ describe("resolveLaneRoute", () => {
       "chatgpt:missing",
       "agy:unknown",
       "codex:unknown",
+      "opencode:unknown",
+      "opencode:",
+      "opencode:cpa/model:extra",
       ":opus",
       "kimi:",
       "kimi:k3.1-pro:extra",

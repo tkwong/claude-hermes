@@ -1557,12 +1557,45 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   // Idle-reap: kill a lane with no user activity for this long (0 = disabled).
   const idleReapMs = opts.idleReapMs ?? DEFAULT_IDLE_REAP_MS;
   const tmuxBin = opts.tmuxBin ?? DEFAULT_TMUX_BIN;
+  const laneRunUser = process.env.HERMES_LANE_RUN_USER?.trim() ?? "";
+  const laneRunHome = process.env.HERMES_LANE_HOME?.trim() || (laneRunUser ? `/home/${laneRunUser}` : "");
+  const laneRunPath = `${laneRunHome}/bin:/home/hermes/.bun/bin:/home/hermes/.npm-global/bin:/usr/local/bin:/usr/bin:/bin`;
+  const lanePreserveEnv = [
+    "HERMES_BROKER_SOCK",
+    "HERMES_SESSION_KEY",
+    "HERMES_TOKEN",
+    "HERMES_TRANSCRIPT_PATH",
+    "DISABLE_AUTOUPDATER",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+  ].join(",");
+  const acpPreserveEnv = [
+    "HERMES_BROKER_SOCK",
+    "HERMES_SESSION_KEY",
+    "HERMES_TOKEN",
+    "HERMES_TRANSCRIPT_PATH",
+    "DISABLE_AUTOUPDATER",
+  ].join(",");
   const killPidFn =
     opts.killPid ??
     ((pid: number, signal: NodeJS.Signals = "SIGKILL") => {
       try {
         process.kill(pid, signal);
-      } catch {
+      } catch (err) {
+        if (laneRunUser && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+          spawnSync("sudo", ["-u", laneRunUser, "kill", `-${signal.replace(/^SIG/, "")}`, String(pid)], {
+            timeout: 5000,
+            env: process.env,
+          });
+        }
         // ESRCH (already gone) / EPERM (not ours) — reaping is best-effort and
         // must never take the broker down.
       }
@@ -2146,11 +2179,13 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     const modelMapping = currentModelMapping();
     let route: LaneRoute;
     entry.requestedModel = spawnModel;
+    const acpCfg = currentAcpSettings();
     try {
       route = resolveLaneRoute(spawnModel, {
         laneApi,
         laneProviders: currentLaneProviders(),
         modelMapping,
+        opencodeModels: acpCfg?.opencodeModels,
       });
       entry.requestedModel = route.model;
       entry.requestedProvider = route.provider;
@@ -2162,21 +2197,31 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       };
     }
     if (route.acp) {
-      const acpCfg = currentAcpSettings();
       const sessionId = entry.freshSessionId ?? sessionUuidFor(entry.sessionKey);
-      const acpDir = join(dirname(registryPath), "acp-sessions");
-      try {
-        mkdirSync(acpDir, { recursive: true });
-      } catch {
-        /* worker also creates parent dir on write */
+      const acpDir = laneRunHome
+        ? join(laneRunHome, ".claude", "hermes", "acp-sessions")
+        : join(dirname(registryPath), "acp-sessions");
+      if (!laneRunUser) {
+        try {
+          mkdirSync(acpDir, { recursive: true });
+        } catch {
+          /* worker also creates parent dir on write */
+        }
       }
       const stateFile = join(acpDir, `${sessionId}-${route.acp.cli}.json`);
       const transcriptFile = join(acpDir, `${sessionId}-${route.acp.cli}.jsonl`);
-      const cliBin = route.acp.cli === "agy" ? acpCfg?.agyBin : acpCfg?.codexBin;
+      const cliBin =
+        route.acp.cli === "agy"
+          ? acpCfg?.agyBin
+          : route.acp.cli === "opencode"
+            ? acpCfg?.opencodeBin
+            : acpCfg?.codexBin;
       const mode =
         route.acp.cli === "agy"
           ? (acpCfg?.agyMode ?? "auto")
-          : (acpCfg?.codexSandboxMode ?? "agent-full-access");
+          : route.acp.cli === "opencode"
+            ? (acpCfg?.opencodeMode ?? "build")
+            : (acpCfg?.codexSandboxMode ?? "agent-full-access");
 
       entry.fallbackPlan = { skipped: [] };
       entry.modelHop = undefined;
@@ -2196,6 +2241,17 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         delete acpChildEnv[name];
       }
       const acpCmd = [
+        ...(laneRunUser
+          ? [
+              "sudo",
+              "-u",
+              laneRunUser,
+              `--preserve-env=${acpPreserveEnv}`,
+              "env",
+              `HOME=${laneRunHome}`,
+              `PATH=${laneRunPath}`,
+            ]
+          : []),
         process.execPath,
         join(import.meta.dir, "acp-lane-worker.ts"),
         "--cli",
@@ -2422,7 +2478,18 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     // can't produce that file, and then we simply spawn a normal fat lane.
     const strictMcpFilePath = strictMcpLanes[entry.cwd] === true ? ensureStrictMcpConfigFile() : null;
     const claudeCmd = [
-      claudeBin,
+      ...(laneRunUser
+        ? [
+            "sudo",
+            "-u",
+            laneRunUser,
+            `--preserve-env=${lanePreserveEnv}`,
+            "env",
+            `HOME=${laneRunHome}`,
+            `PATH=${laneRunPath}`,
+            claudeBin,
+          ]
+        : [claudeBin]),
       "--channels",
       `plugin:${channelPlugin}`,
       ...resumeArgs,
@@ -3022,11 +3089,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
   /** Returns the lane's current transcript mtime (epoch-ms) or null. */
   function laneTranscriptMtime(entry: SessionEntry): number | null {
     if (entry.launchRuntime === "acp" && entry.acpTranscriptPath) {
-      try {
-        return statSync(entry.acpTranscriptPath).mtimeMs;
-      } catch {
-        return null;
-      }
+      return fileMtimeMs(entry.acpTranscriptPath);
     }
     return transcriptMtimeFn(entry.cwd, entry.freshSessionId ?? sessionUuidFor(entry.sessionKey));
   }
@@ -4759,7 +4822,11 @@ function randomSessionUuid(): string {
 }
 
 /** The `~/.claude/projects/<enc>/<uuid>.jsonl` path using the broker's encoder `[^a-zA-Z0-9]→-`. */
-export function transcriptPathFor(cwd: string, uuid: string, home = process.env.HOME ?? homedir()): string {
+export function transcriptPathFor(
+  cwd: string,
+  uuid: string,
+  home = process.env.HERMES_LANE_HOME ?? process.env.HOME ?? homedir(),
+): string {
   const enc = cwd.replace(/[^a-zA-Z0-9]/g, "-");
   return join(home, ".claude", "projects", enc, `${uuid}.jsonl`);
 }
@@ -4779,12 +4846,30 @@ export function defaultReadKeychainSecret(service: string): string | null {
   return readKeychainSecret(service);
 }
 
-export function transcriptMtimeMs(cwd: string, uuid: string, home = process.env.HOME ?? homedir()): number | null {
+function fileMtimeMs(filePath: string): number | null {
+  const laneUser = process.env.HERMES_LANE_RUN_USER?.trim();
+  if (laneUser) {
+    const r = spawnSync("sudo", ["-u", laneUser, "stat", "-c", "%Y", filePath], {
+      encoding: "utf8",
+      timeout: 5000,
+      env: process.env,
+    });
+    const seconds = Number(r.stdout?.trim());
+    return r.status === 0 && Number.isFinite(seconds) ? seconds * 1000 : null;
+  }
   try {
-    return statSync(transcriptPathFor(cwd, uuid, home)).mtimeMs;
+    return statSync(filePath).mtimeMs;
   } catch {
     return null; // no transcript yet (brand-new session) or unreadable
   }
+}
+
+export function transcriptMtimeMs(
+  cwd: string,
+  uuid: string,
+  home = process.env.HERMES_LANE_HOME ?? process.env.HOME ?? homedir(),
+): number | null {
+  return fileMtimeMs(transcriptPathFor(cwd, uuid, home));
 }
 
 /** How much of the transcript tail the assistant-text probe reads. Transcripts
@@ -4803,7 +4888,7 @@ const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 export function transcriptAssistantTextMs(
   cwd: string,
   uuid: string,
-  home = process.env.HOME ?? homedir(),
+  home = process.env.HERMES_LANE_HOME ?? process.env.HOME ?? homedir(),
 ): number | null {
   return transcriptTailTimestamp(cwd, uuid, home, lastAssistantTextMs);
 }
@@ -4812,7 +4897,7 @@ export function transcriptAssistantTextMs(
 export function transcriptWorkMs(
   cwd: string,
   uuid: string,
-  home = process.env.HOME ?? homedir(),
+  home = process.env.HERMES_LANE_HOME ?? process.env.HOME ?? homedir(),
 ): number | null {
   return transcriptTailTimestamp(cwd, uuid, home, lastActualWorkMs);
 }
@@ -4832,6 +4917,16 @@ function fileTailTimestamp(
 ): number | null {
   let fd: number | null = null;
   try {
+    const laneUser = process.env.HERMES_LANE_RUN_USER?.trim();
+    if (laneUser) {
+      const r = spawnSync("sudo", ["-u", laneUser, "tail", "-c", String(TRANSCRIPT_TAIL_BYTES), filePath], {
+        encoding: "utf8",
+        timeout: 5000,
+        env: process.env,
+        maxBuffer: TRANSCRIPT_TAIL_BYTES + 64 * 1024,
+      });
+      return r.status === 0 ? parse(r.stdout) : null;
+    }
     const size = statSync(filePath).size;
     const len = Math.min(size, TRANSCRIPT_TAIL_BYTES);
     if (len <= 0) return null;
@@ -4856,5 +4951,12 @@ function fileTailTimestamp(
  * existing id). claude stores it at ~/.claude/projects/<cwd-with-nonalnum→->/<id>.jsonl.
  */
 export function claudeSessionExists(cwd: string, uuid: string): boolean {
+  const laneUser = process.env.HERMES_LANE_RUN_USER?.trim();
+  if (laneUser) {
+    return spawnSync("sudo", ["-u", laneUser, "test", "-f", transcriptPathFor(cwd, uuid)], {
+      timeout: 5000,
+      env: process.env,
+    }).status === 0;
+  }
   return existsSync(transcriptPathFor(cwd, uuid));
 }

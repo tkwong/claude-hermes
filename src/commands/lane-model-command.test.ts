@@ -65,6 +65,27 @@ describe("lane model reports", () => {
     expect(result.message).not.toContain("openai: GPT");
     expect(result.message).not.toContain("kimi: Kimi");
     expect(result.message).not.toContain("Claude Opus");
+    expect(result.message).not.toContain("OpenCode");
+  });
+
+  test("includes opt-in opencodeModels in /model choices and switches cleanly only when configured", async () => {
+    const opencodeModels = { huihui: "cpa/huihui-qwen3.8-27b" };
+    const reportRes = await executeLaneModelCommand(input({ includeChoices: true, opencodeModels }));
+    expect(reportRes.message).toContain("OpenCode (opencode): huihui (cpa/huihui-qwen3.8-27b)");
+
+    let recycles = 0;
+    const setRes = await executeLaneModelCommand(
+      input({
+        arg: "opencode",
+        opencodeModels,
+        recycleLane: async () => {
+          recycles++;
+        },
+      })
+    );
+    expect(setRes.kind).toBe("set");
+    expect(readLaneOverride("/project", file)).toEqual({ model: "opencode:huihui" });
+    expect(recycles).toBe(1);
   });
 
   test("bare report separates configured and last-spawn providers and backends", async () => {
