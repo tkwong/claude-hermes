@@ -1671,7 +1671,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
 
   const registry = new Map<string, SessionEntry>();
   const safetyHolds = new Map<string, SafetyHold>();
-  const laneEnvRoot = join(dirname(sockPath), "lane-env");
+  const laneEnvRoot = laneRunUser ? join(dirname(registryPath), "lane-env") : join(dirname(sockPath), "lane-env");
   const laneEnvFiles = new Map<string, LaneEnvHandoff>();
   let laneEnvSwept = false;
 
