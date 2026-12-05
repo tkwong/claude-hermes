@@ -210,4 +210,88 @@ describe("session supervisor ACP runtime switching", () => {
       await sup.shutdown();
     }
   });
+
+  test("ACP lanes skip TUI 'no new activity' notices, send-keys nudges, and post-reply indicators while keeping pong watchdogs active", async () => {
+    const { spawn, calls } = makeFakeTmux();
+    let clock = 1_000_000;
+    let owedAt: number | null = null;
+    const workingEvents: Array<{ text: string | null; kind?: string }> = [];
+    const statusEvents: string[] = [];
+    const alerts: string[] = [];
+
+    const sup = createSessionSupervisor({
+      sockPath,
+      registryPath,
+      laneOverrides: () => ({ model: "gemini:carbon", effort: "medium" }),
+      spawn,
+      now: () => clock,
+      oldestUnansweredAt: () => owedAt,
+      replySlaMs: 60_000,
+      staleLanePongMs: 90_000,
+      workingGraceMs: 10_000,
+      workingActiveWindowMs: 45_000,
+      sweepIntervalMs: 0,
+      listProcesses: () => [],
+      onWorking: (_sk, text, kind) => workingEvents.push({ text, kind }),
+      onStatus: (_sk, text) => statusEvents.push(text),
+      onAlert: (_sk, msg) => alerts.push(msg),
+    });
+
+    try {
+      const sk = "workspace:acp-no-tui-nudge";
+      await sup.ensureSession(sk, join(dir, "acp-proj-2"));
+      sup.markPong(sk);
+      const entry = sup.get(sk)!;
+
+      // Simulate an open row across 2m, 8m, and 15m with healthy ACP pongs and written prose:
+      // must NOT emit "冇新活動 / no new activity", TUI send-keys nudges, or SLA recycles.
+      owedAt = clock;
+      writeFileSync(
+        entry.acpTranscriptPath!,
+        `${JSON.stringify({
+          type: "assistant",
+          timestamp: new Date(clock + 5_000).toISOString(),
+          message: { model: "gemini-4-carbon", content: [{ type: "text", text: "done" }] },
+        })}\n`,
+        "utf8"
+      );
+
+      for (const deltaMs of [120_000, 360_000, 420_000]) {
+        clock += deltaMs;
+        sup.markPong(sk);
+        await sup.sweep();
+      }
+
+      expect(workingEvents).toEqual([]);
+      expect(statusEvents).toEqual([]);
+      expect(alerts).toEqual([]);
+      expect(calls.filter((c) => c.args[0] === "send-keys")).toEqual([]);
+      expect(calls.filter((c) => c.args[0] === "kill-session")).toEqual([]);
+      expect(sup.get(sk)?.failures).toBe(0);
+
+      // Clear owedAt immediately after transcript activity: must NOT emit post-reply TUI ⏳ either.
+      owedAt = null;
+      writeFileSync(
+        entry.acpTranscriptPath!,
+        `${JSON.stringify({
+          type: "assistant",
+          timestamp: new Date(clock).toISOString(),
+          message: { model: "gemini-4-carbon", content: [{ type: "text", text: "closed" }] },
+        })}\n`,
+        "utf8"
+      );
+      clock += 15_000;
+      sup.markPong(sk);
+      await sup.sweep();
+      expect(workingEvents).toEqual([]);
+
+      // Genuine IPC pong silence (> staleLanePongMs) MUST still auto-recycle the ACP lane.
+      clock += 95_000;
+      await sup.sweep();
+      expect(calls.filter((c) => c.args[0] === "kill-session").length).toBe(1);
+      expect(alerts.some((a) => a.includes("wedged"))).toBe(true);
+    } finally {
+      await sup.shutdown();
+    }
+  });
 });
