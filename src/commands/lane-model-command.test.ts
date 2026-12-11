@@ -58,7 +58,7 @@ describe("lane model reports", () => {
       "Gemini (agy): Gemini 4 Neon (gemini-4-neon)",
       "Gemini (agy): Gemini 4 Carbon (gemini-4-carbon)",
       "ChatGPT (codex): GPT 6.2 Sol (gpt-6.2-sol)",
-      "ChatGPT (codex): GPT 6.2 Astra (gpt-6.2-astra)",
+      "ChatGPT (codex): GPT 6.3 Astra (gpt-6.3-astra)",
     ]) {
       expect(result.message).toContain(label);
     }

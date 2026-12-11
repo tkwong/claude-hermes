@@ -130,13 +130,13 @@ describe("session supervisor ACP runtime switching", () => {
       const cmd3 = launch3.args.at(-1)!;
       expect(cmd3).toContain("acp-lane-worker.ts");
       expect(cmd3).toContain("--cli codex");
-      expect(cmd3).toContain("--model gpt-6.2-astra");
+      expect(cmd3).toContain("--model gpt-6.3-astra");
       expect(cmd3).toContain("--effort xhigh");
       expect(cmd3).toContain("--mode workspace-write");
       expect(cmd3).toContain("--cli-bin /custom/bin/codex-acp");
       expect(sup.get(sk)?.launchRuntime).toBe("acp");
       expect(sup.get(sk)?.launchProvider).toBe("codex");
-      expect(sup.get(sk)?.launchModel).toBe("gpt-6.2-astra");
+      expect(sup.get(sk)?.launchModel).toBe("gpt-6.3-astra");
 
       // 4. /reset rotates --session-slot for ACP lanes
       const defaultSlot = sessionUuidFor(sk);

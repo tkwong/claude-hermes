@@ -242,9 +242,9 @@ describe("resolveLaneRoute", () => {
       value: "chatgpt:astra",
       provider: "codex",
       model: "chatgpt:astra",
-      wireModel: "gpt-6.2-astra",
+      wireModel: "gpt-6.3-astra",
       explicit: true,
-      acp: { cli: "codex", model: "gpt-6.2-astra" },
+      acp: { cli: "codex", model: "gpt-6.3-astra" },
     });
   });
 

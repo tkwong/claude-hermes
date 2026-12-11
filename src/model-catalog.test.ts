@@ -67,6 +67,7 @@ describe("unified model catalog", () => {
     expect(resolveModelChoice("chatgpt", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("codex", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("codex:gpt-6.2-astra", undefined, providers())).toBe("chatgpt:astra");
+    expect(resolveModelChoice("codex:gpt-6.3-astra", undefined, providers())).toBe("chatgpt:astra");
     expect(resolveModelChoice("GPT 6.2 Sol", undefined, providers())).toBe("chatgpt:sol");
     expect(resolveModelChoice("opus", undefined, providers())).toBeUndefined();
     expect(resolveModelChoice("claude:opus", undefined, providers())).toBeUndefined();
