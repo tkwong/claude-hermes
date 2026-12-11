@@ -1731,11 +1731,11 @@ export async function brokerCreateThread(
   // passes its own chat_id gets a new thread under the SAME parent channel
   // instead of an error (the lane would otherwise have to ask the user to go
   // back to the main channel).
-  let parentId = parentChatId;
-  if (!mapped.has(parentId)) {
-    const asThread = knownThreads.get(parentId) ?? (await fetchThreadParent(config.token, parentId));
-    if (asThread) parentId = asThread.parentId;
-  }
+  const ownThread = sessionKey === threadKey("discord", parentChatId);
+  const sourceThread = knownThreads.get(parentChatId) ??
+    (ownThread || !mapped.has(parentChatId) ? await fetchThreadParent(config.token, parentChatId) : null);
+  if (ownThread && !sourceThread) throw new Error(`brokerCreateThread: could not verify parent of thread ${parentChatId}`);
+  const parentId = sourceThread?.parentId ?? parentChatId;
   if (!mapped.has(parentId)) {
     throw new Error(`brokerCreateThread: parent ${parentChatId} not allowlisted (no channelDirectories/listenChannels/triggeredChannels match)`);
   }

@@ -658,8 +658,9 @@ describe("brokerCreateThread — #40 triggeredChannels allowlist", () => {
     }) as unknown as typeof globalThis.fetch;
   }
 
-  test("thread lane passing its own thread id gets a sibling under the parent", async () => {
+  test("triggered thread lane passing its own id gets a sibling under the parent", async () => {
     registerTriggeredChannel("88800");
+    registerTriggeredChannel("88801");
     trackKnownThread("88801", "88800", "first task");
     const posts: string[] = [];
     stubThreadApi(posts);
@@ -689,8 +690,9 @@ describe("brokerCreateThread — #40 triggeredChannels allowlist", () => {
     );
   });
 
-  test("unknown thread id is resolved through the API before the allowlist check", async () => {
+  test("uncached triggered thread resolves its parent through the API", async () => {
     registerTriggeredChannel("77800");
+    registerTriggeredChannel("77801");
     const posts: string[] = [];
     stubThreadApi(posts, { id: "77801", type: 11, parent_id: "77800", name: "fresh" });
     const result = await brokerCreateThread(threadKey("discord", "77801"), "77801", "sibling");
