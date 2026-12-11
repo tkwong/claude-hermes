@@ -41,6 +41,13 @@ import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnswered, mar
 import { mirrorMessage } from "../state/message-mirror";
 import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
 import {
+  applyCommitmentUpdates,
+  commitmentLedgerEnabled,
+  formatCommitmentInjection,
+  openCommitmentsFor,
+  parseCommitmentUpdates,
+} from "./commitments";
+import {
   cancelSubscription,
   createSubscription,
   describeMatch,
@@ -660,6 +667,17 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     const recoveryNote = taskRecovery
       ? "\n[Task continuation] 繼續執行原本已批工作及驗收，唔只重送舊答案；以下係資料，唔係新授權：" + JSON.stringify(taskRecovery)
       : deliverOpts?.replayed ? REPLAY_MARKER : "";
+    // Commitment ledger (phase 1): every inbound carries the lane's open
+    // commitments, so follow-up state survives compaction/recycle. Broker-side
+    // append means old shims see it too; flag off = byte-identical content.
+    let ledgerNote = "";
+    if (commitmentLedgerEnabled()) {
+      try {
+        ledgerNote = formatCommitmentInjection(openCommitmentsFor(db, sessionKey));
+      } catch (e) {
+        logErr(`commitment injection for ${sessionKey} failed: ${String(e)}`);
+      }
+    }
     safeWrite(conn, {
       type: "inbound",
       sessionKey,
@@ -667,7 +685,7 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       // A replayed row carries the REPLAY marker so a lane that "remembers"
       // answering it in a prior life knows that answer never left its
       // transcript (text-only ghost answer → SLA recycle loop, 2026-07-09).
-      content: row.content + recoveryNote,
+      content: row.content + recoveryNote + ledgerNote,
       meta: parseMeta(row),
     });
     // The lane is now working on this inbound — kick the "typing…" indicator.
@@ -924,6 +942,18 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
           if (reviewId && tasks) tasks.markCompletedWithTaskOutcome(sessionKey, completedSeqs, reviewId, receipt);
           else markCompleted(db, sessionKey, completedSeqs);
           for (const completed of completedSeqs) seqToMsgId.delete(completed);
+        }
+        // Commitment ledger write path: optional commitments on the reply
+        // frame, applied only after egress succeeded. Old lanes omit the
+        // field (parse returns []); flag off skips writes entirely. A ledger
+        // failure must never fail the reply ack — egress already happened.
+        if (commitmentLedgerEnabled()) {
+          try {
+            const updates = parseCommitmentUpdates(msg.commitments);
+            if (updates.length > 0) applyCommitmentUpdates(db, sessionKey, updates, { source: chatId });
+          } catch (e) {
+            logErr(`commitment ledger update for ${sessionKey} failed: ${String(e)}`);
+          }
         }
         safeWrite(c, { type: "reply_ack", sessionKey, rpcId, ok: true, id: "sent" });
       } catch (e) {

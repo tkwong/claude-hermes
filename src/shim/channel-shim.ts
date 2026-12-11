@@ -106,7 +106,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         "exactly like a normal final reply (so the watchdog never sees you as owing an answer) " +
         "but posts nothing to the chat. Put the reason in `text`; it goes to the daemon log, " +
         "not to the user. Use it INSTEAD of a bare '✅' filler message, and never as a way to " +
-        "dodge a question the user actually asked.",
+        "dodge a question the user actually asked. " +
+        "COMMITMENT LEDGER: pass `commitments` to record what you owe: [{id?, title, status: " +
+        "open|waiting_user|blocked|done|dropped, evidence?, note?, due_at?, next_check_at?}]. " +
+        "Open commitments are injected back to you on every inbound. `done` REQUIRES `evidence` " +
+        "(file path / commit / URL) or it is downgraded to waiting_user. Reuse the same id to update.",
       inputSchema: {
         type: "object",
         required: ["chat_id", "text"],
@@ -140,6 +144,24 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "array",
             items: { type: "string" },
             description: "absolute file paths to upload as attachments (optional)",
+          },
+          commitments: {
+            type: "array",
+            maxItems: 20,
+            description: "Commitment ledger updates: what this lane opened/finished/is blocked on. done requires evidence.",
+            items: {
+              type: "object",
+              required: ["title", "status"],
+              properties: {
+                id: { type: "string", description: "Stable id; reuse to update the same commitment" },
+                title: { type: "string" },
+                status: { type: "string", enum: ["open", "waiting_user", "blocked", "done", "dropped"] },
+                evidence: { type: "string", description: "Required for done: file path / commit / URL" },
+                note: { type: "string" },
+                due_at: { type: "integer", description: "Epoch ms" },
+                next_check_at: { type: "integer", description: "Epoch ms" },
+              },
+            },
           },
         },
       },
@@ -749,6 +771,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     completed_seqs?: number[];
     reply_to?: string;
     files?: string[];
+    commitments?: unknown;
   };
   if (BROKER_MODE) {
     // `final` defaults to true (backward compat: a single reply answers the turn).
@@ -853,6 +876,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         reply_to: a.reply_to,
         files: a.files,
         completed_seqs: completedSeqs,
+        commitments: a.commitments,
         task_review_id: taskReviewId,
         final: completedSeqs !== undefined,
         silent,
@@ -1522,6 +1546,7 @@ function rpcReply(args: {
   final?: boolean;
   silent?: boolean;
   completed_seqs?: number[];
+  commitments?: unknown;
   task_review_id?: string;
 }): Promise<ReplyAck> {
   const rpcId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -1547,6 +1572,7 @@ function rpcReply(args: {
       final: args.final,
       silent: args.silent,
       completed_seqs: args.completed_seqs,
+      commitments: args.commitments,
       task_review_id: args.task_review_id,
     });
   });
