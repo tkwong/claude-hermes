@@ -53,10 +53,10 @@ export const ACP_MODEL_CHOICES: readonly AcpModelChoice[] = [
     wireModel: "gpt-6.2-sol",
   },
   {
-    name: "ChatGPT (codex): GPT 6.2 Astra (gpt-6.2-astra)",
+    name: "ChatGPT (codex): GPT 6.3 Astra (gpt-6.3-astra)",
     value: "chatgpt:astra",
     cli: "codex",
-    wireModel: "gpt-6.2-astra",
+    wireModel: "gpt-6.3-astra",
   },
   {
     name: "ChatGPT (codex): GPT 6.1 Terra (gpt-6.1-terra)",
@@ -71,6 +71,12 @@ export const ACP_MODEL_CHOICES: readonly AcpModelChoice[] = [
     wireModel: "gpt-6-luna",
   },
 ] as const;
+
+// Retired wire ids that should keep resolving to their successor choice, so
+// lanes or configs still naming the old model upgrade instead of breaking.
+const ACP_LEGACY_WIRE_MODELS: Readonly<Record<string, string>> = {
+  "gpt-6.2-astra": "chatgpt:astra",
+};
 
 const ACP_SHORTHANDS: Readonly<Record<string, string>> = {
   gemini: "gemini:carbon",
@@ -95,6 +101,7 @@ const BACKEND_NAMES: Readonly<Record<string, string>> = {
   "gemini-pro-orchestrator": "Gemini Pro Orchestrator (Carbon)",
   "gemini-pro-orchestrator-argon": "Gemini Pro Orchestrator (Argon)",
   "gpt-6.2-sol": "GPT 6.2 Sol",
+  "gpt-6.3-astra": "GPT 6.3 Astra",
   "gpt-6.2-astra": "GPT 6.2 Astra",
   "gpt-6.1-terra": "GPT 6.1 Terra",
   "gpt-6.1-sol": "GPT 6.1 Sol",
@@ -230,7 +237,7 @@ export function resolveCanonicalAcpChoice(
   return allChoices.find((choice) => {
     if (choice.cli !== cli) return false;
     const alias = choice.value.slice(choice.value.indexOf(":") + 1).toLowerCase();
-    return alias === rest || choice.wireModel.toLowerCase() === rest;
+    return alias === rest || choice.wireModel.toLowerCase() === rest || ACP_LEGACY_WIRE_MODELS[rest] === choice.value;
   });
 }
 
