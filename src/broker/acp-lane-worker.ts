@@ -753,6 +753,8 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
           seq: !exactCompletionSupported ? completedSeqs?.[0] : undefined,
           final: isFinal,
           silent,
+          // Commitment ledger: forward verbatim; broker validates/downgrades.
+          commitments: Array.isArray(a.commitments) ? a.commitments : undefined,
         })) as unknown as ReplyAck;
         if (!ack.ok) {
           return { id: req.id, isError: true, text: ack.error ?? "reply failed" };
