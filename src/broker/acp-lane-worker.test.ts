@@ -12,6 +12,7 @@ import {
   startAcpLaneWorker,
   type AcpLaneWorkerHandle,
 } from "./acp-lane-worker";
+import { getCommitment } from "./commitments";
 import { getRowByMsgId, openInbox } from "./inbox";
 import { startBrokerIpc, type BrokerIpc } from "./ipc";
 import { parsePaneStatus, parsePaneTokenCounters } from "./transcript-activity";
@@ -188,9 +189,20 @@ async function handleLine(line: string) {
         name: "progress",
         arguments: { chat_id: "chan-acp", text: "🔍 Testing MCP progress" },
       });
+      const tools = await client.listTools();
+      const replyTool = tools.tools.find((t) => t.name === "reply");
+      record({ replyToolHasCommitments: Boolean(replyTool?.inputSchema?.properties?.commitments) });
       await client.callTool({
         name: "reply",
-        arguments: { chat_id: "chan-acp", text: "Explicit MCP reply!", final: true },
+        arguments: {
+          chat_id: "chan-acp",
+          text: "Explicit MCP reply!",
+          final: true,
+          commitments: [
+            { id: "acp-ledger-open", title: "ACP ledger open item", status: "open" },
+            { id: "acp-ledger-done-no-evidence", title: "ACP ledger done w/o evidence", status: "done" },
+          ],
+        },
       });
       await client.close();
       send({
@@ -565,6 +577,16 @@ describe("ACP lane worker + Hermes MCP bridge", () => {
     expect(replies).toEqual([{ chatId: "chan-acp", text: "Explicit MCP reply!", replyTo: undefined }]);
     expect(getRowByMsgId(db, "1002")?.state).toBe("answered");
     expect(fatals).toEqual([]);
+    // Commitment ledger over the ACP bridge: schema exposed, worker forwards,
+    // broker writes; done without evidence is downgraded to waiting_user.
+    const logRows = readFileSync(fakeLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(logRows.some((r) => r.replyToolHasCommitments === true)).toBe(true);
+    expect(getCommitment(db, "acp-ledger-open")?.status).toBe("open");
+    expect(getCommitment(db, "acp-ledger-open")?.ownerLane).toBe(sessionKey);
+    expect(getCommitment(db, "acp-ledger-done-no-evidence")?.status).toBe("waiting_user");
   });
 
   test("auto-approves session/request_permission and resumes persisted ACP session on same slot", async () => {

@@ -40,7 +40,11 @@ export const ACP_HERMES_TOOLS = [
       "You can either call `reply` explicitly (for example to attach `files`, send an intermediate " +
       "`final:false` update, or `silent:true` ack), OR simply write your final response normally " +
       "at the end of your turn (the Hermes ACP host automatically delivers your final turn prose " +
-      "if you have not already closed the inbound via `reply` with `final:true`).",
+      "if you have not already closed the inbound via `reply` with `final:true`). " +
+      "COMMITMENT LEDGER: pass `commitments` to record what you owe: [{id?, title, status: " +
+      "open|waiting_user|blocked|done|dropped, evidence?, note?, due_at?, next_check_at?}]. " +
+      "Open commitments are injected back to you on every inbound. `done` REQUIRES `evidence` " +
+      "(file path / commit / URL) or it is downgraded to waiting_user. Reuse the same id to update.",
     inputSchema: {
       type: "object",
       required: ["chat_id", "text"],
@@ -65,6 +69,25 @@ export const ACP_HERMES_TOOLS = [
           type: "array",
           items: { type: "number" },
           description: "Optional explicit inbound_seq numbers completed by this final reply",
+        },
+        commitments: {
+          type: "array",
+          maxItems: 20,
+          description:
+            "Commitment ledger updates: what this lane opened/finished/is blocked on. done requires evidence.",
+          items: {
+            type: "object",
+            required: ["title", "status"],
+            properties: {
+              id: { type: "string", description: "Stable id; reuse to update the same commitment" },
+              title: { type: "string" },
+              status: { type: "string", enum: ["open", "waiting_user", "blocked", "done", "dropped"] },
+              evidence: { type: "string", description: "Required for done: file path / commit / URL" },
+              note: { type: "string" },
+              due_at: { type: "integer", description: "Epoch ms" },
+              next_check_at: { type: "integer", description: "Epoch ms" },
+            },
+          },
         },
       },
     },
