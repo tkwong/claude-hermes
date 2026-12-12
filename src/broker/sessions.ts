@@ -42,8 +42,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, hostname } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { hermesDir } from "../paths";
 import {
   lastActualWorkMs,
@@ -103,6 +103,7 @@ export interface SessionEntry {
    * storm can't mute a channel forever without an operator /discord recycle.
    */
   breakerOpenedAt?: number;
+  breakerAlertedAt?: number;
   /**
    * When set, the lane spawns under THIS claude session id instead of the
    * deterministic one. Used by the breaker half-open path to abandon a transcript
@@ -2767,10 +2768,14 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
     if (entry.failures >= breakerThreshold) {
       entry.state = "breaker-open";
       entry.breakerOpenedAt = now();
-      const msg = `circuit breaker OPEN after ${entry.failures} rapid failures: ${reason}`;
+      const location = `${hostname()}/${basename(entry.cwd) || entry.cwd}`;
+      const msg = `circuit breaker OPEN after ${entry.failures} rapid failures [${location}]: ${reason}`;
       log(`${entry.sessionKey}: ${msg} — lane held; manual /discord recycle required`);
+      // Keep each failure in the daemon log and limit repeated channel alerts.
+      if (entry.breakerAlertedAt !== undefined && entry.breakerOpenedAt - entry.breakerAlertedAt < 60 * 60_000) return;
       try {
         onAlert?.(entry.sessionKey, msg);
+        entry.breakerAlertedAt = entry.breakerOpenedAt;
       } catch {
         // never let the alert callback take down the supervisor
       }
@@ -2860,6 +2865,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       if ((entry.state === "live" || entry.state === "spawning") && tmuxHasSession(entry.tmuxName)) {
         if (entry.state === "live" && now() - entry.bootAt >= stableResetMs && entry.failures !== 0) {
           entry.failures = 0;
+          entry.breakerAlertedAt = undefined;
           entry.nextBackoffMs = backoffBaseMs;
           await persist();
         }
@@ -2937,6 +2943,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
       if (manual) {
         // Operator override: clear the breaker + backoff and respawn now.
         entry.failures = 0;
+        entry.breakerAlertedAt = undefined;
         entry.nextBackoffMs = backoffBaseMs;
         entry.state = "spawning";
         trySpawn(entry);
@@ -3919,6 +3926,7 @@ export function createSessionSupervisor(opts: SessionSupervisorOptions): Session
         if (now() - entry.bootAt >= stableResetMs && entry.failures !== 0) {
           log(`sweep: lane ${entry.sessionKey} stable for ${stableResetMs}ms; resetting failure counter`);
           entry.failures = 0;
+          entry.breakerAlertedAt = undefined;
           entry.nextBackoffMs = backoffBaseMs;
           void persist().catch(() => undefined);
         }

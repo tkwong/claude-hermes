@@ -983,6 +983,38 @@ describe("session supervisor (stubbed spawn)", () => {
     await sup.shutdown();
   });
 
+  test("breaker alerts identify the project and rate-limit repeated failures", async () => {
+    let clock = 1_000_000;
+    const alerts: string[] = [];
+    const { sup } = makeSup({
+      now: () => clock,
+      breakerThreshold: 1,
+      breakerCooldownMs: 60_000,
+      onAlert: (_key, message) => alerts.push(message),
+    });
+    const key = "workspace:breaker-alert";
+    const cwd = "/tmp/broker-alert-project";
+    await sup.ensureSession(key, cwd);
+    sup.markPong(key);
+    await sup.recycleSession(key, "worker exited");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("/broker-alert-project]: worker exited");
+
+    clock += 61_000;
+    await sup.ensureSession(key, cwd);
+    sup.markPong(key);
+    await sup.recycleSession(key, "worker exited again");
+    expect(alerts).toHaveLength(1);
+
+    clock += 60 * 60_000;
+    await sup.ensureSession(key, cwd);
+    sup.markPong(key);
+    await sup.recycleSession(key, "worker still exiting");
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]).toContain("worker still exiting");
+    await sup.shutdown();
+  });
+
   // Resume-crash brick: if a lane's transcript crashes claude on --resume, every
   // respawn re-resumes the same poison and the lane can never start (breaker opens
   // forever). The breaker half-open retry must start a FRESH session (drop the
