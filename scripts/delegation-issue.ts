@@ -15,7 +15,7 @@ if (!aud || !scope) {
   console.error("usage: delegation-issue.ts <aud> <scope> [ttlSec]");
   process.exit(2);
 }
-const sockPath = brokerSockPath();
+const sockPath = process.env.HERMES_BROKER_SOCK ?? brokerSockPath();
 const actToken = readFileSync(join(dirname(sockPath), "delegation-act-muse-dazai.token"), "utf8").trim();
 const body = Buffer.from(
   JSON.stringify({

@@ -2046,6 +2046,13 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
   // lives beside the socket, in a directory that is already 0700, and is written
   // fresh on every boot so a stale copy cannot authenticate against a new daemon.
   writeFileSync(producerTokenFile(sockPath), producerToken, { mode: 0o600 });
+  // Delegation Phase 0 shadow bootstrap: per-broker signing keypair + per-act
+  // issuance credential beside the socket (0700 dir, 0600 files), created at
+  // boot so the issuance CLI can read the act token before first request.
+  try {
+    loadOrCreateDelegationKeys(dirname(sockPath));
+    for (const act of DELEGATION_ACTS) loadOrCreateActToken(dirname(sockPath), act);
+  } catch (e) { logErr(`delegation bootstrap failed: ${String(e)}`); }
 
   /**
    * Keep that credential file alive for as long as the daemon is.
