@@ -898,7 +898,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           else unansweredSeqsByChat.delete(chat);
         }
       }
-      return { content: [{ type: "text", text: silent ? "silent-ack (nothing posted)" : ack.id }] };
+      // ok:true + error = egress sent but commitment gate rejected an update;
+      // surface it so the lane can resubmit with due_at/no_deadline.
+      const ackNote = ack.error ? `\n\n${ack.error}` : "";
+      return { content: [{ type: "text", text: (silent ? "silent-ack (nothing posted)" : ack.id) + ackNote }] };
     };
     return scoped ? withVerifierSerial(`${scoped.chatId}:${scoped.seq}`, sendReply) : sendReply();
   }

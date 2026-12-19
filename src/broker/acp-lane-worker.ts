@@ -762,7 +762,9 @@ export async function startAcpLaneWorker(opts: AcpLaneWorkerOptions): Promise<Ac
         if (isFinal && completedSeqs && completedSeqs.length > 0) {
           markSeqsCompleted(completedSeqs);
         }
-        return { id: req.id, text: silent ? "silent-ack (nothing posted)" : ack.id || "sent" };
+        // ok:true + error = egress sent but commitment gate rejected an update.
+        const ackNote = ack.error ? `\n\n${ack.error}` : "";
+        return { id: req.id, text: (silent ? "silent-ack (nothing posted)" : ack.id || "sent") + ackNote };
       }
       default:
         return { id: req.id, isError: true, text: `unknown tool: ${req.name}` };
