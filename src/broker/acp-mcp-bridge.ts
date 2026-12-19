@@ -42,9 +42,11 @@ export const ACP_HERMES_TOOLS = [
       "at the end of your turn (the Hermes ACP host automatically delivers your final turn prose " +
       "if you have not already closed the inbound via `reply` with `final:true`). " +
       "COMMITMENT LEDGER: pass `commitments` to record what you owe: [{id?, title, status: " +
-      "open|waiting_user|blocked|done|dropped, evidence?, note?, due_at?, next_check_at?}]. " +
+      "open|waiting_user|blocked|done|dropped, evidence?, note?, due_at?, next_check_at?, no_deadline?}]. " +
+        "Declare new work as open when you take it on, waiting_user when blocked on Benjamin. " +
       "Open commitments are injected back to you on every inbound. `done` REQUIRES `evidence` " +
-      "(file path / commit / URL) or it is downgraded to waiting_user. Reuse the same id to update.",
+      "(file path / commit / URL) or it is downgraded to waiting_user. Titles containing a date/deadline " +
+        "REQUIRE due_at (epoch ms) or no_deadline:true, else the broker rejects the update. Reuse the same id to update.",
     inputSchema: {
       type: "object",
       required: ["chat_id", "text"],
@@ -86,6 +88,7 @@ export const ACP_HERMES_TOOLS = [
               note: { type: "string" },
               due_at: { type: "integer", description: "Epoch ms" },
               next_check_at: { type: "integer", description: "Epoch ms" },
+                no_deadline: { type: "boolean", description: "True only if the commitment truly has no deadline (required instead of due_at when the title mentions a date)" },
             },
           },
         },

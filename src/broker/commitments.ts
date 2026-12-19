@@ -58,7 +58,40 @@ export interface CommitmentUpdate {
   dueAt?: number;
   nextCheckAt?: number;
   note?: string;
+  /** Explicit "this has no deadline" — satisfies the runtime gate. */
+  noDeadline?: boolean;
 }
+
+export interface CommitmentRejection {
+  id?: string;
+  title: string;
+  reason: string;
+}
+
+export interface GateNotice {
+  id: number;
+  title: string;
+  reason: string;
+  createdAt: number;
+}
+
+/**
+ * Runtime gate (2026/12/19): an open/waiting_user commitment whose title
+ * carries a date/deadline signal must carry due_at (epoch ms) or an
+ * explicit no_deadline:true, otherwise the broker rejects the update
+ * (not stored) and tells the lane to resubmit. Trial data showed 72/72
+ * rows with due_at empty, so overdue tracking could never fire.
+ */
+const DATE_SIGNAL =
+  /(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}\/\d{1,2}(?!\d)|deadline|截止|到期|死線|限期|\bdue\b|星期[一二三四五六日天]|聽日|明日|今日|今晚|tomorrow|\d+\s*(小時|日)內)/i;
+
+export function titleHasDateSignal(title: string): boolean {
+  return DATE_SIGNAL.test(title);
+}
+
+export const GATE_REASON =
+  "commitment rejected by runtime gate: title contains a date/deadline but no due_at was given — resubmit with due_at (epoch ms) or no_deadline:true if it truly has no deadline";
+
 
 /** Feature flag: on unless explicitly disabled. Read per call so tests can flip it. */
 export function commitmentLedgerEnabled(env: Record<string, string | undefined> = process.env): boolean {
@@ -82,6 +115,18 @@ CREATE TABLE IF NOT EXISTS commitments (
 );
 CREATE INDEX IF NOT EXISTS idx_commitments_owner_status
   ON commitments (owner_lane, status, updated_at);
+CREATE TABLE IF NOT EXISTS commitment_gate_notices (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_lane  TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  reason      TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  delivered_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS commitment_due_reminders (
+  commitment_id TEXT PRIMARY KEY,
+  reminded_day  TEXT NOT NULL
+);
 `;
 
 export function ensureCommitmentSchema(db: Database): void {
@@ -122,6 +167,7 @@ export function parseCommitmentUpdates(raw: unknown): CommitmentUpdate[] {
       dueAt: asEpochMs(e.due_at ?? e.dueAt),
       nextCheckAt: asEpochMs(e.next_check_at ?? e.nextCheckAt),
       note: asTrimmedString(e.note, 500),
+      noDeadline: e.no_deadline === true || e.noDeadline === true,
     });
   }
   return out;
@@ -169,10 +215,20 @@ export function applyCommitmentUpdates(
   updates: CommitmentUpdate[],
   opts?: { source?: string; now?: number },
 ): Commitment[] {
-  if (updates.length === 0) return [];
+  return applyCommitmentUpdatesGated(db, ownerLane, updates, opts).stored;
+}
+
+export function applyCommitmentUpdatesGated(
+  db: Database,
+  ownerLane: string,
+  updates: CommitmentUpdate[],
+  opts?: { source?: string; now?: number },
+): { stored: Commitment[]; rejected: CommitmentRejection[] } {
+  if (updates.length === 0) return { stored: [], rejected: [] };
   ensureCommitmentSchema(db);
   const now = opts?.now ?? Date.now();
   const stored: Commitment[] = [];
+  const rejected: CommitmentRejection[] = [];
   const upsert = db.query(
     `INSERT INTO commitments
        (id, title, owner_lane, status, source, due_at, next_check_at, last_update, evidence, created_at, updated_at)
@@ -196,6 +252,25 @@ export function applyCommitmentUpdates(
     const note = downgraded
       ? [u.note, "done claimed without evidence — downgraded to waiting_user"].filter(Boolean).join("; ")
       : (u.note ?? null);
+    // Runtime gate: date-bearing open/waiting_user needs due_at or
+    // no_deadline. An existing row that already has due_at satisfies it.
+    if (
+      (status === "open" || status === "waiting_user") &&
+      titleHasDateSignal(u.title) &&
+      !u.dueAt &&
+      !u.noDeadline
+    ) {
+      const existing = u.id
+        ? (db.query("SELECT due_at FROM commitments WHERE id = ? AND owner_lane = ?").get(u.id, ownerLane) as { due_at: number | null } | null)
+        : null;
+      if (!existing?.due_at) {
+        rejected.push({ id: u.id, title: u.title, reason: GATE_REASON });
+        db.query(
+          "INSERT INTO commitment_gate_notices (owner_lane, title, reason, created_at) VALUES (?, ?, ?, ?)",
+        ).run(ownerLane, u.title, GATE_REASON, now);
+        continue;
+      }
+    }
     const id = u.id ?? `c-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     const row = upsert.get(
       id,
@@ -212,7 +287,71 @@ export function applyCommitmentUpdates(
     ) as RawCommitmentRow | null;
     if (row) stored.push(toCommitment(row));
   }
-  return stored;
+  return { stored, rejected };
+}
+
+/** Undelivered gate-rejection notices for a lane (second channel). */
+export function pendingGateNotices(db: Database, ownerLane: string): GateNotice[] {
+  ensureCommitmentSchema(db);
+  const rows = db
+    .query(
+      "SELECT id, title, reason, created_at FROM commitment_gate_notices WHERE owner_lane = ? AND delivered_at IS NULL ORDER BY id ASC LIMIT 5",
+    )
+    .all(ownerLane) as { id: number; title: string; reason: string; created_at: number }[];
+  return rows.map((r) => ({ id: r.id, title: r.title, reason: r.reason, createdAt: r.created_at }));
+}
+
+export function markGateNoticesDelivered(db: Database, ids: number[], now = Date.now()): void {
+  if (ids.length === 0) return;
+  ensureCommitmentSchema(db);
+  const q = db.query("UPDATE commitment_gate_notices SET delivered_at = ? WHERE id = ?");
+  for (const id of ids) q.run(now, id);
+}
+
+export function formatGateNotices(notices: GateNotice[]): string {
+  if (notices.length === 0) return "";
+  const lines = notices.map((n) => `- REJECTED (not stored): "${n.title.slice(0, 120)}" — ${n.reason}`);
+  return "\n\n[Commitment ledger gate — resubmit these with due_at or no_deadline:true]\n" + lines.join("\n");
+}
+
+/**
+ * Due-soon scan: open commitments due within 24h (or overdue) that have
+ * not been reminded today. Injection-time scan with per-day dedup —
+ * a lane only receives injections on inbound anyway.
+ */
+export function dueSoonForReminder(db: Database, ownerLane: string, now = Date.now()): Commitment[] {
+  ensureCommitmentSchema(db);
+  const day = new Date(now).toISOString().slice(0, 10);
+  const rows = db
+    .query(
+      `SELECT c.* FROM commitments c
+       LEFT JOIN commitment_due_reminders r ON r.commitment_id = c.id
+       WHERE c.owner_lane = ? AND c.status IN ('open','waiting_user','blocked')
+         AND c.due_at IS NOT NULL AND c.due_at <= ?
+         AND (r.reminded_day IS NULL OR r.reminded_day <> ?)
+       ORDER BY c.due_at ASC LIMIT 10`,
+    )
+    .all(ownerLane, now + 24 * 3600 * 1000, day) as RawCommitmentRow[];
+  return rows.map(toCommitment);
+}
+
+export function markDueReminded(db: Database, ids: string[], now = Date.now()): void {
+  if (ids.length === 0) return;
+  ensureCommitmentSchema(db);
+  const day = new Date(now).toISOString().slice(0, 10);
+  const q = db.query(
+    "INSERT INTO commitment_due_reminders (commitment_id, reminded_day) VALUES (?, ?) ON CONFLICT(commitment_id) DO UPDATE SET reminded_day = excluded.reminded_day",
+  );
+  for (const id of ids) q.run(id, day);
+}
+
+export function formatDueSoonReminder(commitments: Commitment[], now = Date.now()): string {
+  if (commitments.length === 0) return "";
+  const lines = commitments.map((c) => {
+    const when = c.dueAt && c.dueAt < now ? "OVERDUE" : "due within 24h";
+    return `- [${c.id}] ${when} (${c.dueAt ? new Date(c.dueAt).toISOString().slice(0, 10) : "?"}) ${c.title.slice(0, 120)}`;
+  });
+  return "\n\n[Commitment ledger — due soon, act or update status/due_at]\n" + lines.join("\n");
 }
 
 /** Open commitments for one lane, oldest-updated first (stalest debt on top). */
@@ -245,11 +384,14 @@ export function formatCommitmentInjection(commitments: Commitment[], now = Date.
   const lines = commitments.slice(0, COMMITMENT_INJECTION_MAX).map((c) => {
     const due = c.dueAt ? ` due ${new Date(c.dueAt).toISOString().slice(0, 10)}` : "";
     const overdue = c.nextCheckAt && c.nextCheckAt < now ? " OVERDUE-CHECK" : "";
-    return `- [${c.id}] (${c.status}${due}${overdue}) ${c.title.slice(0, 120)}`;
+    const dueSoon = c.dueAt && c.dueAt <= now + 24 * 3600 * 1000 ? (c.dueAt < now ? " OVERDUE" : " DUE-SOON") : "";
+    return `- [${c.id}] (${c.status}${due}${overdue}${dueSoon}) ${c.title.slice(0, 120)}`;
   });
   let block =
     "\n\n[Commitment ledger — your open commitments. Update them via the reply tool's " +
-    "`commitments` field (status open|waiting_user|blocked|done|dropped; done needs `evidence`).]\n" +
+    "`commitments` field (status open|waiting_user|blocked|done|dropped; done needs `evidence`; " +
+    "titles with a date/deadline need `due_at` epoch ms or `no_deadline:true`). Declare new work as open, " +
+    "waiting on Benjamin as waiting_user.]\n" +
     lines.join("\n");
   if (block.length > COMMITMENT_INJECTION_CHAR_BUDGET) {
     block = `${block.slice(0, COMMITMENT_INJECTION_CHAR_BUDGET - 1)}…`;
