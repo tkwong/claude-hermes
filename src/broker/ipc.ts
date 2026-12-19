@@ -53,6 +53,7 @@ import {
   parseCommitmentUpdates,
   pendingGateNotices,
 } from "./commitments";
+import { auditDelegation, consumeNonce, issueDelegationToken, loadOrCreateActToken, loadOrCreateDelegationKeys, verifyDelegationToken, DELEGATION_ACTS } from "./delegation";
 import {
   cancelSubscription,
   createSubscription,
@@ -1797,12 +1798,59 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
       return;
     }
     try {
-      const { discordAuthenticated: _trusted, replyReferenceId: _reference, ...producerMeta } = meta;
-      const rec = await sendInboundImpl(sessionKey, content, producerMeta);
+      const { discordAuthenticated: _trusted, replyReferenceId: _reference, approvalVerified: _forged, ...producerMeta } = meta as InboxMeta & { approvalVerified?: unknown };
+      // Delegation token Phase 0 shadow: token rides frame meta (msg.approvalToken),
+      // never content. Verified in broker code; stamps approvalVerified + audit.
+      // Lane rules unchanged in phase 0 — zero behaviour change.
+      const approvalToken = asString(msg.approvalToken);
+      if (approvalToken) {
+        try {
+          const keys = loadOrCreateDelegationKeys(dirname(sockPath));
+          const r = verifyDelegationToken(keys.publicKey, approvalToken, { aud: sessionKey });
+          if (r.ok && consumeNonce(db, r.claims)) {
+            auditDelegation(db, r.claims, "verified-shadow");
+            (producerMeta as InboxMeta).approvalVerified = { sub: r.claims.sub, act: r.claims.act, scope: r.claims.scope, jti: r.claims.jti };
+          } else {
+            auditDelegation(db, r.claims ?? null, "rejected-shadow", r.ok ? "replay nonce" : r.error);
+          }
+        } catch (e) { logErr(`delegation verify failed: ${String(e)}`); }
+      }
+      const rec = await sendInboundImpl(sessionKey, content, producerMeta as InboxMeta);
       safeWrite(c, { type: "inbound_result", ok: true, seq: rec.seq, inserted: rec.inserted });
     } catch (e) {
       logErr(`inbound failed for ${sessionKey}: ${String(e)}`);
       safeWrite(c, { type: "inbound_result", ok: false, error: String(e) });
+    }
+  }
+
+  /**
+   * Delegation token issuance (Phase 0 shadow). Authenticated by per-act
+   * credential file in the socket dir (NOT shared producer.token): only
+   * act=muse-dazai in phase 0. Caller reaches this via SSH forced-command
+   * gateway / local CLI reading the act token file; token returned once,
+   * audit row written, full token never logged.
+   */
+  function handleApprovalRequest(c: Conn, msg: Record<string, unknown>): void {
+    const act = asString(msg.act) ?? "";
+    const aud = asString(msg.aud) ?? "";
+    const scope = asString(msg.scope) ?? "";
+    const presented = asString(msg.actToken) ?? "";
+    if (!DELEGATION_ACTS.has(act)) { safeWrite(c, { type: "approval_result", ok: false, error: "act not allowed" }); return; }
+    const expected = loadOrCreateActToken(dirname(sockPath), act);
+    const a = Buffer.from(presented); const b = Buffer.from(expected);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      auditDelegation(db, { act, aud, scope }, "issue-rejected", "bad act token");
+      safeWrite(c, { type: "approval_result", ok: false, error: "unauthorized" }); return;
+    }
+    try {
+      const keys = loadOrCreateDelegationKeys(dirname(sockPath));
+      const ttlSec = typeof msg.ttlSec === "number" ? msg.ttlSec : undefined;
+      const { token, claims } = issueDelegationToken(keys, { act, aud, scope, ttlSec });
+      auditDelegation(db, claims, "issued");
+      safeWrite(c, { type: "approval_result", ok: true, token, jti: claims.jti, exp: claims.exp, scope: claims.scope, aud: claims.aud });
+    } catch (e) {
+      auditDelegation(db, { act, aud, scope }, "issue-rejected", String(e));
+      safeWrite(c, { type: "approval_result", ok: false, error: String(e) });
     }
   }
 
@@ -1852,6 +1900,9 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
             case "inbound":
               // Producer-authenticated injection from a non-lane source.
               void handleInbound(conn, msg);
+              break;
+            case "approval_request":
+              handleApprovalRequest(conn, msg);
               break;
             case "reply":
               // fire-and-forget: a slow egress never blocks the read loop, and a

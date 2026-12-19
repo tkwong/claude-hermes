@@ -60,6 +60,8 @@ export type DeliveryReceipt =
 
 export interface InboxMeta {
   discordAuthenticated?: boolean;
+  /** Delegation token Phase 0 shadow stamp (broker-verified only; producer-supplied values are stripped in ipc handleInbound). Lane rules unchanged in phase 0. */
+  approvalVerified?: { sub: string; act: string; scope: string; jti: string };
   replyReferenceId?: string;
   chat_id: string;
   message_id: string;
