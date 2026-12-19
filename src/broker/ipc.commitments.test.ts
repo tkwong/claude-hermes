@@ -216,4 +216,50 @@ describe("commitment ledger over broker ipc", () => {
     expect(inbound.content).toBe("update?");
     shim.close();
   });
+
+  test("runtime gate: date title without due_at rejected via ack error + next injection; resubmit with due_at stored; due-soon reminded", async () => {
+    const shim = new FakeShim(sockPath);
+    await shim.hello("s1", token);
+    await shim.waitFor((m) => m.type === "hello_ack");
+    const rec = await ipc.sendInbound("s1", "hi", metaFor("m1"));
+    await shim.waitFor((m) => m.type === "inbound" && m.seq === rec.seq);
+    shim.send({ type: "inbound_ack", sessionKey: "s1", seq: rec.seq });
+    shim.send({
+      type: "reply",
+      rpcId: "r1",
+      chat_id: "chan-A",
+      text: "started",
+      final: true,
+      completed_seqs: [rec.seq],
+      commitments: [{ id: "g1", title: "submit by 2026-12-31", status: "open" }],
+    });
+    const ack = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "r1");
+    expect(ack.ok).toBe(true); // egress succeeded
+    expect(String(ack.error)).toContain("due_at");
+    expect(getCommitment(db, "g1")).toBeNull();
+
+    const next = await ipc.sendInbound("s1", "update?", metaFor("m2"));
+    const inbound = await shim.waitFor((m) => m.type === "inbound" && m.seq === next.seq);
+    shim.send({ type: "inbound_ack", sessionKey: "s1", seq: next.seq });
+    expect(String(inbound.content)).toContain("REJECTED");
+    shim.send({
+      type: "reply",
+      rpcId: "r2",
+      chat_id: "chan-A",
+      text: "fixed",
+      final: true,
+      completed_seqs: [next.seq],
+      commitments: [
+        { id: "g1", title: "submit by 2026-12-31", status: "open", due_at: Date.now() + 3600_000 },
+      ],
+    });
+    const ack2 = await shim.waitFor((m) => m.type === "reply_ack" && m.rpcId === "r2");
+    expect(ack2.error).toBeUndefined();
+    expect(getCommitment(db, "g1")?.dueAt).not.toBeNull();
+
+    const third = await ipc.sendInbound("s1", "again", metaFor("m3"));
+    const inbound3 = await shim.waitFor((m) => m.type === "inbound" && m.seq === third.seq);
+    expect(String(inbound3.content)).toContain("due soon");
+    shim.close();
+  });
 });

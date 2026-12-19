@@ -2,6 +2,14 @@ import { describe, expect, test } from "bun:test";
 
 import {
   applyCommitmentUpdates,
+  applyCommitmentUpdatesGated,
+  dueSoonForReminder,
+  formatDueSoonReminder,
+  formatGateNotices,
+  markDueReminded,
+  markGateNoticesDelivered,
+  pendingGateNotices,
+  titleHasDateSignal,
   COMMITMENT_INJECTION_CHAR_BUDGET,
   COMMITMENT_INJECTION_MAX,
   commitmentLedgerEnabled,
@@ -149,5 +157,96 @@ describe("commitmentLedgerEnabled flag", () => {
     expect(commitmentLedgerEnabled({})).toBe(true);
     expect(commitmentLedgerEnabled({ HERMES_COMMITMENT_LEDGER: "1" })).toBe(true);
     expect(commitmentLedgerEnabled({ HERMES_COMMITMENT_LEDGER: "0" })).toBe(false);
+  });
+});
+
+describe("runtime gate (due_at required for date-bearing titles)", () => {
+  test("date signal detection", () => {
+    expect(titleHasDateSignal("submit by 2026-12-31")).toBe(true);
+    expect(titleHasDateSignal("12月31日截止")).toBe(true);
+    expect(titleHasDateSignal("deadline Friday")).toBe(true);
+    expect(titleHasDateSignal("重開後48小時內提交")).toBe(true);
+    expect(titleHasDateSignal("write the report")).toBe(false);
+  });
+
+  test("open with date in title and no due_at is rejected, not stored, notice queued", () => {
+    const db = openInbox(":memory:");
+    const { stored, rejected } = applyCommitmentUpdatesGated(db, "workspace:a", [
+      { id: "g1", title: "submit form by 2026-12-31", status: "open" },
+    ]);
+    expect(stored).toEqual([]);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]?.reason).toContain("due_at");
+    expect(getCommitment(db, "g1")).toBeNull();
+    const notices = pendingGateNotices(db, "workspace:a");
+    expect(notices).toHaveLength(1);
+    expect(formatGateNotices(notices)).toContain("REJECTED");
+    markGateNoticesDelivered(
+      db,
+      notices.map((n) => n.id)
+    );
+    expect(pendingGateNotices(db, "workspace:a")).toEqual([]);
+  });
+
+  test("resubmit with due_at or no_deadline passes; existing due_at satisfies gate", () => {
+    const db = openInbox(":memory:");
+    const due = Date.UTC(2026, 11, 31);
+    let r = applyCommitmentUpdatesGated(db, "workspace:a", [
+      { id: "g1", title: "submit form by 2026-12-31", status: "open", dueAt: due },
+    ]);
+    expect(r.rejected).toEqual([]);
+    expect(getCommitment(db, "g1")?.dueAt).toBe(due);
+    // update without repeating due_at: existing row satisfies gate
+    r = applyCommitmentUpdatesGated(db, "workspace:a", [
+      { id: "g1", title: "submit form by 2026-12-31", status: "waiting_user" },
+    ]);
+    expect(r.rejected).toEqual([]);
+    r = applyCommitmentUpdatesGated(db, "workspace:a", [
+      { id: "g2", title: "review 12月31日 version", status: "open", noDeadline: true },
+    ]);
+    expect(r.rejected).toEqual([]);
+    expect(getCommitment(db, "g2")).not.toBeNull();
+  });
+
+  test("no date signal, blocked/done/dropped are not gated", () => {
+    const db = openInbox(":memory:");
+    const { rejected } = applyCommitmentUpdatesGated(db, "workspace:a", [
+      { id: "g3", title: "write report", status: "open" },
+      { id: "g4", title: "blocked until 2026-12-31", status: "blocked" },
+    ]);
+    expect(rejected).toEqual([]);
+  });
+
+  test("parse carries no_deadline", () => {
+    const out = parseCommitmentUpdates([{ title: "x 2026-12-31", status: "open", no_deadline: true }]);
+    expect(out[0]?.noDeadline).toBe(true);
+  });
+});
+
+describe("due-soon daily reminder scan", () => {
+  test("due within 24h reminded once per day; far-future and done excluded", () => {
+    const db = openInbox(":memory:");
+    const now = Date.UTC(2026, 11, 19, 12, 0, 0);
+    applyCommitmentUpdates(
+      db,
+      "workspace:a",
+      [
+        { id: "d1", title: "soon", status: "open", dueAt: now + 3600_000 },
+        { id: "d2", title: "later", status: "open", dueAt: now + 72 * 3600_000 },
+        { id: "d3", title: "overdue", status: "waiting_user", dueAt: now - 3600_000 },
+      ],
+      { now }
+    );
+    const due = dueSoonForReminder(db, "workspace:a", now);
+    expect(due.map((c) => c.id).sort()).toEqual(["d1", "d3"]);
+    expect(formatDueSoonReminder(due, now)).toContain("OVERDUE");
+    markDueReminded(
+      db,
+      due.map((c) => c.id),
+      now
+    );
+    expect(dueSoonForReminder(db, "workspace:a", now)).toEqual([]);
+    // next day: reminded again
+    expect(dueSoonForReminder(db, "workspace:a", now + 24 * 3600_000).map((c) => c.id)).toContain("d1");
   });
 });

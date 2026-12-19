@@ -41,11 +41,17 @@ import { getRow, getRowByMsgId, latestChatFor, latestRouteFor, markAnswered, mar
 import { mirrorMessage } from "../state/message-mirror";
 import { cancelSchedule, createSchedule, listSchedules } from "./schedules";
 import {
-  applyCommitmentUpdates,
+  applyCommitmentUpdatesGated,
   commitmentLedgerEnabled,
+  dueSoonForReminder,
   formatCommitmentInjection,
+  formatDueSoonReminder,
+  formatGateNotices,
+  markDueReminded,
+  markGateNoticesDelivered,
   openCommitmentsFor,
   parseCommitmentUpdates,
+  pendingGateNotices,
 } from "./commitments";
 import {
   cancelSubscription,
@@ -674,6 +680,18 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
     if (commitmentLedgerEnabled()) {
       try {
         ledgerNote = formatCommitmentInjection(openCommitmentsFor(db, sessionKey));
+        // Gate rejections: second channel (reply_ack error is the first).
+        const notices = pendingGateNotices(db, sessionKey);
+        if (notices.length > 0) {
+          ledgerNote += formatGateNotices(notices);
+          markGateNoticesDelivered(db, notices.map((n) => n.id));
+        }
+        // Daily due-soon scan (dedup per day), delivered on inbound.
+        const dueSoon = dueSoonForReminder(db, sessionKey);
+        if (dueSoon.length > 0) {
+          ledgerNote += formatDueSoonReminder(dueSoon);
+          markDueReminded(db, dueSoon.map((c) => c.id));
+        }
       } catch (e) {
         logErr(`commitment injection for ${sessionKey} failed: ${String(e)}`);
       }
@@ -947,15 +965,30 @@ export async function startBrokerIpc(opts: BrokerIpcOptions): Promise<BrokerIpc>
         // frame, applied only after egress succeeded. Old lanes omit the
         // field (parse returns []); flag off skips writes entirely. A ledger
         // failure must never fail the reply ack — egress already happened.
+        let commitmentError: string | undefined;
         if (commitmentLedgerEnabled()) {
           try {
             const updates = parseCommitmentUpdates(msg.commitments);
-            if (updates.length > 0) applyCommitmentUpdates(db, sessionKey, updates, { source: chatId });
+            if (updates.length > 0) {
+              const { rejected } = applyCommitmentUpdatesGated(db, sessionKey, updates, { source: chatId });
+              if (rejected.length > 0) {
+                commitmentError = rejected.map((r) => `"${r.title}": ${r.reason}`).join("; ");
+              }
+            }
           } catch (e) {
             logErr(`commitment ledger update for ${sessionKey} failed: ${String(e)}`);
           }
         }
-        safeWrite(c, { type: "reply_ack", sessionKey, rpcId, ok: true, id: "sent" });
+        // Egress already succeeded: ack ok:true, gate rejections ride the
+        // error field (first channel) + next-inbound injection (second).
+        safeWrite(c, {
+          type: "reply_ack",
+          sessionKey,
+          rpcId,
+          ok: true,
+          id: "sent",
+          ...(commitmentError ? { error: commitmentError } : {}),
+        });
       } catch (e) {
         const error =
           e instanceof Error && /allowlist/i.test(e.message) ? NOT_ALLOWLISTED_ACK : `reply failed: ${String(e)}`;
